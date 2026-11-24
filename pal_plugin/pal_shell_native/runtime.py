@@ -594,7 +594,9 @@ class NativeExecutionRuntime(ExecutionRuntime):
             reason = ("Copy the exact name or unquoted integer ID for the intended target."
                       if exc.code in {"invalid_target", "ambiguous_target"}
                       else "Check whether the execution target is available.")
-            hints = [ToolAffordance(tool="call_tool", arguments={"name": "list_remote", "args": {}}, reason=reason)]
+            hints = []
+            if "list_targets" in self.registry_generation.indirect_aliases:
+                hints.append(ToolAffordance(tool="call_tool", arguments={"name": "list_targets", "args": {}}, reason=reason))
             receipt = EffectReceipt(outcome=EffectOutcome(exc.effect), receipt={"operation_id": exc.operation_id})
             message = exception_reason(exc) + recovery_error
             if exc.effect == "unknown":

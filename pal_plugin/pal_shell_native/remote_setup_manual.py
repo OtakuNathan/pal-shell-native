@@ -74,7 +74,7 @@ worker-owned staging or extract as administrator and set the release ownership.
 Validate the executable as the service user, then prepare the service change and
 rollback. Check for active work before restarting: restart loses old sessions.
 After authorized activation, verify the effective executable/service, then use
-`list_remote(target=ID, refresh=true)` and one harmless command on that target.
+`list_targets(target=ID, refresh=true)` and one harmless command on that target.
 Use `view=detail` only when summary readiness leaves a concrete diagnostic need.
 
 ## Prepare the remote worker and identities
@@ -144,7 +144,7 @@ disabled. For a Windows target without a configured wake method, report startup
 as unsupported. Unsupported management calls return a clear no-effect result;
 never substitute a shell shutdown command, sudo, reboot or another target.
 
-list_remote reports configured capabilities and timestamped probes separately.
+list_targets reports configured capabilities and timestamped probes separately.
 Unprobed is not unsupported, and offline does not make a configured target vanish.
 Shell readiness does not prove GUI/Automation permission or a logged-in desktop.
 Sudo setup is optional and separate. Matching protocol-3 worker and native/palpkg use
@@ -202,7 +202,7 @@ tasks or erase their resident tickets. Do not reset away unresolved execution.
 
 ## Verify and hand off
 
-Refresh list_remote and verify the intended target, OS/architecture, actual shell,
+Refresh list_targets and verify the intended target, OS/architecture, actual shell,
 capacity and supported management operations. cwd expands ~ using the executing
 worker account's home (the local process account for target 0); it does not use
 the SSH client's home or expand environment variables. Run a harmless command through

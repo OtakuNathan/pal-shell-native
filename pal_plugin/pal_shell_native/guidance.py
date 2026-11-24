@@ -99,7 +99,7 @@ REMOTE_RUN_GUIDANCE = RUN_GUIDANCE.model_copy(update={
     "purpose": "Run a shell command locally or on a configured remote target; return its result or a retained session snapshot.",
     "use_when": (
         "When the task already requires remote execution and the user has not specified a connection method, "
-        "prefer run_shell(target=...) for configured targets. Use list_remote if the target mapping is unknown. "
+        "prefer run_shell(target=...) for configured targets. Use list_targets, when available, if the target mapping is unknown. "
         "The task determines the execution location; configured remotes do not change the local default. "
         "Honor an explicit request for SSH. If a newly reachable SSH host is not a configured remote target, "
         "offer to enroll it after obtaining the user's consent; use search_skills/inject_skill for pal.remote.setup. "
@@ -110,7 +110,7 @@ REMOTE_RUN_GUIDANCE = RUN_GUIDANCE.model_copy(update={
         "which may still deny access when OS authentication is unavailable. Remote Linux supports fixed APT actions by default; "
         "general commands (including pacman) require shell_command enabled in both the worker and protected helper policy. "
         "Ordinary Linux execution blocks setuid/file-capability elevation, including sudo inside scripts or PTYs; it never retries with privilege. "
-        "Inspect list_remote for configured management support."
+        "Inspect list_targets for configured management support."
     ),
     "do_not_use_when": RUN_GUIDANCE.do_not_use_when + (
         " read_file, edit_file and write_file accept the same target IDs and exact aliases. Use the target shell "
@@ -121,7 +121,6 @@ REMOTE_RUN_GUIDANCE = RUN_GUIDANCE.model_copy(update={
         NextToolHint(name="write_shell_session", use_when="Send input to a live PTY; inspect output before resending uncertain input."),
         NextToolHint(name="terminate_shell_session", use_when="Cancellation is required; confirm terminal status afterwards."),
         NextToolHint(name="search_tools", use_when="With user consent, discover search_skills/inject_skill and use pal.remote.setup to enroll a newly reachable SSH host as a remote target."),
-        NextToolHint(name="list_remote", use_when="The task needs remote execution and the configured target ID is unknown."),
         NextToolHint(name="inspect_shell_status", use_when="A shell is blocked or retained output/completion needs diagnosis."),
     ),
 })

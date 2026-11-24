@@ -77,9 +77,9 @@ class NativePlugin:
         self.runtime_root = runtime_root
 
     def start(self, scope):
-        from .skills import NativePluginProvider
+        from .capabilities import RemoteTargetProvider
         return ModuleHandle(module_id='remote', tier=MODULE_TIER_DETACHABLE, detachable=True,
-                            introspection_provider=NativePluginProvider(),
+                            introspection_provider=RemoteTargetProvider(),
                             execution_extension=NativeExtension(self.runtime_root))
 
 

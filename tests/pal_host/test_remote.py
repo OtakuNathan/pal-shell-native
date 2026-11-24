@@ -71,6 +71,9 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.core = PalCore(context=MainContext(execution_runtime=self.runtime))
         register_with_core(self.core.context)
         self.core.publish_module_capabilities('execution')
+        from pal_shell_native.plugin import NativePlugin
+        self.core.context.register_module(NativePlugin(self.path).start(None))
+        self.core.publish_module_capabilities('remote')
         self.owner = self.runtime.shell_owner
         self.owner.attach_remote(self.port)
 
@@ -913,7 +916,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.worker = await Worker(config).start()
             fresh = None
             if inspect_only:
-                listed = await self.tool('call_tool', name='list_remote', args={'target': 1, 'refresh': True})
+                listed = await self.tool('call_tool', name='list_targets', args={'target': 1, 'refresh': True})
                 self.assertTrue(listed.ok, listed.text)
             else:
                 fresh = await shell.run('printf new-epoch', target=1, load_output=False)
@@ -1039,7 +1042,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock
         self.hub.slots[2] = SimpleNamespace(config=__import__("dataclasses").replace(self.target, target=2), describe=AsyncMock(side_effect=AssertionError("unselected target probed")))
         try:
-            summary = await self.tool('call_tool', name='list_remote', args={'target': 1, 'refresh': True})
+            summary = await self.tool('call_tool', name='list_targets', args={'target': 1, 'refresh': True})
             self.assertTrue(summary.ok, summary.text)
             self.assertEqual(summary.structured['view'], 'summary')
             self.assertEqual(len(summary.structured['targets']), 1)
@@ -1049,12 +1052,12 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('limits', row['dynamic'])
             self.assertNotIn('memory', row['dynamic'])
             self.assertIn('observed_at', row['dynamic'])
-            detail = await self.tool('call_tool', name='list_remote', args={'target': 1, 'view': 'detail'})
+            detail = await self.tool('call_tool', name='list_targets', args={'target': 1, 'view': 'detail'})
             self.assertIn('limits', detail.structured['targets'][0]['dynamic'])
             self.assertLess(len(summary.text), len(detail.text))
-            local = await self.tool('call_tool', name='list_remote', args={'target': 0, 'refresh': True})
+            local = await self.tool('call_tool', name='list_targets', args={'target': 0, 'refresh': True})
             self.assertEqual([item['target'] for item in local.structured['targets']], [0])
-            unknown = await self.tool('call_tool', name='list_remote', args={'target': 999, 'refresh': True})
+            unknown = await self.tool('call_tool', name='list_targets', args={'target': 999, 'refresh': True})
             self.assertFalse(unknown.ok)
             self.assertIn('invalid_target', str(unknown))
             self.hub.slots[2].describe.assert_not_awaited()
@@ -1072,7 +1075,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row['start_actions'], ['wake'])
 
     async def test_metadata_and_runtime_restart_fence(self):
-        data = await self.tool('call_tool', name='list_remote', args={'refresh': True, 'view': 'detail'})
+        data = await self.tool('call_tool', name='list_targets', args={'refresh': True, 'view': 'detail'})
         self.assertTrue(data.ok, data.text)
         self.assertEqual(data.structured['targets'][1]['dynamic']['shell']['family'], 'bash')
         result = await self.tool('run_shell', cmd='sleep 30', target=1, wait_ms=0)
@@ -1086,7 +1089,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(sid, self.owner.shell.tickets)
 
     async def test_unsupported_management_has_no_execution_effect(self):
-        data = await self.tool('call_tool', name='list_remote', args={'refresh': True, 'view': 'detail'})
+        data = await self.tool('call_tool', name='list_targets', args={'refresh': True, 'view': 'detail'})
         management = data.structured['targets'][1]['management']
         self.assertFalse(management['start']['supported'])
         self.assertFalse(management['shutdown']['supported'])
@@ -1139,7 +1142,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
             with patch('pal_shell_remote.plugin.subprocess.Popen', side_effect=AssertionError('Empty hub must not spawn')):
                 plugin.start()
             self.assertIsNone(plugin.process)
-            listed = await self.tool('call_tool', name='list_remote', args={'refresh': True})
+            listed = await self.tool('call_tool', name='list_targets', args={'refresh': True})
             self.assertTrue(listed.ok, listed.text)
             self.assertEqual([item['target'] for item in listed.structured['targets']], [0])
             local = await self.tool('run_shell', cmd='printf local-ready')

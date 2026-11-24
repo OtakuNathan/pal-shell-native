@@ -20,7 +20,7 @@ from pal.execution.contracts import ToolCallBudget
 from pal.execution.tool_facade import EffectOutcome, FailedResult, RetryDirective
 from pal.shared import IntrospectionCall
 from pal.shared.tool_protocol import new_tool_call
-from pal_shell_native.capabilities import NativeExecutionProvider, NativeSessionInput
+from pal_shell_native.capabilities import NativeSessionInput, RemoteTargetProvider
 from pal_shell_native.runtime import NativeExecutionRuntime, native_action
 from pal_shell_native.output_contract import output_result
 from pal_shell_native.remote_contract import RemoteFailure
@@ -219,7 +219,7 @@ class ContractReviewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(marker.read_text(), 'once')
 
     async def test_start_and_shutdown_do_not_claim_completed_readiness(self):
-        provider = NativeExecutionProvider(runtime=self.runtime)
+        provider = RemoteTargetProvider()
         route = {'target': 1, 'target_name': 'remote', 'binding': 'configured-target'}
         port = SimpleNamespace(
             call=AsyncMock(return_value={'returncode': 7, 'status': 'start_action_completed', 'target': 1, 'readiness': 'unverified'}),

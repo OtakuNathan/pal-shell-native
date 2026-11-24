@@ -72,6 +72,7 @@ def test_native_registry_preserves_discovery_and_shortcut_vocabulary(monkeypatch
     sentinel.__getattr__ = unexpected
     monkeypatch.setitem(sys.modules, '_pal_shell_runtime', sentinel)
     from pal_shell_native.capabilities import build_provider
+    from pal_shell_native.plugin import NativePlugin
     from pal.execution.capability_compiler import compile_provider_subtree
     from pal.execution.runtime import ExecutionRuntime
     (tmp_path / 'config').mkdir()
@@ -90,10 +91,16 @@ shortcut = "pi"
         provider = build_provider(runtime)
         tree = compile_provider_subtree(provider, module_id='execution', lifecycle_scope='runtime', detachable=False)
         runtime.mount_subtree(SimpleNamespace(mounted_subtree=tree))
+        target_tools = {'list_targets', 'start_remote_target', 'shutdown_remote_target'}
+        assert target_tools.isdisjoint(runtime.registry_generation.search_records)
+        remote = NativePlugin(tmp_path).start(None)
+        runtime.hydrate_module_handle(remote)
+        runtime.mount_subtree(remote)
+        assert 'list_remote' not in runtime.registry_generation.search_records
         for domain, query, expected in (
             ('shell', 'read session output', 'read_shell_session'),
             ('terminal', 'write terminal input', 'write_shell_session'),
-            ('remote', 'available machines', 'list_remote'),
+            ('remote', 'available machines', 'list_targets'),
             ('remote host', 'wake host', 'start_remote_target'),
             ('remote', 'power off machine', 'shutdown_remote_target'),
             ('shell', 'run pi command', 'run_shell_pi'),
@@ -102,8 +109,10 @@ shortcut = "pi"
             assert expected in [hit['alias'] for hit in result['hits']], (domain, query, result)
         for alias in ('run_shell', 'read_shell_session', 'write_shell_session', 'run_shell_pi'):
             assert runtime.registry_generation.search_records[alias]['domain'] == 'shell'
-        for alias in ('list_remote', 'start_remote_target', 'shutdown_remote_target'):
-            assert runtime.registry_generation.search_records[alias]['domain'] == 'remote'
+        for alias in target_tools:
+            record = runtime.registry_generation.search_records[alias]
+            assert record['domain'] == record['module_id'] == record['family'] == 'remote'
+        assert runtime.registry_generation.search_records['run_shell']['family'] == 'exec'
         assert not runtime._search_generation(runtime.registry_generation,
             {'domain': 'remote', 'query': 'read_shell_session'})['hits']
         for action in ('read', 'write', 'resize', 'terminate', 'release', 'watch', 'extend', 'unwatch'):
@@ -111,11 +120,14 @@ shortcut = "pi"
             assert f'{action}_shell_session' in [hit['alias'] for hit in hits]
         for query, expected in (
             ('run commands', 'run_shell'), ('read shell sessions', 'read_shell_session'),
-            ('list remote targets', 'list_remote'), ('start remote targets', 'start_remote_target'),
+            ('list remote targets', 'list_targets'), ('start remote targets', 'start_remote_target'),
             ('shutdown remote targets', 'shutdown_remote_target'), ('run pi commands', 'run_shell_pi'),
         ):
             hits = runtime._search_generation(runtime.registry_generation, {'query': query})['hits']
             assert expected in [hit['alias'] for hit in hits], (query, hits)
+        runtime.unmount_subtree(remote)
+        assert target_tools.isdisjoint(runtime.registry_generation.search_records)
+        assert 'run_shell' in runtime.registry_generation.search_records
     finally:
         runtime.shutdown()
 

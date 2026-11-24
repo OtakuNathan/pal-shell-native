@@ -19,7 +19,7 @@ class NativePluginProvider:
                               "远端接入", "远端安装", "远程主机配置", "安装remote端", "添加remote", "配置远端", "云主机接入"),
             capability_refs=(
                 "search_skills", "inject_skill", "search_tools", "run_shell", "call_tool",
-                "list_remote", "install_package", "list_plugins", "rescan_plugins",
+                "list_targets", "install_package", "list_plugins", "rescan_plugins",
                 "manage_plugin",
             ),
             applicability_star=SkillApplicabilitySTAR(

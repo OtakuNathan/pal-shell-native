@@ -15,7 +15,7 @@ an activated Pal installation.
 
 Version 0.6.0 also routes `read_file`, `edit_file`, and `write_file` through this
 resolver. IDs remain integers; names and shortcuts match exactly without
-converting numeric strings to IDs. Copy `name` from `list_remote` for a string
+converting numeric strings to IDs. Copy `name` from `list_targets` for a string
 selector, or pass its `target` as a JSON integer. An unmatched quoted ID reports
 the valid integer and configured name when the ID exists. The worker owns file authority and advertises
 `file_protocol_version=1`. Pal sends post-budget delivery ACKs and synchronizes
@@ -61,8 +61,9 @@ must not share ownership. Private keys never appear in tool parameters or result
   ID and retries retained output/ACK delivery internally. These are not model tools.
   Exhausted recovery reports unavailable output or an unknown execution outcome;
   neither authorizes replay of the command or input.
-- `list_remote(refresh=False)`: always includes local target 0 and configured
-  remote entries even when offline. Configured facts and timestamped worker probes
+- `list_targets(refresh=False)` (replaces `list_remote`): provided by the `remote`
+  plugin; by default it includes local target 0 and configured remote entries
+  even when offline. Configured facts and timestamped worker probes
   are separate. Summaries include `management.privilege` and `management.shutdown`,
   with `source` (`configured`, `last_known`, `probe`, or `unknown`) and observation
   time. Capability-only observations persist under `data/remote-capabilities`,
@@ -466,7 +467,7 @@ sudoers, worker fragments and `NEXT_STEPS.txt`; no password is requested.
 The final message prints the actual remote absolute path and quoted `cat` command.
 An administrator reviews and installs these files and runs `visudo -c`. Preserve
 identity/configuration and coordinate active sessions before activation. The wizard
-does not install root files, change services or claim sudo E2E passed. `list_remote`
+does not install root files, change services or claim sudo E2E passed. `list_targets`
 separates configured support from a timestamped helper/sudoers installation probe.
 Verify an actual approved `id` if general commands are enabled, or `apt update`
 under the default policy, separately.
@@ -596,7 +597,7 @@ owner-authorized E2E, never an installation test.
 
 ## Target discovery output
 
-`list_remote(refresh=false, target=null, view="summary")` defaults to compact
+`list_targets(refresh=false, target=null, view="summary")` defaults to compact
 target/readiness facts. Select `view="detail"` for resources, quotas, privilege
 and protocol diagnostics. `target=ID` limits both returned rows and refresh probes
 to that target; `target=0` stays local without querying the remote hub. Unknown

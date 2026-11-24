@@ -11,9 +11,10 @@ from pal.execution.targets import ExecutionTarget, TARGET_DESCRIPTION
 from pal.execution.tool_facade import EmptyToolInput, StrictToolModel, StructuredToolOutput, ToolGuidance, NextToolHint, ToolRejectedError
 from pal.execution.tool_semantics import DIRECT_CONTROL, INDIRECT_CONTROL, INDIRECT_LOCAL_READ
 from pal.shared.result_rendering import render_structured_for_llm
-from pal.shared import RuntimeStatus, capability_action
+from pal.shared import RuntimeStatus, capability_action, capability_node
 
 from .output_contract import PendingOutput, output_result
+from .skills import NativePluginProvider
 from .tools import RunInput, SessionInput, session_argument_schema
 from .guidance import REMOTE_RUN_GUIDANCE, RESIDENT_SESSION_GUIDANCE
 
@@ -25,7 +26,7 @@ class NativeRunInput(RunInput):
 
 class RemoteStartInput(StrictToolModel):
     target: ExecutionTarget
-    action: str = Field(min_length=1, description="Exact start action advertised for this target by list_remote.")
+    action: str = Field(min_length=1, description="Exact start action advertised for this target by list_targets.")
     wait_ready_ms: int = Field(default=0, ge=0, le=300000, description="After a successful startup action, wait up to this long for the authenticated worker and shell to become ready. Probes retry; the startup action does not.")
 
 
@@ -446,7 +447,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
     )
     def shell_status(self, call):
         owner = call.meta["execution_runtime"].shell_owner
-        return self._result({"sessions": [
+        return _result({"sessions": [
             {"session_id": sid, "cmd": item["cmd"], "watching": item.get("watching", True),
              "last_observed_status": item.get("latest_status", "running"), "target": item.get("target", 0),
              **({"observation_error": item["observation_error"]} if item.get("observation_error") else {})}
@@ -472,27 +473,32 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
                     await owner.shell.sync_target(target)
             targets.extend({'target': item['target'], 'execution': item.get('execution', {})}
                            for item in await owner.remote_port.list(False))
-        return self._result({**payload, 'targets': targets})
+        return _result({**payload, 'targets': targets})
+
+
+@capability_node(namespace="operation", scope="module", kind="module", source="plugin:remote", target_kind="module")
+class RemoteTargetProvider(NativePluginProvider):
+    """Publish target management only from the resident remote plugin handle."""
 
     @capability_action(
-        namespace="operation", scope="module", family="exec", action_name="remote_list", aliases=("list_remote",),
+        namespace="operation", scope="module", family="remote", action_name="remote_list", aliases=("list_targets",),
         InputModel=ListRemoteInput, OutputModel=StructuredToolOutput, execution=INDIRECT_LOCAL_READ,
-        async_handler_name="list_remote_async", metadata={"background_execution": True, "native_shell_action": "list_remote"}, guidance=ToolGuidance(
+        async_handler_name="list_targets_async", metadata={"background_execution": True, "native_shell_action": "list_targets"}, guidance=ToolGuidance(
             search_domain="remote",
             search_domain_aliases=("remote host",),
             search_domain_description="Discover targets and manage startup/shutdown; execute commands and manage sessions in shell.",
             search_terms=('host', 'hosts', 'worker', 'workers', 'machine', 'machines', 'connection', 'connectivity', 'readiness', 'available', 'configured'),
             search_objects=('target', 'targets'),
-            purpose="List execution targets and their readiness; defaults to a compact summary.",
+            purpose="List the local host (target 0) and configured remote execution targets, with their readiness.",
             use_when="Find a target or inspect readiness. Summary includes configured/last-known privilege and management facts with source/time; these do not establish current availability. Use refresh=true to verify, optionally with wait_ready_ms for a booting target. Limit refresh to a known target. Choose view=detail for resources/protocol diagnostics. Inspect probe_error; failure alone does not establish a need to wake the machine.",
             do_not_use_when="A returned session already fixes its target.",
             failure_next_steps="Unreachable entries remain valid targets. Inspect probe_error; connection or authentication failure does not prove a startup action is needed. For deeper diagnosis, repeat with the target ID and view=detail.",
         ),
     )
-    def list_remote(self, call):
+    def list_targets(self, call):
         raise RuntimeError("Use asynchronous target discovery")
 
-    async def list_remote_async(self, call):
+    async def list_targets_async(self, call):
         owner = call.meta["execution_runtime"].shell_owner
         import os
         import platform
@@ -514,7 +520,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
         view = call.args.get("view", "summary")
         if view == "summary":
             items = [_target_summary(item) for item in items]
-        result = self._result({"targets": items, "remote_attached": owner.remote_port is not None, "view": view})
+        result = _result({"targets": items, "remote_attached": owner.remote_port is not None, "view": view})
         startable = [(item["target"], item.get("name"), item.get("start_actions"))
                      for item in items if item.get("target") and item.get("needs_start") and item.get("start_actions")]
         if startable:
@@ -528,7 +534,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
         return result
 
     @capability_action(
-        namespace="operation", scope="module", family="exec", action_name="remote_start", aliases=("start_remote_target",),
+        namespace="operation", scope="module", family="remote", action_name="remote_start", aliases=("start_remote_target",),
         InputModel=RemoteStartInput, OutputModel=StructuredToolOutput, execution=INDIRECT_CONTROL,
         async_handler_name="remote_start_async", metadata={"background_execution": True, "native_shell_action": "remote_start"}, guidance=ToolGuidance(
             search_domain="remote",
@@ -537,9 +543,9 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
             search_objects=("target", "targets"),
             search_terms=("wake", "waking", "boot", "startup"),
             purpose="Invoke one preconfigured target startup action (wake or service start). Optionally wait_ready_ms for the authenticated worker and shell; action completion alone does not prove readiness.",
-            use_when="list_remote reports a configured wake or user-service start action that is needed.",
+            use_when="list_targets reports a configured wake or user-service start action that is needed.",
             do_not_use_when="A target is already available; this is not command replay or worker restart.",
-            failure_next_steps="Inspect the startup action's returncode separately from readiness. If not ready, use list_remote(refresh=true, wait_ready_ms=...) on this target; do not repeat the startup action just to probe.",
+            failure_next_steps="Inspect the startup action's returncode separately from readiness. If not ready, use list_targets(refresh=true, wait_ready_ms=...) on this target; do not repeat the startup action just to probe.",
         ),
     )
     def remote_start(self, call):
@@ -548,17 +554,17 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
     async def remote_start_async(self, call):
         owner = call.meta["execution_runtime"].shell_owner
         payload = dict(await owner.shell._port().call('start', dict(call.args)))
-        result = self._result(payload, status=RuntimeStatus.ERROR if payload.get("returncode", 0) != 0 else RuntimeStatus.OK)
+        result = _result(payload, status=RuntimeStatus.ERROR if payload.get("returncode", 0) != 0 else RuntimeStatus.OK)
         from pal.execution.tool_facade import ToolAffordance
         from dataclasses import replace
         if payload.get("readiness") == "ready" or payload.get("returncode", 0) != 0:
             return result
-        return replace(result, affordances=[ToolAffordance(tool="call_tool", arguments={"name": "list_remote", "args": {
+        return replace(result, affordances=[ToolAffordance(tool="call_tool", arguments={"name": "list_targets", "args": {
             "target": call.args["target"], "refresh": True, "wait_ready_ms": 30000}},
             reason="Wait for worker/shell readiness without repeating the startup action.")])
 
     @capability_action(
-        namespace="operation", scope="module", family="exec", action_name="remote_power", aliases=("shutdown_remote_target",),
+        namespace="operation", scope="module", family="remote", action_name="remote_power", aliases=("shutdown_remote_target",),
         InputModel=RemotePowerInput, OutputModel=StructuredToolOutput, execution=INDIRECT_CONTROL,
         async_handler_name="remote_power_async", metadata={"background_execution": True, "native_shell_action": "remote_power"}, guidance=ToolGuidance(
             search_domain="remote",
@@ -567,7 +573,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
             search_terms=('power', 'off', 'shutdown', 'stop', 'machine', 'host', 'worker'),
             search_objects=('target', 'targets'),
             purpose="Request target shutdown after a single human approval and atomic worker busy check. Accepted does not prove power-off; unknown is an unconfirmed outcome, not success.",
-            use_when="list_remote reports management.shutdown.supported=true and the target owner authorizes shutdown.",
+            use_when="list_targets reports management.shutdown.supported=true and the target owner authorizes shutdown.",
             do_not_use_when="Only disconnecting the plugin or stopping one command is intended; never shut down this Pal host.",
             failure_next_steps="Accepted does not prove power-off. An unknown outcome must not be treated as success; busy rejects without scheduling later shutdown.",
         ),
@@ -582,12 +588,12 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
         payload['target_name'] = resolved['target_name']
         payload["shutdown_confirmed"] = False
         payload["outcome_note"] = "Accepted does not prove power-off; an unknown outcome must not be repeated automatically."
-        return self._result(payload, status=RuntimeStatus.ERROR if payload.get("status") == "unknown" else RuntimeStatus.OK)
+        return _result(payload, status=RuntimeStatus.ERROR if payload.get("status") == "unknown" else RuntimeStatus.OK)
 
-    @staticmethod
-    def _result(payload, *, status=RuntimeStatus.OK):
-        text = render_structured_for_llm(payload)
-        return CapabilityResult(status=status, structured=payload, text=text, llm_text=text)
+
+def _result(payload, *, status=RuntimeStatus.OK):
+    text = render_structured_for_llm(payload)
+    return CapabilityResult(status=status, structured=payload, text=text, llm_text=text)
 
 
 def build_provider(runtime):

@@ -81,7 +81,7 @@ def resolve_target(targets, value):
                 f'Pass the JSON integer {numeric_hint.target} or exact name {json.dumps(numeric_hint.name)}.')
         raise RemoteFailure('ambiguous_target' if matches else 'invalid_target',
                             'Target alias is ambiguous' if matches else
-                            'Target is not configured. Use an exact name, shortcut or JSON integer ID from list_remote.')
+                            'Target is not configured. Use an exact name, shortcut or JSON integer ID from list_targets.')
     target = next(iter(matches.values()))
     binding = hashlib.sha256(json.dumps(asdict(target), sort_keys=True).encode()).hexdigest()
     return {'target': target.target, 'target_name': target.name,
