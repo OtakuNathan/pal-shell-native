@@ -34,5 +34,6 @@ def output_since(loaded: Mapping[str, Any], offsets: Mapping[str, int]) -> dict[
     if loaded.get("_output_snapshots"):
         return result
     for stream in ("stdout", "stderr"):
-        result[stream] = loaded.get(stream + "_bytes", b"")[offsets.get(stream, 0):].decode("utf-8", errors="replace")
+        start = offsets.get(stream, 0) - loaded.get("_output_offsets", {}).get(stream, 0)
+        result[stream] = loaded.get(stream + "_bytes", b"")[max(0, start):].decode("utf-8", errors="replace")
     return result

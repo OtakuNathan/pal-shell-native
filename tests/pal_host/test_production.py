@@ -420,18 +420,18 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*tuple(self.owner.observations.acking.values()))
         self.assertFalse(path.exists())
 
-    async def test_paged_live_result_keeps_status_without_static_menu(self):
+    async def test_empty_live_result_keeps_status_without_spilling(self):
         result = await self.runtime.execute_tool_async(new_tool_call(name="run_shell", args={
             "cmd": "sleep 60", "wait_ms": 0}),
             budget=ToolCallBudget(max_output_chars=10, preview_chars=10))
         self.assertTrue(result.ok, result.text)
-        self.assertTrue(result.snapshot_refs)
-        header, _ = json.JSONDecoder().raw_decode(result.invocation_result.llm_text)
+        self.assertFalse(result.snapshot_refs)
+        self.assertEqual(result.invocation_result.llm_text, "")
+        header = json.loads(result.llm_text.split("Tool result metadata: ", 1)[1])["shell"]
         self.assertEqual(header["status"], "running")
         self.assertNotIn("request_id", header)
         self.assertNotIn("runtime_epoch", header)
         hints = result.invocation_result.affordances
-        self.assertIn(result.snapshot_refs[0].path, result.llm_text)
         self.assertEqual(len(hints), 1)
         self.assertEqual(hints[0].arguments, {'name': 'read_shell_session', 'args': {
             'session_id': result.structured['session_id'], 'wait_ms': 1000}})
@@ -469,14 +469,16 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             raise OSError("pager unavailable")
         self.runtime.result_snapshots.capture_chunks = fail
         budget = ToolCallBudget(max_output_chars=100, preview_chars=50)
-        call = new_tool_call(name="run_shell", args={"cmd": "printf preserved"})
-        result = await self.runtime.execute_tool_async(call, budget=budget)
+        call = new_tool_call(name="run_shell", args={"cmd": "head -c 101 /dev/zero"})
+        from pal_shell_native.recovery import MAX_ATTEMPTS
+        with patch('pal_shell_native.recovery.RETRY_DELAYS', (0,)):
+            result = await self.runtime.execute_tool_async(call, budget=budget)
         self.assertTrue(result.ok)
-        self.assertTrue(result.invocation_result.output_error)
+        self.assertIn("pager unavailable", result.structured["output_error"])
         hints = result.invocation_result.affordances
         self.assertEqual(len(hints), 1)
         self.assertEqual(hints[0].arguments, {'name': 'read_shell_session', 'args': {'output_ref': call.call_id}})
-        self.assertEqual(len(attempts), 1)
+        self.assertEqual(len(attempts), MAX_ATTEMPTS)
         self.assertFalse(self.owner.completion_blocked)
         self.assertNotIn('shell_recover_output', result.text)
         self.assertNotIn('acknowledg', result.text)

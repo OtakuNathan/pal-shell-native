@@ -4,13 +4,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from pal.execution.contracts import CapabilityResult
-from pal.execution.tool_facade import EffectOutcome, EffectReceipt
+from pal.execution.tool_facade import CompleteResult, EffectOutcome, EffectReceipt
 from pal.shared.result_rendering import render_structured_for_llm
 from pal.shared import RuntimeStatus
 from pal.shared.diagnostics import diagnostic_reason
 
 from .adapter import TERMINAL
 from .guidance import NONZERO_EXIT_GUIDANCE, RUNNING_SESSION_GUIDANCE
+
+SHELL_SNAPSHOT_COVERAGE = "shell status and captured stdout/stderr"
 
 
 def result_guidance(result):
@@ -36,27 +38,52 @@ def result_guidance(result):
     return ""
 
 
-def output_result(result):
+def shell_payload(result):
     # Control receipts, epochs, cursors and journal IDs never enter model text.
     fields = ("session_id", "target", "target_name", "status", "returncode", "signal", "error",
               "stdout", "stderr", "tty", "watching", "has_deadline", "remaining_ms",
               "has_wake", "wake_remaining_ms", "truncated", "output_error", "observation_error")
     payload = {key: result[key] for key in fields if key in result}
-    if result.get("status") not in TERMINAL:
+    if result.get("status") not in TERMINAL and result.get("status") != "released":
         payload["returncode"] = None
     for key in ("error", "output_error", "observation_error"):
         if payload.get(key):
             payload[key] = diagnostic_reason(payload[key])
-    text = render_structured_for_llm(payload)
-    if result.get('target_name'):
-        text += f"\nTarget: {result['target_name']} ({result.get('target', 0)})"
+    return payload
+
+
+def with_target_label(text, payload):
+    if payload.get('target_name'):
+        text += f"\nTarget: {payload['target_name']} ({payload.get('target', 0)})"
+    return text
+
+
+def shell_receipt_text(payload):
+    return with_target_label(render_structured_for_llm(payload), payload)
+
+
+@dataclass(frozen=True)
+class ShellOutput(CapabilityResult):
+    stream_body: str = ""
+
+
+class ShellCompleteResult(CompleteResult):
+    shell_metadata: dict
+
+
+def output_result(result):
+    payload = shell_payload(result)
+    text = shell_receipt_text(payload)
     if result.get("_snapshot_text"):
         text += "\n" + result["_snapshot_text"]
     # The native snapshot has returncode=None on terminal failure only when no
     # process was spawned (runtime.cpp: snapshot/has_returncode). A failure after
     # spawn still has a returncode and cannot erase already-applied effects.
     not_started = result.get("status") == "failed" and "returncode" in result and result["returncode"] is None
-    return CapabilityResult(status=RuntimeStatus.OK, structured=payload, text=text, llm_text=text,
+    body = result.get("_snapshot_text") or "\n".join(
+        f"{stream}:\n{payload[stream]}" for stream in ("stdout", "stderr") if payload.get(stream)
+    )
+    return ShellOutput(status=RuntimeStatus.OK, structured=payload, text=text, llm_text=text, stream_body=body,
                             effect_receipt=EffectReceipt(outcome=EffectOutcome.NOT_STARTED if not_started else EffectOutcome.APPLIED),
                             recovery_hint=result_guidance(result),
                             snapshot_refs=tuple(result.get("_output_snapshots", ())))

@@ -79,15 +79,47 @@ class ContractReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('rg/grep exit 1 means no matches', metadata['recovery'])
         self.assertIn('do not repeat them automatically', metadata['recovery'])
 
+    async def test_shell_budget_counts_only_stream_characters(self):
+        for count in (0, 680, 700, 701):
+            with self.subTest(count=count):
+                command = f"python3 -c 'import sys; sys.stderr.write(chr(30028) * {count})'; exit 7"
+                result = await self.runtime.execute_tool_async(new_tool_call(name='run_shell', args={'cmd': command}),
+                    turn_id='test', budget=ToolCallBudget(max_output_chars=700, preview_chars=100))
+                body, suffix = result.llm_text.rsplit('Tool result metadata: ', 1)
+                facts = json.loads(suffix)['shell']
+                self.assertEqual((facts['status'], facts['returncode']), ('exited', 7))
+                self.assertNotIn('stderr', facts)
+                self.assertNotIn('returncode', body)
+                self.assertEqual(len(result.snapshot_refs), int(count > 700))
+                if count <= 700:
+                    self.assertEqual(body.strip(), ('stderr:\n' + '界' * count) if count else '')
+                else:
+                    self.assertIn('界', body)
+                    self.assertNotIn('�', body)
+                    self.assertIn('[output omitted]', body)
+                    self.assertIn('界' * count, Path(result.snapshot_refs[0].path).read_text())
+
     async def test_paged_nonzero_exit_keeps_recovery_and_full_output(self):
-        result = await self.runtime.execute_tool_async(new_tool_call(name='run_shell', args={
-            'cmd': "printf '%06000d' 1; printf specific-stderr-tail >&2; exit 7"}),
-            turn_id='test', budget=ToolCallBudget(max_output_chars=500, preview_chars=100))
-        self.assertTrue(result.snapshot_refs)
-        self.assertIn('"returncode":7', result.llm_text)
-        self.assertIn('rg/grep exit 1 means no matches', result.llm_text)
-        snapshots = '\n'.join(Path(ref.path).read_text() for ref in result.snapshot_refs)
-        self.assertIn('specific-stderr-tail', snapshots)
+        for cap in (80, 800):
+            with self.subTest(cap=cap):
+                result = await self.runtime.execute_tool_async(new_tool_call(name='run_shell', args={
+                    'cmd': "printf 'stdout-head\\n%06000d\\n' 1; printf 'stderr-head\\n%06000d\\nspecific-stderr-tail' 2 >&2; exit 7"}),
+                    turn_id='test', budget=ToolCallBudget(max_output_chars=cap, preview_chars=100))
+                self.assertEqual(len(result.snapshot_refs), 1)
+                self.assertEqual(result.llm_text.count('"returncode":7'), 1)
+                self.assertEqual(result.llm_text.count('"status":"exited"'), 1)
+                self.assertEqual(result.llm_text.count('Output snapshot:'), 1)
+                self.assertIn('rg/grep exit 1 means no matches', result.llm_text)
+                if cap == 800:
+                    self.assertIn('stdout-head', result.llm_text)
+                    self.assertIn('specific-stderr-tail', result.llm_text)
+                    self.assertIn('[output omitted]', result.llm_text)
+                    self.assertLessEqual(len(result.invocation_result.llm_text), cap)
+                snapshot = Path(result.snapshot_refs[0].path).read_text()
+                facts, streams = snapshot.split('\n\n', 1)
+                self.assertEqual(json.loads(facts.splitlines()[0]), result.structured)
+                self.assertEqual(streams, f'stdout:\nstdout-head\n{1:06000d}\n\nstderr:\nstderr-head\n{2:06000d}\nspecific-stderr-tail\n')
+                self.assertNotIn('Output snapshot:', snapshot)
 
     async def test_launch_failure_has_no_applied_effect_and_retains_cause(self):
         with tempfile.TemporaryDirectory() as root:

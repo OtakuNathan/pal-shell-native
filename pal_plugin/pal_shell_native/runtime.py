@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import suppress, asynccontextmanager
 import asyncio
+from dataclasses import replace
 
 from pal.execution.contracts import CapabilityResult
 from pal.execution.runtime import ExecutionRuntime
@@ -9,10 +10,11 @@ from pal.execution.tool_facade import (
     CompleteResult, EffectOutcome, EffectReceipt, ToolRejectedError,
     ToolAffordance, ToolExecutionError,
 )
-from pal.shared.result_rendering import render_structured_for_llm
 
 from .adapter import ShellRuntime, ShellRejected, TERMINAL, READ_EFFECTS
-from .output_contract import PendingOutput, output_result
+from .output_contract import (
+    PendingOutput, SHELL_SNAPSHOT_COVERAGE, ShellCompleteResult, ShellOutput, output_result, with_target_label,
+)
 from .tools import session_affordances
 from .capabilities import SESSION_CAPABILITIES
 from pal_shell_contracts import RemoteFailure
@@ -634,22 +636,46 @@ class NativeExecutionRuntime(ExecutionRuntime):
         result = super()._normalize_invocation_result(record, call, raw, **kwargs)
         if not native_action(record):
             return result
+        if isinstance(raw, ShellOutput) and isinstance(result, CompleteResult):
+            facts = {key: value for key, value in raw.structured.items() if key not in {"stdout", "stderr"}}
+            result = ShellCompleteResult(**{**vars(result), "llm_text": raw.stream_body}, shell_metadata=facts)
         pending = self.shell_owner.pending.get(call.call_id)
-        if isinstance(result, (CompleteResult,)):
-            if pending:
-                pending.prepared = True
-                if result.output_error:
-                    pending.failure = result.output_error
+        if pending and isinstance(result, CompleteResult):
+            pending.prepared = True
             payload = raw.structured if isinstance(raw, CapabilityResult) else getattr(raw, "output", None)
-            if isinstance(payload, dict):
-                if pending and payload.get("output_error"):
-                    pending.failure = payload["output_error"]
-                updates = {}
-                if getattr(result, "snapshot_refs", ()):
-                    header = {key: value for key, value in payload.items() if key not in {"stdout", "stderr"}}
-                    updates["llm_text"] = render_structured_for_llm(header) + "\nOutput preview (complete snapshot available in the referenced file):\n" + result.llm_text
-                result = result.model_copy(update=updates)
+            if result.output_error:
+                pending.failure = result.output_error
+            if isinstance(payload, dict) and payload.get("output_error"):
+                pending.failure = payload["output_error"]
         return result
+
+    @staticmethod
+    def _invocation_metadata_values(result, **kwargs):
+        metadata = ExecutionRuntime._invocation_metadata_values(result, **kwargs)
+        if isinstance(result, ShellCompleteResult):
+            metadata["shell"] = result.shell_metadata
+        return metadata
+
+    @classmethod
+    def _canonical_result_from_invocation(cls, alias, call_id, result):
+        canonical = super()._canonical_result_from_invocation(alias, call_id, result)
+        if isinstance(result, ShellCompleteResult):
+            rendered = cls._render_invocation_for_llm(result)
+            return replace(canonical, text=with_target_label(rendered, result.shell_metadata), llm_text=rendered)
+        return canonical
+
+    def _budget_invocation_result(self, result, call, *, budget, turn_id):
+        if isinstance(result, ShellCompleteResult):
+            limit = self._resolve_char_limit(budget) if budget else None
+            if limit is None or sum(len(result.output.get(s) or "") for s in ("stdout", "stderr")) <= limit:
+                return result
+        if (isinstance(result, CompleteResult) and len(result.snapshot_refs) == 1
+                and result.snapshot_refs[0].coverage == SHELL_SNAPSHOT_COVERAGE
+                and result.snapshot_refs[0].origin_call_id == call.call_id):
+            # The owner already bounded the preview and saved the full receipt.
+            # Even a tiny budget must retain the status and the one snapshot link.
+            return result
+        return super()._budget_invocation_result(result, call, budget=budget, turn_id=turn_id)
 
     def _finalize_invocation_result(self, generation, call, result, **kwargs):
         result = super()._finalize_invocation_result(generation, call, result, **kwargs)

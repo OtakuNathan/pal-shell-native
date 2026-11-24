@@ -13,6 +13,7 @@ from pal.execution.tool_semantics import DIRECT_CONTROL, INDIRECT_CONTROL, INDIR
 from pal.shared.result_rendering import render_structured_for_llm
 from pal.shared import RuntimeStatus, capability_action
 
+from .output_contract import PendingOutput, output_result
 from .tools import RunInput, SessionInput, session_argument_schema
 from .guidance import REMOTE_RUN_GUIDANCE, RESIDENT_SESSION_GUIDANCE
 
@@ -220,7 +221,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
                 await owner.shell.release_output(pending.result)
                 owner.pending.pop(output_ref, None)
                 owner.forget_session(pending.result.get("session_id", 0))
-                return self._result({"status": "released"})
+                return output_result({"status": "released"})
             borrowed = transient and (pending.borrowed or pending.turn_id != turn_id)
             return await owner.stage(call, pending.result, recovery_of=output_ref, borrowed=borrowed)
         if args.get("action", "read") == "read":
@@ -252,14 +253,13 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
                     session.pop("output_failure_reported", None)
             if owner.events is not None:
                 owner.events.invalidate(sid, result)
-            from .output_contract import output_result, PendingOutput
             raw = output_result(result)
             owner.pending[call.meta["tool_call"].call_id] = PendingOutput(
                 result, str(call.meta.get("turn_id") or ""), raw=raw, covers_output=False)
             return raw
         if result["status"] == "released":
             owner.forget_session(result["session_id"])
-            return self._result({"session_id": result["session_id"], "status": "released"})
+            return output_result({"session_id": result["session_id"], "status": "released"})
         return await owner.stage(call, result, borrowed=borrowed)
 
 
