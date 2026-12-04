@@ -173,9 +173,11 @@ it to retry an unknown operation.
 macOS retains Keychain and protected askpass: the OS tool prompts without echo.
 Never enroll passwords via Pal shell/PTY or conversation. Windows has neither sudo
 nor power management. Ordinary shell remains available without sudo setup.
-Always hand off the actual remote absolute path to NEXT_STEPS.txt and a shell-quoted
-cat command; do not merely say "follow NEXT_STEPS.txt". The default remote directory
-is ~/.local/share/pal-shell-sudo-setup/setup-*/. If lost, inspect filenames; do not
+On Linux hand off the actual shell-quoted install-root.py invocation printed by
+the wizard and the worker fragment location. Do not ask the user to open a
+separate instruction file. On macOS hand off the actual NEXT_STEPS.txt path and
+quoted cat command for its distinct setup flow. The default remote directory is
+~/.local/share/pal-shell-sudo-setup/setup-*/. If lost, inspect filenames; do not
 repeat credential enrollment just to locate instructions. Distinguish generated
 templates, installed protected helpers, installation probe and an approved operation
 verified. On Mac also distinguish stored credentials from readable Keychain.

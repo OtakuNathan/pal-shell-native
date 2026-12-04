@@ -229,12 +229,12 @@ Enable it in both the installed root policy and worker configuration; old polici
 keep their APT-only permissions. Shutdown is separately opt-in and
 still requires approval; cloud/Windows/Mac power must remain disabled.
 
-The wizard generates a fixed no-argument sudoers helper, root policy, worker
-fragment and `NEXT_STEPS.txt`. It prints the exact remote absolute path and quoted
-`cat` command, including for output directories containing spaces. The default is
-`~/.local/share/pal-shell-sudo-setup/setup-*/`. Linux setup also copies a complete
-extracted standalone worker bundle into that directory and generates
-`install-root.py` plus `INSTALL_MANIFEST.json`. When running from a wheel/venv,
+The Linux wizard generates a fixed no-argument sudoers helper, root policy,
+worker fragment, a complete extracted standalone worker bundle,
+`install-root.py` and `INSTALL_MANIFEST.json`. It prints the exact shell-quoted
+installer command, including for output directories containing spaces; no separate
+`NEXT_STEPS.txt` is generated. The default directory is
+`~/.local/share/pal-shell-sudo-setup/setup-*/`. When running from a wheel/venv,
 provide the extracted bundle path; when running the standalone worker, its own
 bundle is the default. A venv is not a protected standalone bundle.
 
@@ -257,14 +257,15 @@ or authorization to interrupt tasks. The manifest detects changes since setup,
 not publisher authenticity: start with trusted release assets.
 
 Installation does not run apt, store passwords, merge the worker configuration or
-restart services. Follow `NEXT_STEPS.txt` to activate the worker configuration and
-verify one approved operation separately. The helper
+restart services. Merge the generated worker configuration fragment, coordinate
+active work before restarting the worker, and verify one approved operation separately. The helper
 independently verifies signed operations and durably reserves each ID before
 execution. Retain its root journal through upgrades; an uncertain operation must
 be queried, never reexecuted by deleting state. NOPASSWD must not be granted to a
 shell, apt directly, or the old arbitrary-command helper.
 
-macOS retains Keychain, protected askpass and its explicit STORE prompt. Windows
+macOS retains Keychain, protected askpass, its explicit STORE prompt and
+`NEXT_STEPS.txt` for the separate macOS setup path. Windows
 remains unsupported for sudo/power. The wizard neither activates services nor
 claims E2E. Verify approved `id` when general Linux commands are enabled, or
 `apt update` under the default APT policy (approved `id` on Mac), separately.

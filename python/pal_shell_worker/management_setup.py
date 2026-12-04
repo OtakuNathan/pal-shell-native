@@ -17,7 +17,7 @@ def main(config):
     if not sys.stdin.isatty():
         print('Open your own terminal to select management actions.',file=sys.stderr)
         return 1
-    instructions = None
+    installer_path = None
     try:
         print('Linux signed management: no sudo password or keyring is used. Each action requires Pal approval.')
         print('To change an existing installation, rerun this wizard and install the new policy, then merge worker-sudo.toml.')
@@ -70,57 +70,22 @@ def main(config):
                     'files':{name:installer['file_hash'](directory/name) for name in
                              ('management.toml','pal-shell-manage','pal-shell-management.sudoers')}}
         (directory/'INSTALL_MANIFEST.json').write_text(json.dumps(manifest, sort_keys=True, indent=2)+'\n')
-        instructions = directory/'NEXT_STEPS.txt'
-        q=shlex.quote
-        instructions.write_text(f'''Signed management for worker {config.worker_id}, target {target}, account {account}.
-No password was requested or saved. No service or installed configuration was changed.
-
-Recommended administrator installation, after reviewing install-root.py,
-INSTALL_MANIFEST.json and the policy/sudoers files:
-  sudo /usr/bin/python3 -I {q(str(directory/'install-root.py'))}
-
-The prepared directory includes the complete worker bundle. The manifest detects
-changes since preparation; it is not a publisher signature. Use trusted release
-assets. The installer copies and verifies files in a root-owned staging directory,
-runs visudo -cf and visudo -c, and backs up replaced configuration. It restores
-configuration if publication/validation fails. Identical bundles can be reused;
-a different existing bundle requires a new versioned destination. Pending root
-operations must be reconciled first. Root journals are never deleted.
-No apt command, password storage, worker configuration change or service restart
-is performed by the installer. After it succeeds, continue at step 3 below.
-
-Manual equivalent (optional):
-
-1. Install the COMPLETE matching worker bundle at {executable}.
-   Its program, dependencies and parent paths must be root-owned and not writable
-   by group/others. Do not point a root launcher at a user-writable virtualenv.
-2. In an administrator terminal, review these generated files, then install:
-   sudo install -d -o root -g root -m 0755 /usr/local/etc /usr/local/libexec
-   sudo install -d -o root -g root -m 0700 /var/lib/pal-shell-management
-   sudo install -o root -g root -m 0644 {q(str(directory/'management.toml'))} /usr/local/etc/pal-shell-management.toml
-   sudo install -o root -g root -m 0755 {q(str(directory/'pal-shell-manage'))} /usr/local/libexec/pal-shell-manage
-   sudo visudo -cf {q(str(directory/'pal-shell-management.sudoers'))}
-   sudo install -o root -g root -m 0440 {q(str(directory/'pal-shell-management.sudoers'))} /etc/sudoers.d/pal-shell-management
-   sudo visudo -c
-   Never grant NOPASSWD to apt, shutdown, a shell, or the old arbitrary-command helper.
-3. Merge worker-sudo.toml into your worker configuration. Preserve SSH, identity,
-   runtime paths and other target settings. Coordinate outstanding tasks/output
-   before a user-managed worker restart. Update the matching Pal wheel/palpkg.
-4. Use run_shell(target={target}, sudo=True, cmd="{'id' if shell_commands else 'apt update'}") and approve once.
-   Installation, helper protection and an actual approved execution are separate checks.
-   Allowed actions: {', '.join(actions)}. Ordinary commands remain unprivileged.
-   General root commands: {'enabled; the entire exact script and cwd require approval' if shell_commands else 'disabled; only the fixed APT actions are enabled'}.
-   Put the command itself in cmd without a sudo prefix; tty must be false.
-   Shutdown policy: {'approval' if shutdown else 'disabled'}. To change it later, rerun --setup-sudo;
-   update BOTH the administrator policy and worker-sudo.toml, then coordinate worker restart.
-   In Pal, verify list_targets reports management.shutdown.supported={'true' if shutdown else 'false'}.
-   shutdown_remote_target(target={target}, action="shutdown") requests a real shutdown after approval;
-   do not use it as an installation probe.
-5. Rollback: remove only /etc/sudoers.d/pal-shell-management, run sudo visudo -c,
-   and restore the previous worker configuration/version after coordinating tasks.
-   Retain the root operation journal for reconciliation; never delete it to replay an operation.
-Existing keyring credentials are untouched. Linux management no longer uses them.
-''')
+        installer_path = directory/'install-root.py'
+        print(f'Signed management for worker {config.worker_id}, target {target}, account {account}.')
+        print('No password was requested or saved. No service or installed configuration was changed.')
+        print('Review the installer, INSTALL_MANIFEST.json, policy and sudoers files; use trusted release assets.')
+        print('The manifest detects changes since preparation, not publisher authenticity.')
+        print('The installer verifies the staged bundle, validates sudoers with visudo -cf and visudo -c,')
+        print('backs up configuration, and rolls back failed publication. Reconcile pending root operations first; retain the journal.')
+        print('No apt command, worker configuration change or service restart is performed by the installer.')
+        print(f'After installation, merge {directory / "worker-sudo.toml"} into the existing worker configuration.')
+        print('Preserve SSH, identity and runtime paths; settle outstanding work before a user-managed restart.')
+        print(f'Allowed actions: {", ".join(actions)}. Ordinary commands remain unprivileged.')
+        print(f'General root commands: {"enabled; the entire exact script and cwd require approval" if shell_commands else "disabled; only the fixed APT actions are enabled"}.')
+        print(f'Shutdown policy: {"approval" if shutdown else "disabled"}; do not use it as an installation probe.')
+        print(f'After installation and activation, verify an individually approved {"id" if shell_commands else "apt update"} operation with Pal.')
+        print('Never grant NOPASSWD directly to a shell, apt or the old arbitrary-command helper.')
+        print('Existing credentials remain untouched. Installation and approved execution are separate checks.')
         print('Management templates prepared; administrator installation is still required.')
         return 0
     except (ValueError,OSError,EOFError) as error:
@@ -130,5 +95,5 @@ Existing keyring credentials are untouched. Linux management no longer uses them
         print('Setup cancelled; installed configuration is unchanged.',file=sys.stderr)
         return 130
     finally:
-        if instructions:
-            print(f'Next step on THIS remote machine: {instructions}\nReview:\n  cat {shlex.quote(str(instructions))}\nInstall from your own terminal:\n  sudo /usr/bin/python3 -I {shlex.quote(str(instructions.parent/"install-root.py"))}')
+        if installer_path is not None:
+            print(f'Install from your own terminal on THIS remote machine:\n  sudo /usr/bin/python3 -I {shlex.quote(str(installer_path))}')

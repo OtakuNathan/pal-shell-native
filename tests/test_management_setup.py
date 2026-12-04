@@ -2,6 +2,7 @@
 import io
 import json
 import runpy
+import shlex
 from pathlib import Path
 import sys
 import tempfile
@@ -23,17 +24,17 @@ class SetupTests(unittest.TestCase):
                                      socket_path=Path('/home/test/worker.sock'), protected_machine_ids=())
             with patch('os.getuid', return_value=1000), patch('os.geteuid', return_value=1000), \
                  patch('pwd.getpwuid', return_value=SimpleNamespace(pw_name='test')), \
-                 patch('sys.stdin.isatty', return_value=True), patch('sys.stdout', io.StringIO()), \
+                 patch('sys.stdin.isatty', return_value=True), patch('sys.stdout', io.StringIO()) as output, \
                  patch('builtins.input', side_effect=['1', '', 'YES', str(bundle), '', directory]):
                 self.assertEqual(management_setup.main(config), 0)
-            path = next(Path(directory).glob('setup-*/NEXT_STEPS.txt'))
+            path = next(Path(directory).glob('setup-*/install-root.py'))
             policy = tomllib.loads((path.parent/'management.toml').read_text())
             worker = tomllib.loads((path.parent/'worker-sudo.toml').read_text())
             self.assertEqual(policy['allowed_actions'], ['apt_update', 'apt_install', 'shell_command'])
             self.assertEqual(worker['management_actions'], policy['allowed_actions'])
             self.assertEqual(worker['shutdown_policy'], 'disabled')
-            self.assertIn('cmd="id"', path.read_text())
-            self.assertIn('entire exact script and cwd require approval', path.read_text())
+            self.assertIn('individually approved id operation', output.getvalue())
+            self.assertIn('entire exact script and cwd require approval', output.getvalue())
 
     def test_shutdown_opt_in_updates_both_policies_without_activating(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -44,17 +45,17 @@ class SetupTests(unittest.TestCase):
                                      socket_path=Path('/home/test/worker.sock'), protected_machine_ids=())
             with patch('os.getuid', return_value=1000), patch('os.geteuid', return_value=1000), \
                  patch('pwd.getpwuid', return_value=SimpleNamespace(pw_name='test')), \
-                 patch('sys.stdin.isatty', return_value=True), patch('sys.stdout', io.StringIO()), \
+                 patch('sys.stdin.isatty', return_value=True), patch('sys.stdout', io.StringIO()) as output, \
                  patch('builtins.input', side_effect=['1', 'YES', '', str(bundle), '', directory]):
                 self.assertEqual(management_setup.main(config), 0)
-            path = next(Path(directory).glob('setup-*/NEXT_STEPS.txt'))
+            path = next(Path(directory).glob('setup-*/install-root.py'))
             policy = tomllib.loads((path.parent/'management.toml').read_text())
             worker = tomllib.loads((path.parent/'worker-sudo.toml').read_text())
             self.assertEqual(policy['allowed_actions'], ['apt_update', 'apt_install', 'shutdown'])
             self.assertEqual(worker['management_actions'], policy['allowed_actions'])
             self.assertEqual(worker['shutdown_policy'], 'approval')
-            self.assertIn('do not use it as an installation probe', path.read_text())
-            self.assertIn('No service or installed configuration was changed', path.read_text())
+            self.assertIn('do not use it as an installation probe', output.getvalue())
+            self.assertIn('No service or installed configuration was changed', output.getvalue())
 
     def test_no_password_default_no_power_and_exact_instructions(self):
         with tempfile.TemporaryDirectory(prefix='setup space ') as directory:
@@ -70,16 +71,19 @@ class SetupTests(unittest.TestCase):
                  patch('sys.stdin.isatty', return_value=True), patch('sys.stdout', output), \
                  patch('builtins.input', side_effect=['1', '', '', str(bundle), '', directory]) as prompt:
                 self.assertEqual(management_setup.main(config), 0)
-            path = next(Path(directory).glob('setup-*/NEXT_STEPS.txt'))
-            self.assertIn(str(path), output.getvalue())
-            self.assertIn("cat '", output.getvalue())
+            path = next(Path(directory).glob('setup-*/install-root.py'))
+            self.assertIn(f"sudo /usr/bin/python3 -I {shlex.quote(str(path))}", output.getvalue())
+            self.assertEqual(output.getvalue().count("sudo /usr/bin/python3 -I"), 1)
+            self.assertNotIn("cat ", output.getvalue())
+            self.assertFalse((path.parent / "NEXT_STEPS.txt").exists())
+            self.assertFalse((path.parent / "INSTRUCTION.txt").exists())
             policy = tomllib.loads((path.parent/'management.toml').read_text())
             self.assertEqual(policy['allowed_actions'], ['apt_update', 'apt_install'])
             self.assertIn('NOPASSWD: /usr/local/libexec/pal-shell-manage ""',
                           (path.parent/'pal-shell-management.sudoers').read_text())
             self.assertEqual(prompt.call_count, 6)
-            self.assertIn('visudo -c', path.read_text())
-            self.assertNotIn('secret-service', path.read_text())
+            self.assertIn('visudo -c', output.getvalue())
+            self.assertNotIn('secret-service', output.getvalue())
             self.assertIn('sudo /usr/bin/python3 -I', output.getvalue())
             script = path.parent/'install-root.py'
             helpers = runpy.run_path(str(script))

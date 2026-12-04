@@ -463,9 +463,10 @@ pal-shell-worker --config /absolute/worker.toml --setup-sudo
 
 Linux asks for target number, optional shutdown and general commands (both disabled by default), protected
 bundle path and output directory. It generates root policy, a fixed launcher,
-sudoers, worker fragments and `NEXT_STEPS.txt`; no password is requested.
-The final message prints the actual remote absolute path and quoted `cat` command.
-An administrator reviews and installs these files and runs `visudo -c`. Preserve
+sudoers, worker fragments and the verified installer bundle; no password is requested.
+The final message prints the actual shell-quoted `install-root.py` invocation,
+not a separate instruction file. An administrator reviews and runs the installer,
+which validates the sudoers configuration. Preserve
 identity/configuration and coordinate active sessions before activation. The wizard
 does not install root files, change services or claim sudo E2E passed. `list_targets`
 separates configured support from a timestamped helper/sudoers installation probe.
