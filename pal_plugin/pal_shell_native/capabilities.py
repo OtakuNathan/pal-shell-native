@@ -179,7 +179,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
         owner = execution.shell_owner
         budget = call.meta.get("budget")
         turn_id = str(call.meta.get("turn_id") or "")
-        continuation = owner.core.state.active_turns.get(turn_id) if owner.core is not None else None
+        continuation = owner.core.active_turn_context(turn_id) if owner.core is not None else None
         lease_id = call.meta["tool_call"].call_id
         owner.input_leases[lease_id] = (execution.result_snapshots, execution.result_snapshots.lease_request(turn_id))
         delivery_context = {"input_lease_id": lease_id, "origin_turn": turn_id, "budget": budget, "binding": getattr(continuation, "delivery_binding", None),
@@ -198,7 +198,6 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
             raise
         sid = result["session_id"]
         if sid:
-            continuation = owner.core.state.active_turns.get(turn_id) if owner.core is not None else None
             owner.sessions[sid] = {**delivery_context, "target": result.get("target", 0)}
         from .adapter import TERMINAL
         if not sid or result["status"] in TERMINAL:

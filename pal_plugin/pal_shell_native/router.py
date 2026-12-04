@@ -339,7 +339,7 @@ class ShellRouter(ShellRuntime):
 
     def _capture_context(self, ticket, cmd, tty, context=None):
         core = self.owner.core
-        continuation = core.state.active_turns.get(ticket.origin_turn) if core else None
+        continuation = core.active_turn_context(ticket.origin_turn) if core is not None else None
         self.operation_context[ticket.operation_id] = {
             'origin_turn': ticket.origin_turn, 'binding': getattr(continuation, 'delivery_binding', None),
             'budget': None, 'cmd': cmd, 'tty': tty, 'target': ticket.target, 'committed': False, **(context or {}),

@@ -19,6 +19,7 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
                 control_scope_key='scope', correlation_id='correlation')
             core = SimpleNamespace(state=SimpleNamespace(active_turns={
                 'turn': SimpleNamespace(delivery_binding=binding)}))
+            core.active_turn_context = core.state.active_turns.get
             approvals = ShellApprovals(SimpleNamespace(core=core))
             async def deliver(delivery, **kwargs):
                 cards.append(delivery.interaction)
@@ -27,7 +28,7 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
                     approvals.decide(ControlAction('shell_privilege_decision', 'execution', spec.interaction_id,
                         args={'decision': 'accept'}, route=spec.route, trusted_actor='owner'))
                 return True
-            core._deliver_control_delivery_async = deliver
+            core.control_runtime = SimpleNamespace(deliver=deliver)
             command = 'pacman -S --noconfirm cmake; printf "a && b ```"'
             args = {'action': 'sudo', 'cmd': command, 'cwd': '/var/tmp',
                     'stdin': 'print("approved stdin")\n',
@@ -54,6 +55,7 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
                         control_scope_key='scope', correlation_id='correlation')
                     core = SimpleNamespace(state=SimpleNamespace(active_turns={
                         'turn': SimpleNamespace(delivery_binding=binding)}))
+                    core.active_turn_context = core.state.active_turns.get
                     approvals = ShellApprovals(SimpleNamespace(core=core))
                     cards = []
                     async def deliver(delivery, **kwargs):
@@ -64,7 +66,7 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
                         if close_failure == 'error':
                             raise RuntimeError('channel offline')
                         await asyncio.Event().wait()
-                    core._deliver_control_delivery_async = deliver
+                    core.control_runtime = SimpleNamespace(deliver=deliver)
                     grant = {'operation_id': 'operation', 'worker_id': 'desktop',
                              'runtime_epoch': 'epoch',
                              'expires_at': datetime.now(timezone.utc).timestamp() + 600}
@@ -105,6 +107,7 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
                         endpoint=SimpleNamespace(endpoint_id=channel,channel_kind=channel),
                         control_scope_key='scope',correlation_id='correlation')
                     core=SimpleNamespace(state=SimpleNamespace(active_turns={'turn':SimpleNamespace(delivery_binding=binding)}))
+                    core.active_turn_context = core.state.active_turns.get
                     approvals=ShellApprovals(SimpleNamespace(core=core))
                     async def deliver(delivery,**kwargs):
                         deliveries.append(delivery)
@@ -118,7 +121,7 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
                             approvals.decide(ControlAction('shell_privilege_decision','execution',spec.interaction_id,
                                 args={'decision':choice},route=spec.route,trusted_actor='owner'))
                         return True
-                    core._deliver_control_delivery_async=deliver
+                    core.control_runtime = SimpleNamespace(deliver=deliver)
                     grant={'operation_id':'operation','worker_id':'desktop','runtime_epoch':'epoch',
                            'expires_at':datetime.now(timezone.utc).timestamp()+(0.02 if choice=='expire' else 30)}
                     action=approvals.request('turn',1,{'action':'sudo','cmd':'apt update'},grant)

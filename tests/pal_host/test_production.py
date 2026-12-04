@@ -35,12 +35,22 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
         self.owner = self.runtime.shell_owner
         self.replies = []
         self.model_inputs = []
+        self.model_turn_ids = []
         original = self.core._execute_turn_effect_async
         async def fake_model(continuation, effect):
             if isinstance(effect, LLMPreflightEffect):
+                self.core.turn_executor._begin_l1_turn(continuation, effect.assembly_context)
                 return EffectResult(status="ok", payload=LLMPreflightAdvice(status="ready"))
             if isinstance(effect, LLMRequestEffect):
-                self.model_inputs.append(effect.assembly_context.event.payload)
+                # Stub only the remote model, not the production prompt projection.
+                self.runtime.prepare_prompt_context(self.memory, continuation,
+                    context_view=self.memory.l1_context_view(continuation.turn_id))
+                opening = effect.assembly_context.event.payload
+                identity = getattr(opening, "metadata", {}).get("observation_id")
+                if identity:
+                    opening = self.memory.l1_store.turns.message(continuation.turn_id, identity)
+                self.model_inputs.append(opening)
+                self.model_turn_ids.append(continuation.turn_id)
                 return EffectResult(status="ok", payload=generation_result_from_values(text="completion received"))
             if isinstance(effect, MailboxReplyEffect):
                 self.replies.append((continuation.delivery_binding, effect.text))
@@ -139,8 +149,15 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
         # A later host read knows more state than the captured event delivers.
         self.owner.observations.record({**event.result, 'has_deadline': True, 'remaining_ms': 1000, 'elapsed_ms': event.result.get('elapsed_ms', 0)})
         await self.pump()
-        turn = next(t for t in self.memory.l1_store.turns.turns if t.turn_id == self.model_inputs[0].message_id)
-        self.assertFalse(turn.metadata['observation_coverage'][NAMESPACE]['states'])
+        turn = next(t for t in self.memory.l1_store.turns.turns if t.turn_id == self.model_turn_ids[0])
+        coverage = turn.metadata['observation_coverage'][NAMESPACE]
+        # The common prompt projector can include newer state separately.
+        # It must not attribute that state revision to the older event.
+        state_proof, = coverage['states'].values()
+        event_proof, = coverage['events'].values()
+        self.assertNotEqual(state_proof['message_id'], event_proof['message_id'])
+        self.assertIn('no new output', self.memory.l1_store.turns.message(
+            turn.turn_id, state_proof['message_id']).text)
         self.assertEqual(turn.metadata['observation_coverage'][NAMESPACE]['outputs'][
             next(iter(turn.metadata['observation_coverage'][NAMESPACE]['outputs']))]['stdout'], event.result['stdout_total'])
 

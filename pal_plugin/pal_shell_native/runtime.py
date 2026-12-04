@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from pal.execution.contracts import CapabilityResult
 from pal.execution.runtime import ExecutionRuntime
+from pal.execution.output_rules import OutputRulesPort, PYTHON_OUTPUT_RULES
 from pal.execution.tool_facade import (
     CompleteResult, EffectOutcome, EffectReceipt, ToolRejectedError,
     ToolAffordance, ToolExecutionError,
@@ -126,9 +127,9 @@ class NativeShellOwner:
                 self.retiring_transient_turns.discard(turn_id)
             elif not self.closed:
                 LOGGER.warning('Temporary shell cleanup failed turn=%s error=%s', turn_id, error)
-                if self.core is not None and turn_id not in self.core.state.active_turns:
-                    self.core.state.diagnostics.append({'kind': 'execution.transient_cleanup_failed',
-                        'turn_id': turn_id, 'error': str(error)})
+                if self.core is not None and self.core.active_turn_context(turn_id) is None:
+                    self.core.control_runtime.record_diagnostic('execution.transient_cleanup_failed',
+                        {'turn_id': turn_id, 'error': str(error)})
                 if again:
                     self.queue_transient_retirement(turn_id)
             if not self.closed:
@@ -659,14 +660,13 @@ class NativeExecutionRuntime(ExecutionRuntime):
         return metadata
 
     @classmethod
-    def _canonical_result_from_invocation(cls, alias, call_id, result):
-        canonical = super()._canonical_result_from_invocation(alias, call_id, result)
+    def _canonical_result_from_invocation(cls, alias, call_id, result, *, output_rules: OutputRulesPort = PYTHON_OUTPUT_RULES):
+        canonical = super()._canonical_result_from_invocation(alias, call_id, result, output_rules=output_rules)
         if isinstance(result, ShellCompleteResult):
-            rendered = cls._render_invocation_for_llm(result)
-            return replace(canonical, text=with_target_label(rendered, result.shell_metadata), llm_text=rendered)
+            return replace(canonical, text=with_target_label(canonical.llm_text, result.shell_metadata))
         return canonical
 
-    def _budget_invocation_result(self, result, call, *, budget, turn_id):
+    def _budget_invocation_result(self, result, call, *, budget, turn_id, output_rules: OutputRulesPort | None = None):
         if isinstance(result, ShellCompleteResult):
             limit = self._resolve_char_limit(budget) if budget else None
             if limit is None or sum(len(result.output.get(s) or "") for s in ("stdout", "stderr")) <= limit:
@@ -677,7 +677,7 @@ class NativeExecutionRuntime(ExecutionRuntime):
             # The owner already bounded the preview and saved the full receipt.
             # Even a tiny budget must retain the status and the one snapshot link.
             return result
-        return super()._budget_invocation_result(result, call, budget=budget, turn_id=turn_id)
+        return super()._budget_invocation_result(result, call, budget=budget, turn_id=turn_id, output_rules=output_rules)
 
     def _finalize_invocation_result(self, generation, call, result, **kwargs):
         result = super()._finalize_invocation_result(generation, call, result, **kwargs)
@@ -755,7 +755,7 @@ class NativeExecutionRuntime(ExecutionRuntime):
             # retained output entry before delivery bookkeeping.
             pending.failure = result.output_error
         core = self.shell_owner.core
-        if not self.shell_owner.defer_delivery and (core is None or pending.turn_id not in core.state.active_turns):
+        if not self.shell_owner.defer_delivery and (core is None or core.active_turn_context(pending.turn_id) is None):
             # Embedded callers own delivery at the returned result boundary.
             await self.shell_owner.commit(call.call_id)
         return result

@@ -389,14 +389,15 @@ class ObservationOwner:
                     call = new_tool_call(name='run_shell', args={}, call_id=identity)
                     result = None
                     try:
-                        record = runtime.registry_generation.record_for_alias('run_shell')
+                        generation = runtime.registry_generation
+                        record = generation.record_for_alias('run_shell')
                         result = runtime.deliver_invocation_result(record, call, raw,
                             budget=session.get('budget'), turn_id=continuation.turn_id)
                         if not isinstance(result, (CompleteResult,)):
                             raise RuntimeError(result.llm_text)
                         if result.output_error:
                             error = OSError(result.output_error)
-                        body = runtime._render_invocation_for_llm(result)
+                        body = runtime._render_invocation_for_llm(result, output_rules=generation.result_rules.output_rules)
                     except Exception as exc:
                         error = exc
                         body = output_result({**event.result, 'output_error': 'Command output is unavailable: ' + exception_reason(exc)}).llm_text

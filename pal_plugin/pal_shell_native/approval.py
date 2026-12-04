@@ -34,7 +34,7 @@ class ShellApprovals:
 
     async def request(self, turn_id, target, args, approval):
         core = self.owner.core
-        continuation = core.state.active_turns.get(turn_id) if core else None
+        continuation = core.active_turn_context(turn_id) if core is not None else None
         binding = getattr(continuation, 'delivery_binding', None)
         if binding is None:
             raise RemoteFailure('approval_unavailable', 'A trusted originating conversation is required for privilege approval')
@@ -66,7 +66,7 @@ class ShellApprovals:
             datetime.fromtimestamp(approval['expires_at'], timezone.utc).isoformat())
         closed_text = 'Approval cancelled or unavailable; no authorization was granted.'
         try:
-            delivered = await core._deliver_control_delivery_async(
+            delivered = await core.control_runtime.deliver(
                 ControlDelivery('interactive_open', route, interaction=interaction), require_provider=True)
             if not delivered:
                 raise RemoteFailure('approval_unavailable', 'Channel could not deliver the approval request')
@@ -94,7 +94,7 @@ class ShellApprovals:
             # Closing the presentation must not replace a rejection/cancellation
             # with a delivery error or hold the tool indefinitely.
             try:
-                await asyncio.wait_for(core._deliver_control_delivery_async(ControlDelivery('interactive_resolve', route,
+                await asyncio.wait_for(core.control_runtime.deliver(ControlDelivery('interactive_resolve', route,
                     interaction=InteractionMessageSpec(identifier, 'approval_request', route, text + '\n\n' + closed_text))),
                     timeout=CLOSE_TIMEOUT_SECONDS)
             except Exception:

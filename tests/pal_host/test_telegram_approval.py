@@ -37,6 +37,7 @@ class TelegramApprovalTests(unittest.IsolatedAsyncioTestCase):
         binding=SimpleNamespace(response_handle=ResponseHandle('telegram_main',reply),
             endpoint=self.endpoint.endpoint,control_scope_key=scope,correlation_id='turn')
         core=SimpleNamespace(state=SimpleNamespace(active_turns={'turn':SimpleNamespace(delivery_binding=binding)}))
+        core.active_turn_context = core.state.active_turns.get
         approvals=ShellApprovals(SimpleNamespace(core=core))
         sent=asyncio.Event();cards=[]
         bot=SimpleNamespace(send_message=AsyncMock(side_effect=[SimpleNamespace(message_id=11), SimpleNamespace(message_id=12)]),
@@ -51,7 +52,7 @@ class TelegramApprovalTests(unittest.IsolatedAsyncioTestCase):
             else:
                 await self.endpoint._resolve_interaction_async(delivery.interaction)
             return True
-        core._deliver_control_delivery_async=deliver
+        core.control_runtime = SimpleNamespace(deliver=deliver)
         task=asyncio.create_task(approvals.request('turn',1,{'action':'sudo','cmd':'apt update'},
             {'operation_id':'op','worker_id':'desktop','runtime_epoch':'epoch',
              'expires_at':datetime.now(timezone.utc).timestamp()+30}))
