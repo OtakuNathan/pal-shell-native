@@ -13,9 +13,9 @@ struct Event {
   id_t event_sequence = 0, watch_generation = 0, elapsed_ms = 0, remaining_ms = 0, wake_remaining_ms = 0;
   bool watching = true, has_deadline = false, has_wake = false;
   std::string status, error, stdout_path, stderr_path, stdout_bytes, stderr_bytes;
-  // A passive inline read error, independent of the process result.
+  // A passive output observation error, independent of the process result.
   std::string observation_error;
-  std::uint64_t stdout_total = 0, stderr_total = 0;
+  std::optional<std::uint64_t> stdout_total{0}, stderr_total{0};
   int returncode = 0, signal = 0;
   bool has_returncode = false, tty = false, truncated = false, inline_output = false;
 };

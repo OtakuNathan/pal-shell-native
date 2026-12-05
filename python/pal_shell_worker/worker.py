@@ -306,6 +306,11 @@ class Worker:
 
     def _snapshot(self, event):
         output = event['output_id']
+        # v3 proofs require measured lengths. Never sign an unknown or
+        # malformed count, or treat failed observation as not_started.
+        if output and any(type(event.get(name)) is not int or not 0 <= event[name] < (1 << 64)
+                          for name in ('stdout_total', 'stderr_total')):
+            raise RemoteError('output_metadata_unavailable', 'Output lengths are not confirmed', effect='unknown')
         result = {k: v for k, v in event.items() if not k.endswith(('_path', '_bytes')) and k != 'request_id'}
         if output:
             token = self.native_outputs.setdefault(output, uuid4().hex)

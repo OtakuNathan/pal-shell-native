@@ -157,8 +157,8 @@ LocalEvent project(const Event& event) {
           event.error.substr(0, 8192),
           event.stdout_path,
           event.stderr_path,
-          event.stdout_total,
-          event.stderr_total,
+          *event.stdout_total,
+          *event.stderr_total,
           event.returncode,
           event.signal,
           event.has_returncode,
@@ -223,7 +223,9 @@ int main(int argc, char** argv) {
     engine.bind([&](const Event& event) {
       try {
         w::bytes body;
-        if(!event.observation_error.empty() || w::encode_into<w::record<LocalEvent>>(project(event), body) != w::errc::ok) replies.stop();
+        if(!event.stdout_total || !event.stderr_total || !event.observation_error.empty() ||
+           w::encode_into<w::record<LocalEvent>>(project(event), body) != w::errc::ok)
+          replies.stop();
         else replies.send(0, std::move(body));
       } catch(...) { replies.stop(); }
     });

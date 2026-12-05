@@ -1,6 +1,7 @@
 #pragma once
 #include "native/io/output_write.hpp"
 #include "native/io/output_read.hpp"
+#include "native/io/output_size.hpp"
 #include "native/io/output_create.hpp"
 #include "native/io/output_release.hpp"
 #include <utility>
@@ -87,11 +88,7 @@ public:
   }
   OutputFiles(const OutputFiles&) = delete;
   OutputFiles& operator=(const OutputFiles&) = delete;
-  static std::uint64_t size(int fd) {
-    struct stat status{};
-    if(fstat(fd, &status)) throw std::system_error(errno, std::generic_category(), "output size");
-    return static_cast<std::uint64_t>(status.st_size);
-  }
+  [[nodiscard]] static ::pal::shell::io::OutputSizeResult size(int fd) noexcept { return ::pal::shell::io::size_output(fd); }
   [[nodiscard]] ::pal::shell::io::OutputReadReceipt read(bool error, std::uint64_t length) const {
     return ::pal::shell::io::read_output(error ? err : out, length);
   }

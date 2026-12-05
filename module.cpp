@@ -104,8 +104,8 @@ template <> struct py_backend::converter<pal_shell::Event> {
       put("stdout_bytes", PyBytes_FromStringAndSize(event.stdout_bytes.data(), event.stdout_bytes.size()));
       put("stderr_bytes", PyBytes_FromStringAndSize(event.stderr_bytes.data(), event.stderr_bytes.size()));
     }
-    put("stdout_total", PyLong_FromUnsignedLongLong(event.stdout_total));
-    put("stderr_total", PyLong_FromUnsignedLongLong(event.stderr_total));
+    put("stdout_total", event.stdout_total ? PyLong_FromUnsignedLongLong(*event.stdout_total) : Py_NewRef(Py_None));
+    put("stderr_total", event.stderr_total ? PyLong_FromUnsignedLongLong(*event.stderr_total) : Py_NewRef(Py_None));
     put("truncated", PyBool_FromLong(event.truncated));
     put("tty", PyBool_FromLong(event.tty));
     put("returncode", event.has_returncode ? PyLong_FromLong(event.returncode) : Py_NewRef(Py_None));

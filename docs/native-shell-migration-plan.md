@@ -676,3 +676,31 @@ passive Reply mailbox microbench 有局部 ~30% improvement，不能
   267 passed / 1 skipped、legacy 3/3；ASan/UBSan 2/2，最终
   Release Valgrind 161 alloc / 161 free、0 bytes at exit、0 errors。
   未上线。
+
+### Output length receipts 与未知观察
+
+- `size_output` 返回 typed ByteCursor 或明确 OS failure，
+  unknown 与已确认的 0 字节不同；处理 EINTR、负 size、invalid
+  descriptor。整个 owned OutputFiles header 的 create/size/append/
+  read/release fixture 可用 `-fno-exceptions` 编译运行（不代表
+  allocator 不会失败或整个 Engine 已 exception-disabled）。
+- 实际 Event 的两路总量为 optional；如果 fstat 失败，snapshot
+  保留已知的另一侧、路径、真实进程状态/returncode、独立诊断，
+  不进行不完整 inline materialization，也不因 OS 查询错误从
+  terminal callback 抛出。直连 Python ABI 在未知侧传 None；
+  正常事件仍是原数值。
+- 旧 local wire 没有 unknown count representation，明确断开而非
+  伪造一个整数；现有 v3 snapshot proof 在任何 unknown/malformed
+  length 时 fail-closed，在创建 output token/签发证明前拒绝，extent
+  为 unknown。此处仅增加拒绝无效观察的防御检查，不增加远端
+  执行、授权、重试或协议能力。未知观察跨旧 wire 的完整恢复
+  仍未实现，不声称已交付。
+- Pure fixture 区分 0/unknown、EINTR 后成功、EIO 和负 size；
+  实际 local Engine fixture 对自身输出 fstat 注入 EIO，保留
+  returncode 0、未知 stdout / 已知 stderr、完整原文件。
+  v3 defensive guard 对 None、负数、bool、字符串、overflow
+  不签发证明。Windows 未实测。
+- 本机最终 CTest 45/45、worker 149 passed / 1 skipped、host
+  267 passed / 1 skipped、legacy 3/3；三个 output metadata
+  fixture ASan/UBSan 3/3，Release Valgrind 均 0 bytes at exit /
+  0 errors。未上线。

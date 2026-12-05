@@ -501,15 +501,29 @@ struct Engine::Impl {
     if(ro->files) {
       event.stdout_path = ro->files->stdout_path;
       event.stderr_path = ro->files->stderr_path;
-      event.stdout_total = OutputFiles::size(ro->files->out);
-      event.stderr_total = OutputFiles::size(ro->files->err);
+      auto out_size = OutputFiles::size(ro->files->out);
+      auto err_size = OutputFiles::size(ro->files->err);
+      if(auto bytes = std::get_if<::pal::shell::contract::ByteCursor>(&out_size)) event.stdout_total = bytes->value();
+      else {
+        event.stdout_total.reset();
+        event.observation_error =
+            "stdout size observation: " + std::error_code(std::get<::pal::shell::io::OutputSizeFailure>(out_size).error, std::generic_category()).message();
+      }
+      if(auto bytes = std::get_if<::pal::shell::contract::ByteCursor>(&err_size)) event.stderr_total = bytes->value();
+      else {
+        event.stderr_total.reset();
+        if(!event.observation_error.empty()) event.observation_error += "; ";
+        event.observation_error +=
+            "stderr size observation: " + std::error_code(std::get<::pal::shell::io::OutputSizeFailure>(err_size).error, std::generic_category()).message();
+      }
       const auto limit = static_cast<std::uint64_t>(std::max(ro->inline_limit, 0));
-      if(ro->inline_limit < 0 || (event.stdout_total <= limit && event.stderr_total <= limit - event.stdout_total)) {
-        auto out = ro->files->read(false, event.stdout_total);
+      if(event.stdout_total && event.stderr_total &&
+         (ro->inline_limit < 0 || (*event.stdout_total <= limit && *event.stderr_total <= limit - *event.stdout_total))) {
+        auto out = ro->files->read(false, *event.stdout_total);
         if(!out.complete()) {
           event.observation_error = "stdout inline observation: " + std::error_code(out.error, std::generic_category()).message();
         } else {
-          auto err = ro->files->read(true, event.stderr_total);
+          auto err = ro->files->read(true, *event.stderr_total);
           if(!err.complete()) {
             event.observation_error = "stderr inline observation: " + std::error_code(err.error, std::generic_category()).message();
           } else {
