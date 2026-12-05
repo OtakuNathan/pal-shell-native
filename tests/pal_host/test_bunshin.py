@@ -408,7 +408,7 @@ class BunshinNativeTests(unittest.IsolatedAsyncioTestCase):
 from importlib.abc import MetaPathFinder
 class NoRPC(MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'pal_shell_worker', '_pal_shell_rpc', '_pal_shell_runtime'}:
+        if fullname.split('.')[0] in {'pal_shell_worker', '_pal_shell_rpc', '_pal_shell_runtime', '_pal_shell_observation'}:
             raise AssertionError('Local role imported remote dependency: ' + fullname)
 sys.meta_path.insert(0, NoRPC())
 from pal.core.runtime import PalCore

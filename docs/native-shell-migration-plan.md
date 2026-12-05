@@ -876,3 +876,33 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   267 passed / 1 skipped、legacy 3/3；相关 ASan/UBSan 3/3、
   Release fixture Valgrind 主进程 65 alloc / 65 free、0 bytes
   at exit、0 errors。未上线。
+
+### Phase 5 — Resident passive observation projection
+
+- `ObservationOwner` 实际 resident 路径的语义字段/clock projection
+  以及与其一致的 stagnation metadata 改由 `_pal_shell_observation`
+  完成。独立 DSO 只依赖 CPython ABI 与现有 `semantic_clock` 契约，
+  不链接 Engine、Portal transport、RPC，也没有命令/网络/权限接口。
+  保留 missing vs null、原字段集合、终态 deadline 隐藏、到期与
+  scheduled 时钟区分；uint64 越界显式报错，不虚构 deadline。
+- DSO 采用 multi-phase module init、每模块 intern key owner 和
+  clear/traverse；不缓存跨插件代 Python module 或进程级借用引用。
+  包内加载精确当前代 artifact，缺失时显式失败，不从 sys.path
+  混借另一代。Wheel staging、install hook、package fixture 同步。
+  Bunshin 独立沙箱明确选择原 local-role projection，不加载 resident
+  DSO（不是失败后的 fallback），保留原有 role isolation。
+- 原 Python projection 作为 detached oracle；192 组 valid clock
+  record、sparse/hidden、overflow 和 10k 次 reference retention
+  检查。现有 54 组 passive v3 adapter parity 仍使用原角色 oracle。
+  同机 CPython 3.13 Release 单项 projection 5 轮、每轮 200k calls
+  交替对拍，Python 中位 607.7 ns、Native 267.8 ns（约 2.27x）；
+  不将该 microbenchmark 等同 shell/LLM 端到端加速。
+- 本次只迁移被动 metadata 投影，没有改动执行路由、自动化调度、
+  ACK、claim/receipt 的 host authority、授权机制或 sidecar 边界。
+  Phase 5 的全部 ObservationOwner 所有权仍未迁移；未上线。
+- 最终本机验收：CTest 54/54、worker 156 passed / 1 skipped、
+  host 270 passed / 1 skipped、legacy 4/4；ASan/UBSan binding
+  fixtures 5/5（外部非 ASan Python，LSan disabled），Valgrind
+  0 errors、0 definite/indirect/possible lost bytes，Python interpreter
+  still-reachable 403,823 bytes。实际 CMake install 到私有临时路径
+  后可加载 projection；未打完整平台 wheel matrix。

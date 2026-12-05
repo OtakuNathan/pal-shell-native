@@ -5,19 +5,16 @@ socket, remote connection, credential or real worker is created.
 """
 from pathlib import Path
 from types import SimpleNamespace
-import ast
+import runpy
 import json
 import subprocess
 import sys
 from pal_shell_worker.worker import Worker
 
 root = Path(__file__).resolve().parents[1]
-source = root / "pal_plugin/pal_shell_native/observation_owner.py"
-tree = ast.parse(source.read_text())
-function, = (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "semantic_state")
-namespace = {"TERMINAL": frozenset(("exited", "cancelled", "timed_out", "failed"))}
-exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
-semantic_state = namespace[function.name]
+# Retained explicit local-role projection is the prior Python oracle.
+namespace = runpy.run_path(str(root / "pal_plugin/pal_shell_native/role_observation.py"))
+semantic_state = namespace['semantic_state']
 worker = SimpleNamespace(epoch="fixture-epoch", info=None, native_outputs={}, outputs={},
                          operations={}, native_owners={}, snapshot_key=b"test-fixture-only",
                          config=SimpleNamespace(shell="fixture-shell"))

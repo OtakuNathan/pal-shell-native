@@ -15,7 +15,7 @@ class NativeExtension:
         self.remote = None
 
     def build_runtime(self, previous):
-        runtime = NativeExecutionRuntime(runtime_root=previous.runtime_root,
+        runtime = NativeExecutionRuntime(runtime_root=previous.runtime_root, resident=self.resident,
                                       sync_executor=previous.sync_executor,
                                       logical_state=previous.logical_state,
                                       execution_sessions=previous.execution_sessions, result_snapshots=previous.result_snapshots)

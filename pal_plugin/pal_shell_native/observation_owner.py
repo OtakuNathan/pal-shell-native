@@ -20,6 +20,7 @@ from pal.execution.tool_facade import CompleteResult
 from .adapter import Completion, TERMINAL
 from .recovery import retry_read, exception_reason, LOGGER
 from .observations import event_metadata, observation_is_current, output_since
+from .observation_metadata import select_projection
 from pal_shell_contracts.remote_lifecycle import snapshot_is_older
 
 NAMESPACE = 'pal_shell_native'
@@ -27,23 +28,6 @@ NAMESPACE = 'pal_shell_native'
 
 def session_key(raw):
     return f"{raw.get('runtime_epoch', 'local')}:{raw['session_id']}"
-
-
-def semantic_state(raw):
-    keys = ('session_id', 'target', 'status', 'returncode', 'signal',
-            'error', 'watching', 'has_deadline', 'has_wake', 'truncated', 'observation_error')
-    result = {key: raw[key] for key in keys if key in raw}
-    if raw.get('has_deadline') and raw.get('status') not in TERMINAL:
-        if raw.get('remaining_ms', 0) > 0:
-            result['deadline_elapsed_ms'] = raw.get('elapsed_ms', 0) + raw['remaining_ms']
-        else:
-            result['deadline_expired'] = True
-    if raw.get('has_wake'):
-        if raw.get('wake_remaining_ms', 0) > 0:
-            result['wake_elapsed_ms'] = raw.get('elapsed_ms', 0) + raw['wake_remaining_ms']
-        else:
-            result['wake_due'] = True
-    return result
 
 
 @dataclass(frozen=True)
@@ -55,8 +39,9 @@ class Snapshot:
 
 
 class ObservationOwner:
-    def __init__(self, owner):
+    def __init__(self, owner, *, resident):
         self.owner = owner
+        self.semantic_state = select_projection(resident=resident)
         self.latest = {}
         self.pending = {}
         self.claims = {}
@@ -78,7 +63,7 @@ class ObservationOwner:
         previous = self.latest.get(sid)
         if previous and snapshot_is_older(raw, previous.raw):
             return
-        state = semantic_state(raw)
+        state = self.semantic_state(raw)
         changed = previous is None or previous.state != state
         self.latest[sid] = Snapshot(deepcopy(raw), (previous.revision if previous else 0) + int(changed),
                                     state, datetime.now(timezone.utc).isoformat())
@@ -248,7 +233,7 @@ class ObservationOwner:
         sid = raw.get('session_id')
         snapshot = self.latest.get(sid)
         session = self.owner.sessions.get(sid)
-        if session is not None and snapshot and snapshot.state == semantic_state(raw):
+        if session is not None and snapshot and snapshot.state == self.semantic_state(raw):
             session['last_observation_call'] = call_id
             session['last_observation_turn'] = turn_id
             session['last_observation_revision'] = snapshot.revision
@@ -406,7 +391,7 @@ class ObservationOwner:
                         metadata={**event_metadata(event), 'delivery_failed': bool(error),
                                   'result_snapshots': [r.to_dict() for r in getattr(result, 'snapshot_refs', ())]}))
                     coverage['events'][identity] = {'message_id': identity, 'delivery_failed': bool(error)}
-                    event_matches_state = snapshot.state == semantic_state(event.result)
+                    event_matches_state = snapshot.state == self.semantic_state(event.result)
                     if event_matches_state:
                         coverage['states'][key] = {'revision': snapshot.revision, 'message_id': identity,
                                                    'turn_id': continuation.turn_id}

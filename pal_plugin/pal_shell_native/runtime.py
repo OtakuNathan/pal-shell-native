@@ -33,7 +33,7 @@ def native_action(record):
 class NativeShellOwner:
     """Session and delivery owner, shared by immutable registry projections."""
 
-    def __init__(self):
+    def __init__(self, *, resident=True):
         self._shell = None
         self.local_engine = None
         self.core = None
@@ -55,7 +55,7 @@ class NativeShellOwner:
         from .approval import ShellApprovals
         self.approvals = ShellApprovals(self)
         from .observation_owner import ObservationOwner
-        self.observations = ObservationOwner(self)
+        self.observations = ObservationOwner(self, resident=resident)
 
     @property
     def completion_blocked(self):
@@ -407,9 +407,9 @@ class NativeShellOwner:
 
 
 class NativeExecutionRuntime(ExecutionRuntime):
-    def __init__(self, *, owner=None, **kwargs):
+    def __init__(self, *, owner=None, resident=True, **kwargs):
         super().__init__(**kwargs)
-        self.shell_owner = owner or NativeShellOwner()
+        self.shell_owner = owner or NativeShellOwner(resident=resident)
         if owner is None:
             self.shell_owner.runtime = self
         self._owns_shell = owner is None
@@ -511,7 +511,6 @@ class NativeExecutionRuntime(ExecutionRuntime):
         self.shell_owner.observations.refresh()
 
     def stagnation_payload(self, call, result):
-        from .observation_owner import semantic_state
         invocation = result.invocation_result
         if (getattr(invocation, 'kind', None) == 'rejected'
             and invocation.error_code in {'shell_write_busy', 'shell_result_capacity', 'invalid_session',
@@ -530,7 +529,7 @@ class NativeExecutionRuntime(ExecutionRuntime):
                     # Use this call's captured result, never a newer live session.
                     payload = pending.result
                 if payload.get('session_id'):
-                    return {'ok': result.ok, **semantic_state(payload),
+                    return {'ok': result.ok, **self.shell_owner.observations.semantic_state(payload),
                             'stdout': payload.get('stdout'), 'stderr': payload.get('stderr'),
                             'output_bytes': {stream: payload.get(stream + '_total') for stream in ('stdout', 'stderr')}}
                 if name in {'inspect_shell_status', 'op_exec_status'}:
