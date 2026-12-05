@@ -9,6 +9,8 @@
 
 namespace {
 std::atomic<bool> discard_status{false};
+std::atomic<bool> interrupt_wait{false};
+std::atomic<unsigned> interrupts{0};
 std::atomic<unsigned> faults{0};
 #define CHECK(x)                                                                                                                                               \
   do {                                                                                                                                                         \
@@ -17,6 +19,11 @@ std::atomic<unsigned> faults{0};
 }
 extern "C" pid_t __real_waitpid(pid_t, int*, int);
 extern "C" pid_t __wrap_waitpid(pid_t pid, int* status, int options) {
+  if(interrupt_wait.exchange(false)) {
+    ++interrupts;
+    errno = EINTR;
+    return -1;
+  }
   const auto rc = __real_waitpid(pid, status, options);
   if(rc > 0 && discard_status.exchange(false)) {
     ++faults;
@@ -40,8 +47,10 @@ int main() {
       unknown_ready.count_down();
     }
   });
+  interrupt_wait = true;
   engine.run(1, "/bin/sh", "exit 7", "", false, 5000, 0, 4096);
   known_ready.wait();
+  CHECK(interrupts == 1);
   CHECK(known.status == "exited" && known.has_returncode && known.returncode == 7 && known.signal == 0);
   discard_status = true;
   engine.run(2, "/bin/sh", "exit 0", "", false, 5000, 0, 4096);

@@ -1,4 +1,5 @@
 #include "process_posix.h"
+#include "native/io/posix_wait_status.hpp"
 #include <array>
 #include <memory>
 #include <cerrno>
@@ -24,133 +25,141 @@
 namespace portal::pal_shell {
 namespace {
 struct Fds {
-    std::array<int, 10> values{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
-    std::size_t count = 0;
-    ~Fds() { for (int fd : values) if (fd >= 0) ::close(fd); }
-    void keep(int fd) { for (auto& item : values) if (item == fd) item = -1; }
-    void add(int fd) {
-        values.at(count++) = fd;
-        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) throw std::system_error(errno, std::generic_category());
-    }
-    void pair(int first, int second) {
-        values.at(count++) = first; values.at(count++) = second;
-        if (fcntl(first, F_SETFD, FD_CLOEXEC) || fcntl(second, F_SETFD, FD_CLOEXEC))
-            throw std::system_error(errno, std::generic_category());
-    }
-    void pipe(int (&pair)[2]) {
-        if (::pipe(pair)) throw std::system_error(errno, std::generic_category());
-        this->pair(pair[0], pair[1]);
-    }
+  std::array<int, 10> values{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
+  std::size_t count = 0;
+  ~Fds() {
+    for(int fd : values)
+      if(fd >= 0) ::close(fd);
+  }
+  void keep(int fd) {
+    for(auto& item : values)
+      if(item == fd) item = -1;
+  }
+  void add(int fd) {
+    values.at(count++) = fd;
+    if(fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) throw std::system_error(errno, std::generic_category());
+  }
+  void pair(int first, int second) {
+    values.at(count++) = first;
+    values.at(count++) = second;
+    if(fcntl(first, F_SETFD, FD_CLOEXEC) || fcntl(second, F_SETFD, FD_CLOEXEC)) throw std::system_error(errno, std::generic_category());
+  }
+  void pipe(int (&pair)[2]) {
+    if(::pipe(pair)) throw std::system_error(errno, std::generic_category());
+    this->pair(pair[0], pair[1]);
+  }
 };
 [[noreturn]] void fail_child(int error_fd) {
-    int error = errno;
-    // No Python, C++ allocation, locks, or logging in the post-fork child.
-    while (::write(error_fd, &error, sizeof(error)) < 0 && errno == EINTR) {}
-    _exit(127);
+  int error = errno;
+  // No Python, C++ allocation, locks, or logging in the post-fork child.
+  while(::write(error_fd, &error, sizeof(error)) < 0 && errno == EINTR) {}
+  _exit(127);
 }
 std::vector<int> inherited_fds() {
-    DIR* directory = opendir("/dev/fd");
-    if (!directory) throw std::system_error(errno, std::generic_category());
-    std::unique_ptr<DIR, decltype(&closedir)> owned(directory, &closedir);
-    std::vector<int> result;
-    while (auto* entry = readdir(directory)) {
-        char* end = nullptr;
-        long fd = std::strtol(entry->d_name, &end, 10);
-        if (end != entry->d_name && *end == '\0' && fd > 2) result.push_back(static_cast<int>(fd));
-    }
-    return result;
+  DIR* directory = opendir("/dev/fd");
+  if(!directory) throw std::system_error(errno, std::generic_category());
+  std::unique_ptr<DIR, decltype(&closedir)> owned(directory, &closedir);
+  std::vector<int> result;
+  while(auto* entry = readdir(directory)) {
+    char* end = nullptr;
+    long fd = std::strtol(entry->d_name, &end, 10);
+    if(end != entry->d_name && *end == '\0' && fd > 2) result.push_back(static_cast<int>(fd));
+  }
+  return result;
 }
 }
 
-Child spawn_child(const std::string& shell, const std::string& command,
-                  const std::string& cwd, bool tty, int stdout_fd, int stderr_fd,
-                  bool capture, bool allow_privilege, int stdin_fd) {
-    Fds owned;
-    int output[2] = {-1, stdout_fd}, exec_error[2];
-    int errors[2] = {-1, stderr_fd};
-    int input = -1;
-    if (tty) {
-        winsize size{}; size.ws_row = 24; size.ws_col = 80;
-        if (openpty(&output[0], &output[1], nullptr, nullptr, &size))
-            throw std::system_error(errno, std::generic_category());
-        owned.pair(output[0], output[1]);
-        input = output[1];
-    } else {
-        input = stdin_fd;
-        if (input < 0) {
-            input = open("/dev/null", O_RDONLY | O_CLOEXEC);
-            if (input < 0) throw std::system_error(errno, std::generic_category());
-            owned.add(input);
-        }
-        if (capture) { owned.pipe(output); owned.pipe(errors); }
+Child spawn_child(const std::string& shell, const std::string& command, const std::string& cwd, bool tty, int stdout_fd, int stderr_fd, bool capture,
+                  bool allow_privilege, int stdin_fd) {
+  Fds owned;
+  int output[2] = {-1, stdout_fd}, exec_error[2];
+  int errors[2] = {-1, stderr_fd};
+  int input = -1;
+  if(tty) {
+    winsize size{};
+    size.ws_row = 24;
+    size.ws_col = 80;
+    if(openpty(&output[0], &output[1], nullptr, nullptr, &size)) throw std::system_error(errno, std::generic_category());
+    owned.pair(output[0], output[1]);
+    input = output[1];
+  } else {
+    input = stdin_fd;
+    if(input < 0) {
+      input = open("/dev/null", O_RDONLY | O_CLOEXEC);
+      if(input < 0) throw std::system_error(errno, std::generic_category());
+      owned.add(input);
     }
-    owned.pipe(exec_error);
-    const auto descriptors = inherited_fds();
-    const int* close_list = descriptors.data();
-    const auto close_count = descriptors.size();
-    const char* shell_path = shell.c_str();
-    const char* directory = cwd.c_str();
-    // Approved launchers must not execute an account's login startup scripts.
-    char* const argv[] = {const_cast<char*>(shell_path), const_cast<char*>(allow_privilege ? "-c" : "-lc"),
-                         const_cast<char*>(command.c_str()), nullptr};
-    const int error_output = tty ? output[1] : errors[1];
-    pid_t pid = fork();
-    if (pid < 0) throw std::system_error(errno, std::generic_category());
-    if (pid == 0) {
+    if(capture) {
+      owned.pipe(output);
+      owned.pipe(errors);
+    }
+  }
+  owned.pipe(exec_error);
+  const auto descriptors = inherited_fds();
+  const int* close_list = descriptors.data();
+  const auto close_count = descriptors.size();
+  const char* shell_path = shell.c_str();
+  const char* directory = cwd.c_str();
+  // Approved launchers must not execute an account's login startup scripts.
+  char* const argv[] = {const_cast<char*>(shell_path), const_cast<char*>(allow_privilege ? "-c" : "-lc"), const_cast<char*>(command.c_str()), nullptr};
+  const int error_output = tty ? output[1] : errors[1];
+  pid_t pid = fork();
+  if(pid < 0) throw std::system_error(errno, std::generic_category());
+  if(pid == 0) {
 #ifdef __linux__
-        // Set this only in the child: the trusted parent must still be able to
-        // launch the independently approved helper. Descendants cannot unset it.
-        if (!allow_privilege && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
-            fail_child(exec_error[1]);
+    // Set this only in the child: the trusted parent must still be able to
+    // launch the independently approved helper. Descendants cannot unset it.
+    if(!allow_privilege && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) fail_child(exec_error[1]);
 #endif
-        sigset_t empty; sigemptyset(&empty);
-        sigprocmask(SIG_SETMASK, &empty, nullptr);
-        for (int signo : {SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGPIPE, SIGALRM, SIGTSTP, SIGTTIN, SIGTTOU})
-            signal(signo, SIG_DFL);
-        if (setsid() < 0) fail_child(exec_error[1]);
-        if (dup2(input, 0) < 0 || dup2(output[1], 1) < 0 || dup2(error_output, 2) < 0)
-            fail_child(exec_error[1]);
-        if (tty && ioctl(0, TIOCSCTTY, 0) < 0) fail_child(exec_error[1]);
-        if (*directory && chdir(directory) < 0) fail_child(exec_error[1]);
-        for (std::size_t i = 0; i < close_count; ++i)
-            if (close_list[i] != exec_error[1]) ::close(close_list[i]);
-        execv(shell_path, argv);
-        fail_child(exec_error[1]);
+    sigset_t empty;
+    sigemptyset(&empty);
+    sigprocmask(SIG_SETMASK, &empty, nullptr);
+    for(int signo : {SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGPIPE, SIGALRM, SIGTSTP, SIGTTIN, SIGTTOU}) signal(signo, SIG_DFL);
+    if(setsid() < 0) fail_child(exec_error[1]);
+    if(dup2(input, 0) < 0 || dup2(output[1], 1) < 0 || dup2(error_output, 2) < 0) fail_child(exec_error[1]);
+    if(tty && ioctl(0, TIOCSCTTY, 0) < 0) fail_child(exec_error[1]);
+    if(*directory && chdir(directory) < 0) fail_child(exec_error[1]);
+    for(std::size_t i = 0; i < close_count; ++i)
+      if(close_list[i] != exec_error[1]) ::close(close_list[i]);
+    execv(shell_path, argv);
+    fail_child(exec_error[1]);
+  }
+  ::close(exec_error[1]);
+  owned.keep(exec_error[1]);
+  int error = 0;
+  ssize_t received;
+  do { received = ::read(exec_error[0], &error, sizeof(error)); } while(received < 0 && errno == EINTR);
+  if(received != 0) {
+    if(received < 0) {
+      error = errno;
+      kill(pid, SIGKILL);
     }
-    ::close(exec_error[1]); owned.keep(exec_error[1]);
-    int error = 0;
-    ssize_t received;
-    do { received = ::read(exec_error[0], &error, sizeof(error)); } while (received < 0 && errno == EINTR);
-    if (received != 0) {
-        if (received < 0) { error = errno; kill(pid, SIGKILL); }
-        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
-        throw std::system_error(error ? error : EIO, std::generic_category(), "shell spawn");
-    }
-    if (output[0] >= 0) owned.keep(output[0]);
-    if (errors[0] >= 0) owned.keep(errors[0]);
-    return {pid, output[0], errors[0]};
+    while(waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    throw std::system_error(error ? error : EIO, std::generic_category(), "shell spawn");
+  }
+  if(output[0] >= 0) owned.keep(output[0]);
+  if(errors[0] >= 0) owned.keep(errors[0]);
+  return {pid, output[0], errors[0]};
 }
 
 int observe_exit(pid_t pid) {
-    siginfo_t info{};
-    int result;
-    do { result = waitid(P_PID, pid, &info, WEXITED | WNOWAIT); } while (result < 0 && errno == EINTR);
-    return result == 0 ? 0 : errno;
+  siginfo_t info{};
+  int result;
+  do { result = waitid(P_PID, pid, &info, WEXITED | WNOWAIT); } while(result < 0 && errno == EINTR);
+  return result == 0 ? 0 : errno;
 }
 int reap_child(pid_t pid) {
-    int status = 0;
-    pid_t result;
-    do { result = waitpid(pid, &status, 0); } while (result < 0 && errno == EINTR);
-    if (result < 0) throw std::system_error(errno, std::generic_category(), "reap child");
-    return status;
+  auto result = ::pal::shell::io::collect_wait_status(pid);
+  if(auto failure = std::get_if<::pal::shell::io::WaitStatusFailure>(&result)) throw std::system_error(failure->error, std::generic_category(), "reap child");
+  return std::get<::pal::shell::io::RawWaitStatus>(result).value;
 }
 void signal_child(pid_t pid, int terminal, int signo) {
-    if (pid <= 0) return;
-    // The leader remains waitable, reserving its PID until the manager retires it.
-    if (terminal >= 0) {
-        const auto foreground = tcgetpgrp(terminal);
-        if (foreground > 0 && foreground != pid && foreground != getpgrp()) kill(-foreground, signo);
-    }
-    kill(-pid, signo);
+  if(pid <= 0) return;
+  // The leader remains waitable, reserving its PID until the manager retires it.
+  if(terminal >= 0) {
+    const auto foreground = tcgetpgrp(terminal);
+    if(foreground > 0 && foreground != pid && foreground != getpgrp()) kill(-foreground, signo);
+  }
+  kill(-pid, signo);
 }
 }

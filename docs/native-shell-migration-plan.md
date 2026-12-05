@@ -859,3 +859,20 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   267 passed / 1 skipped、legacy 3/3；相关 ASan/UBSan 3/3，
   Release fixture Valgrind 主进程 68 alloc / 68 free、0 bytes
   at exit、0 errors（子进程有 invalid FD close warning）。未上线。
+
+### POSIX exit observation typed boundary
+
+- 将正常 POSIX `waitpid` status/errno 边界收敛成 `WaitStatusOutcome`，
+  `EINTR` 语义不变，错误分支保留确切 errno。实际 Session settle
+  直接消费该 typed outcome，并使用统一 `ExitStatus` value；不再通过
+  throw/catch 解释正常 OS error。旧回滚调用使用同一收集函数并保留
+  原 exception translation，不改变进程启动、信号、权限或回收顺序。
+- 单独的 exception-disabled native fixture 验证 exit 0/nonzero、
+  signal 和非 terminal status。实际 Linux fault fixture 增加 EINTR
+  后成功取得事实，以及 ECHILD 后不虚构退出码的对照。这两个用例
+  均分别重复 30 次。Windows OS boundary 本轮维持旧实现；macOS、
+  ARM/Windows 实机未验证。
+- 本机 CTest 53/53、worker 151 passed / 1 skipped、host
+  267 passed / 1 skipped、legacy 3/3；相关 ASan/UBSan 3/3、
+  Release fixture Valgrind 主进程 65 alloc / 65 free、0 bytes
+  at exit、0 errors。未上线。

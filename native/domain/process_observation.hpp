@@ -12,6 +12,12 @@ enum class StopCause : std::uint8_t { none, cancelled, deadline };
   return observed == StopCause::none ? incoming : observed;
 }
 
+struct ExitStatus {
+  int returncode;
+  int signal;
+  constexpr bool operator==(const ExitStatus&) const noexcept = default;
+};
+
 struct ProcessObservationFacts {
   bool finished;
   bool has_execution_error;

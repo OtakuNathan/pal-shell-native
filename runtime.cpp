@@ -20,6 +20,7 @@
 #include "output_windows.h"
 #else
 #include "output_files.h"
+#include "native/io/posix_wait_status.hpp"
 #endif
 #include "process_posix.h"
 #include <executor/uv_executor.h>
@@ -96,10 +97,7 @@ struct Engine::Impl {
     bool initial;
     id_t generation = 0;
   };
-  struct ExitStatus {
-    int returncode;
-    int signal;
-  };
+  using ExitStatus = ::pal::shell::domain::ExitStatus;
   struct Session {
     Impl* owner;
     SessionIdentity id;
@@ -868,18 +866,20 @@ struct Engine::Impl {
   }
   void settle(SessionView s) {
     if(s->result.settled() || !s->result.exit_seen() || s->output || s->errors) return;
-    try {
-      const auto status = reap_child(s->pid);
 #ifdef _WIN32
-      s->exit_status = ExitStatus{status, 0};
-#else
-      if(WIFSIGNALED(status)) {
-        const auto signal = WTERMSIG(status);
-        s->exit_status = ExitStatus{-signal, signal};
-      } else if(WIFEXITED(status)) s->exit_status = ExitStatus{WEXITSTATUS(status), 0};
-      else s->error = "reap child: terminal exit status unavailable";
-#endif
+    // Legacy Windows OS boundary, pending separate platform verification.
+    try {
+      s->exit_status = ExitStatus{reap_child(s->pid), 0};
     } catch(const std::exception& e) { s->error = e.what(); }
+#else
+    auto result = ::pal::shell::io::collect_wait_status(s->pid);
+    if(auto failure = std::get_if<::pal::shell::io::WaitStatusFailure>(&result)) {
+      s->error = "reap child: " + std::error_code(failure->error, std::generic_category()).message();
+    } else {
+      s->exit_status = ::pal::shell::io::decode_exit_status(std::get<::pal::shell::io::RawWaitStatus>(result));
+      if(!s->exit_status) s->error = "reap child: terminal exit status unavailable";
+    }
+#endif
     require_lifecycle_transition(s->result.settled_after_reap(!s->output, !s->errors));
     auto* awaitable = std::exchange(s->awaitable, nullptr);
     if(awaitable) {
