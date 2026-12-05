@@ -6,6 +6,15 @@ namespace pal::shell::contract {
 using OutputIdentity = std::variant<std::monostate, LocalOutputId, OutputToken>;
 enum class SnapshotDecodeCode : std::uint8_t { invalid_status, invalid_identity, invalid_exit_status, clock_overflow, invalid_legacy_field, stale_epoch };
 
+// Shared admission of already decoded passive process facts. This does
+// not grant an operation or authenticate a transport.
+[[nodiscard]] constexpr std::optional<SnapshotDecodeCode> validate_process_identity(SessionId session, bool invalid_output, ProcessState state,
+                                                                                    bool has_returncode) noexcept {
+  if(invalid_output || (!session.present() && !terminal(state))) return SnapshotDecodeCode::invalid_identity;
+  if(!terminal(state) && has_returncode) return SnapshotDecodeCode::invalid_exit_status;
+  return std::nullopt;
+}
+
 struct PassiveSnapshot {
   WorkerEpoch epoch;
   std::optional<SessionId> session;
@@ -48,10 +57,7 @@ struct LegacySnapshotFields {
   auto status = parse_process_status(std::move(value.status));
   if(!status) return SnapshotDecodeCode::invalid_status;
   const auto local = std::get_if<LocalOutputId>(&value.output);
-  if((local && !local->present()) || (!value.session && !terminal(*status))) return SnapshotDecodeCode::invalid_identity;
-  // A failed spawn has no output ID or public session. Keep its terminal
-  // failure fact as a result, not a false live session or a successful exit.
-  if(!terminal(*status) && value.returncode) return SnapshotDecodeCode::invalid_exit_status;
+  if(auto failure = validate_process_identity(SessionId{value.session}, local && !local->present(), *status, value.returncode.has_value())) return *failure;
   auto semantic = domain::semantic_state({SessionId{value.session}, *status, value.returncode, value.signal, value.watching, value.has_deadline, value.has_wake,
                                           value.truncated, Duration{value.elapsed}, Duration{value.remaining}, Duration{value.wake_remaining},
                                           std::move(value.error), std::move(value.observation_error)});

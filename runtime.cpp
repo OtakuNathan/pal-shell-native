@@ -61,6 +61,8 @@ using SessionIdentity = ::pal::shell::contract::SessionId;
 using RequestIdentity = ::pal::shell::contract::RequestId;
 using OutputIdentity = ::pal::shell::contract::LocalOutputId;
 using StopCause = ::pal::shell::domain::StopCause;
+using ControlStatus = ::pal::shell::contract::ControlStatus;
+using ::pal::shell::contract::control_status_name;
 
 struct Engine::Impl {
   static thread_local Impl* delivering;
@@ -363,7 +365,7 @@ struct Engine::Impl {
   void fail(id_t request, const std::string& error) {
     Event event;
     event.request = request;
-    event.status = "rejected";
+    event.status = control_status_name(ControlStatus::rejected);
     event.error = error;
     emit(std::move(event));
   }
@@ -1059,7 +1061,7 @@ void Engine::write(id_t request, id_t id, std::string input) {
     session->input += input;
     impl_->arm(session->output);
     auto event = impl_->snapshot(session.view(), RequestIdentity{request});
-    event.status = "input_accepted";
+    event.status = control_status_name(ControlStatus::input_accepted);
     impl_->emit(std::move(event));
   });
 }
@@ -1098,7 +1100,7 @@ void Engine::release(id_t request, id_t id) {
     Event event;
     event.request = request;
     event.session = id;
-    event.status = "released";
+    event.status = control_status_name(ControlStatus::released);
     impl_->emit(std::move(event));
   });
 }
@@ -1123,7 +1125,7 @@ void Engine::release_output(id_t request, id_t id) {
     done.erase(std::remove(done.begin(), done.end(), session_id), done.end());
     Event event;
     event.request = request;
-    event.status = "output_released";
+    event.status = control_status_name(ControlStatus::output_released);
     impl_->emit(std::move(event));
   });
 }
@@ -1135,7 +1137,7 @@ void Engine::acknowledge(id_t request, id_t id, bool terminal) {
     Event event;
     event.request = request;
     event.session = id;
-    event.status = "acknowledged";
+    event.status = control_status_name(ControlStatus::acknowledged);
     impl_->emit(std::move(event));
   });
 }
@@ -1149,7 +1151,7 @@ void Engine::cancel_request(id_t request, id_t target) {
       for(auto* timer : std::vector<Impl::Timer*>(session->timers)) {
         if(timer->kind == Impl::TimerKind::wait && timer->request == RequestIdentity{target} && !timer->initial) {
           auto event = impl_->snapshot(session.view(), RequestIdentity{target});
-          event.status = "wait_cancelled";
+          event.status = control_status_name(ControlStatus::wait_cancelled);
           impl_->emit(std::move(event));
           Impl::close_timer(timer);
         }
@@ -1157,7 +1159,7 @@ void Engine::cancel_request(id_t request, id_t target) {
     }
     Event event;
     event.request = request;
-    event.status = "cancel_requested";
+    event.status = control_status_name(ControlStatus::cancel_requested);
     impl_->emit(std::move(event));
   });
 }
@@ -1170,7 +1172,7 @@ void Engine::acquire_write(id_t request) {
     Event event;
     event.request = request;
     event.session = lease;
-    event.status = "write_acquired";
+    event.status = control_status_name(ControlStatus::write_acquired);
     impl_->emit(std::move(event));
   });
 }
@@ -1179,7 +1181,7 @@ void Engine::release_write(id_t request, id_t lease) {
     if(!impl_->write_leases.erase(lease)) throw std::runtime_error("invalid write lease");
     Event event;
     event.request = request;
-    event.status = "write_released";
+    event.status = control_status_name(ControlStatus::write_released);
     impl_->emit(std::move(event));
   });
 }

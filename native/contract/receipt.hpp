@@ -29,6 +29,40 @@ inline constexpr std::array process_state_names{
   return std::nullopt;
 }
 
+// Ordinary control receipts are distinct from process state.
+enum class ControlStatus : std::uint8_t {
+  rejected,
+  input_accepted,
+  released,
+  output_released,
+  acknowledged,
+  wait_cancelled,
+  cancel_requested,
+  write_acquired,
+  write_released
+};
+inline constexpr std::array control_status_names{
+    std::pair{ControlStatus::rejected, std::string_view{"rejected"}},
+    std::pair{ControlStatus::input_accepted, std::string_view{"input_accepted"}},
+    std::pair{ControlStatus::released, std::string_view{"released"}},
+    std::pair{ControlStatus::output_released, std::string_view{"output_released"}},
+    std::pair{ControlStatus::acknowledged, std::string_view{"acknowledged"}},
+    std::pair{ControlStatus::wait_cancelled, std::string_view{"wait_cancelled"}},
+    std::pair{ControlStatus::cancel_requested, std::string_view{"cancel_requested"}},
+    std::pair{ControlStatus::write_acquired, std::string_view{"write_acquired"}},
+    std::pair{ControlStatus::write_released, std::string_view{"write_released"}},
+};
+[[nodiscard]] constexpr std::string_view control_status_name(ControlStatus value) noexcept {
+  for(auto name : control_status_names)
+    if(name.first == value) return name.second;
+  return {};
+}
+[[nodiscard]] constexpr std::optional<ControlStatus> parse_control_status(std::string_view value) noexcept {
+  for(auto name : control_status_names)
+    if(name.second == value) return name.first;
+  return std::nullopt;
+}
+
 struct Failure {
   Extent extent;
   std::string code;

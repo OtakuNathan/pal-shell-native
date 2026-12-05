@@ -748,3 +748,27 @@ passive Reply mailbox microbench 有局部 ~30% improvement，不能
 1 skipped、host 267 passed / 1 skipped、legacy 3/3；
 ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
 1,242 free，0 bytes at exit、0 errors。未上线。
+
+### 实际 local wire output projection 契约
+
+- 原 runtime 的 process status 与普通 control receipt 区分为
+  `ProcessState` / `ControlStatus` 两个 closed enum，自同一
+  constexpr name table 做 legacy name conversion。实际所有普通
+  control 回执仍使用原字符串，未改变任何业务方法。
+- `project_local_event` 是实际私有 local worker 的 outgoing
+  projector，不再在 caller 做 unchecked optional dereference。
+  unknown total / observation error、未知 status、非终态无
+  session、非终态携带 returncode、semantic clock overflow 均
+  返回 typed projection failure，拒绝输出不合法 wire record。
+  与现有 decoded snapshot adapter 共用 passive identity guard
+  和 semantic clock checks。终态 deadline 隐藏、原 control
+  receipts 保持原契约，不误把 control 当成 process snapshot。
+- 原 local wire schema 与编码不变；失败沿已有 fail-closed
+  disconnect 路径，不伪造 snapshot 或新能力。这里没有更改
+  dispatch/授权/远端 execution owner。实际 projector fixture
+  检查 healthy roundtrip、全部现有 control names 与上述错误；
+  原 local/v3 passive adapter 仍对拍。
+- 本机 CTest 47/47、worker 149 passed / 1 skipped、host
+  267 passed / 1 skipped、legacy 3/3；projector/join ASan/UBSan
+  2/2，Release projector Valgrind 5 alloc / 5 free、0 bytes
+  at exit / 0 errors。未上线。

@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "local_wire_generated.h"
+#include "native/contract/local_event_projection.hpp"
 #ifdef PAL_SHELL_GENERATED_CLOCK
 #include "native/io/local_reply_writer.hpp"
 #include <poll.h>
@@ -140,32 +141,6 @@ private:
 };
 #endif
 
-LocalEvent project(const Event& event) {
-  return {event.request,
-          event.session,
-          event.output,
-          event.event_kind,
-          event.event_sequence,
-          event.watch_generation,
-          event.elapsed_ms,
-          event.remaining_ms,
-          event.wake_remaining_ms,
-          event.watching,
-          event.has_deadline,
-          event.has_wake,
-          event.status,
-          event.error.substr(0, 8192),
-          event.stdout_path,
-          event.stderr_path,
-          *event.stdout_total,
-          *event.stderr_total,
-          event.returncode,
-          event.signal,
-          event.has_returncode,
-          event.tty,
-          event.truncated};
-}
-
 class Controller {
 public:
   explicit Controller(Engine& engine) : engine_(engine) {}
@@ -223,9 +198,9 @@ int main(int argc, char** argv) {
     engine.bind([&](const Event& event) {
       try {
         w::bytes body;
-        if(!event.stdout_total || !event.stderr_total || !event.observation_error.empty() ||
-           w::encode_into<w::record<LocalEvent>>(project(event), body) != w::errc::ok)
-          replies.stop();
+        auto projected = pal::shell::contract::project_local_event(event);
+        auto* record = std::get_if<LocalEvent>(&projected);
+        if(!record || w::encode_into<w::record<LocalEvent>>(*record, body) != w::errc::ok) replies.stop();
         else replies.send(0, std::move(body));
       } catch(...) { replies.stop(); }
     });
