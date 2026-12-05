@@ -373,3 +373,32 @@ Shell Service，不能替代现有 Remote v3 或 local engine。
   通过。TLC 和整个 CTest 26/26；worker 143 passed / 1 skipped、
   host 267 passed / 1 skipped；pre-migration build CTest 3/3。
   未声称全仓库 leak-free 或 macOS/ARM/Windows 验收。
+
+### 实际 Session Owner：unique_ptr + Lease（本地 Engine）
+
+- live/retired registry 的唯一所有者均为 `unique_ptr<Session>`；迁移
+  registry node 不移动 Session 或其唯一 Lease root。销毁顺序为先归还
+  Lease，再销毁 Session。在实验 generated profile 使用 bare access
+  Lease，Legacy profile 保留无新增依赖的编译时边界。
+- 每次 owner 调用使用 move-only scope pin，退出时归还 PhysicalJoin
+  义务；嵌套同步 continuation 可逻辑退役 Session，但物理销毁必须
+  等待 scope 与 UV close receipts 全部归还。私有同步 view 不进入
+  FF job、UV callback 数据或其他线程。Snapshot 只借用 read access，
+  在调用外部 notifier 之前归还。
+- 实际内部 Session、Request、LocalOutput 使用不同 typed identity；
+  外部 ABI 保持不变。LocalOutput 的原有数字分配规则不变。
+- `runtime.cpp` 中已无 `shared_ptr` / `make_shared`。这不代表其他
+  translation unit、Python owner 或 FF 内部已经完全移除引用/共享所有权。
+- Checked optimized profile 统一使用断言模式，避免跨 translation
+  unit 的 header-only Lease/FF/Portal 配置不一致。CTest 26/26（含
+  TLC 正/负例），worker 143 passed / 1 skipped，
+  legacy CTest 3/3，ASan/UBSan 直接 native join fixture 通过。
+- 同一 join fixture 的 Valgrind 检查模式 0 errors，0 definite /
+  indirect / possible lost；200 bytes reachable 来自 Lease 检查池和
+  provenance registry。Release（关闭 Lease 检查）：1,394 alloc /
+  1,394 free，退出时 0 bytes，0 errors。子进程仍有 Valgrind 保留
+  fd 的 close 警告；本结果不等于全系统 leak-free 证明。
+- 剩余：startup/ingress、exception boundary、其他本地 owner 与
+  FF runtime graph；Common Service 实际生产 dispatch、Hub、
+  Observation host owner 及 File Engine 尚未完成。没有改变工具面、
+  wire、受保护授权或线上运行版本。

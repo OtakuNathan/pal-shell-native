@@ -3,6 +3,10 @@
 #include "native/domain/engine_clock.hpp"
 #include "native/domain/engine_result_gate.hpp"
 #include "native/domain/engine_handle_join.hpp"
+#include "native/contract/identity.hpp"
+#ifdef PAL_SHELL_GENERATED_CLOCK
+#include <lease/lease.hpp>
+#endif
 #include <cstdio>
 #ifdef _WIN32
 #include "output_windows.h"
@@ -44,6 +48,10 @@ namespace ff = flux_foundry;
 using UvExecutor = flux_foundry::uv_executor;
 static std::atomic<id_t> next_id{1};
 
+using SessionIdentity = ::pal::shell::contract::SessionId;
+using RequestIdentity = ::pal::shell::contract::RequestId;
+using OutputIdentity = ::pal::shell::contract::LocalOutputId;
+
 struct Engine::Impl {
   static thread_local Impl* delivering;
   struct Session;
@@ -55,7 +63,7 @@ struct Engine::Impl {
     uv_poll_t handle{};
 #endif
     Impl* owner;
-    id_t session_id;
+    SessionIdentity session_id;
     int fd;
     bool error;
   };
@@ -63,19 +71,19 @@ struct Engine::Impl {
   struct Timer {
     uv_timer_t handle{};
     Impl* owner;
-    id_t session_id;
+    SessionIdentity session_id;
     TimerKind kind;
-    id_t request;
+    RequestIdentity request;
     bool initial;
     id_t generation = 0;
   };
   struct Session {
     Impl* owner;
-    id_t id;
+    SessionIdentity id;
     std::string shell, command, cwd, reason, error;
     bool tty = false, exposed = false, delivered = false;
     EngineResultGate result;
-    EngineHandleJoin handles;
+    EngineHandleJoin lifetime;
     bool result_delivered = false;
     bool allow_privilege = false;
     EngineClock lifecycle;
@@ -84,7 +92,7 @@ struct Engine::Impl {
     id_t output_limit = 0, captured = 0;
     bool truncated = false;
     pid_t pid = -1;
-    id_t initial_request;
+    RequestIdentity initial_request;
     std::unique_ptr<OutputFiles> files;
     std::string input;
     std::optional<std::string> stdin_text;
@@ -94,7 +102,61 @@ struct Engine::Impl {
     std::thread waiter;
     ff::lite_ptr<ff::flow_controller> controller = ff::make_lite_ptr<ff::flow_controller>();
     ProcessAwaitable* awaitable = nullptr;
-    explicit Session(Impl* owner_, id_t request) : owner(owner_), id(owner_->allocate_id()), initial_request(request) {}
+    explicit Session(Impl* owner_, RequestIdentity request) : owner(owner_), id(SessionIdentity{owner_->allocate_id()}), initial_request(request) {}
+  };
+  class SessionEntry final {
+    std::unique_ptr<Session> owner;
+#ifdef PAL_SHELL_GENERATED_CLOCK
+    lease::access::exclusive_access<Session> authority;
+
+  public:
+    explicit SessionEntry(std::unique_ptr<Session> value) : owner(std::move(value)), authority(lease::access::make_rw(*owner)) {}
+    auto operator->() noexcept { return authority.operator->(); }
+    auto read() noexcept { return authority.borrow_ro(); }
+#else
+  public:
+    explicit SessionEntry(std::unique_ptr<Session> value) : owner(std::move(value)) {}
+    Session* operator->() noexcept { return owner.get(); }
+    const Session* read() const noexcept { return owner.get(); }
+#endif
+    SessionEntry(const SessionEntry&) = delete;
+    SessionEntry& operator=(const SessionEntry&) = delete;
+  };
+  // A view is private to the reactor call stack, never stored in FF jobs or
+  // UV handles. The enclosing Scope maintains the physical lifetime while
+  // the one retained Lease lineage mediates all object access.
+  struct SessionScope;
+  class SessionView final {
+    SessionEntry* entry_;
+    explicit SessionView(SessionEntry* entry) noexcept : entry_(entry) {}
+    friend struct SessionScope;
+
+  public:
+    auto operator->() const noexcept { return entry_->operator->(); }
+    auto read() const noexcept { return entry_->read(); }
+  };
+  struct SessionScope final {
+  private:
+    Impl* owner;
+    SessionIdentity id;
+    SessionView access;
+
+  public:
+    SessionScope(Impl* owner_, SessionIdentity id_, SessionEntry* entry) noexcept : owner(owner_), id(id_), access(entry) {
+      require_lifecycle_transition(access->lifetime.pin());
+    }
+    SessionScope(const SessionScope&) = delete;
+    SessionScope& operator=(const SessionScope&) = delete;
+    SessionScope(SessionScope&& other) noexcept : owner(std::exchange(other.owner, nullptr)), id(other.id), access(other.access) {}
+    SessionScope& operator=(SessionScope&&) = delete;
+    ~SessionScope() {
+      if(owner) owner->handle_closed(id);
+    }
+    [[nodiscard]] SessionView view() const noexcept {
+      require_lifecycle_transition(owner != nullptr);
+      return access;
+    }
+    auto operator->() const noexcept { return view().operator->(); }
   };
   static void require_lifecycle_transition(bool accepted) noexcept {
     if(!accepted) {
@@ -105,7 +167,7 @@ struct Engine::Impl {
   using Result = ff::result_t<int, std::exception_ptr>;
   struct SessionJob {
     Impl* owner;
-    id_t id;
+    SessionIdentity id;
   };
   struct ProcessAwaitable final : ff::awaitable_base<ProcessAwaitable, int, std::exception_ptr> {
     using async_result_type = Result;
@@ -116,7 +178,7 @@ struct Engine::Impl {
       auto session = job.owner->live_session(job.id);
       session->awaitable = this;
       try {
-        session->owner->spawn(session);
+        session->owner->spawn(session.view());
       } catch(const std::exception& e) {
         session->error = e.what();
         session->awaitable = nullptr;
@@ -131,8 +193,8 @@ struct Engine::Impl {
       // exact old identity must not reacquire a new session.
       auto found = job.owner->sessions.find(job.id);
       if(found != job.owner->sessions.end()) {
-        auto session = found->second;
-        job.owner->request_stop(session);
+        auto session = job.owner->live_session(job.id);
+        job.owner->request_stop(session.view());
       }
     }
   };
@@ -142,7 +204,7 @@ struct Engine::Impl {
     void emplace(Result&&) noexcept {
       auto session = job.owner->live_session(job.id);
       require_lifecycle_transition(session->result.flow_completed());
-      job.owner->complete(session);
+      job.owner->complete(session.view());
     }
   };
 
@@ -153,6 +215,9 @@ struct Engine::Impl {
   UvExecutor* executor = nullptr;    // Constructed and closed on its owning loop thread.
   ff::lite_ptr<Blueprint> blueprint; // Immutable graph; executor belongs to this runtime.
   std::thread reactor;
+#ifndef NDEBUG
+  std::thread::id reactor_identity;
+#endif
   std::mutex ingress;
   bool closed = false, stopping = false;
   // External requests cannot consume the slots needed by process completions,
@@ -162,11 +227,11 @@ struct Engine::Impl {
   std::atomic<unsigned> queued{0};
   std::atomic<int> notification_errors{0};
   std::function<void(const Event&)> notifier;
-  std::map<id_t, std::shared_ptr<Session>> sessions;
+  std::map<SessionIdentity, SessionEntry> sessions;
   // Unexposed logically retired entries retain their data until all
   // registered libuv handles have delivered their physical close receipts.
-  std::map<id_t, std::shared_ptr<Session>> retired_sessions;
-  std::deque<id_t> completed;
+  std::map<SessionIdentity, SessionEntry> retired_sessions;
+  std::deque<SessionIdentity> completed;
   std::set<id_t> write_leases;
   unsigned completed_capacity;
 
@@ -189,6 +254,9 @@ struct Engine::Impl {
     reactor = std::thread([this, &ready] {
       bool announced = false;
       try {
+#ifndef NDEBUG
+        reactor_identity = std::this_thread::get_id();
+#endif
         if(uv_loop_init(&loop)) throw std::runtime_error("uv_loop_init failed");
         UvExecutor local(&loop, executor_capacity);
         executor = &local;
@@ -245,56 +313,66 @@ struct Engine::Impl {
       throw std::runtime_error("shell executor admission closed");
     }
   }
-  std::shared_ptr<Session> lookup(id_t id) {
-    const auto found = sessions.find(id);
+  void require_owner_lane() const noexcept {
+#ifndef NDEBUG
+    require_lifecycle_transition(std::this_thread::get_id() == reactor_identity);
+#endif
+  }
+  SessionScope lookup(SessionIdentity id) {
+    require_owner_lane();
+    auto found = sessions.find(id);
     if(found == sessions.end() || !found->second->exposed) throw std::runtime_error("invalid_session: unknown or retired runtime/session");
-    return found->second;
+    return SessionScope{this, id, &found->second};
   }
   id_t now() {
     uv_update_time(&loop);
     return uv_now(&loop);
   }
-  std::shared_ptr<Session> live_session(id_t id) noexcept {
+  SessionScope live_session(SessionIdentity id) noexcept {
+    require_owner_lane();
     auto found = sessions.find(id);
     require_lifecycle_transition(found != sessions.end());
-    return found->second;
+    return SessionScope{this, id, &found->second};
   }
-  void handle_closed(id_t id) noexcept {
+  void handle_closed(SessionIdentity id) noexcept {
+    require_owner_lane();
     auto live = sessions.find(id);
     if(live != sessions.end()) {
-      require_lifecycle_transition(live->second->handles.unpin());
+      require_lifecycle_transition(live->second->lifetime.unpin());
       return;
     }
     auto retired = retired_sessions.find(id);
     require_lifecycle_transition(retired != retired_sessions.end());
-    require_lifecycle_transition(retired->second->handles.unpin());
-    if(retired->second->handles.joined()) retired_sessions.erase(retired);
+    require_lifecycle_transition(retired->second->lifetime.unpin());
+    if(retired->second->lifetime.joined()) retired_sessions.erase(retired);
   }
-  void retire_session(id_t id) noexcept {
+  void retire_session(SessionIdentity id) noexcept {
+    require_owner_lane();
     auto found = sessions.find(id);
     require_lifecycle_transition(found != sessions.end() && found->second->result.finished());
-    require_lifecycle_transition(found->second->handles.retire());
-    if(found->second->handles.joined()) sessions.erase(found);
+    require_lifecycle_transition(found->second->lifetime.retire());
+    if(found->second->lifetime.joined()) sessions.erase(found);
     else require_lifecycle_transition(retired_sessions.insert(sessions.extract(found)).inserted);
   }
-  void cancel_timer(const std::shared_ptr<Session>& s, TimerKind kind) {
+  void cancel_timer(SessionView s, TimerKind kind) {
     for(auto* t : std::vector<Timer*>(s->timers))
       if(t->kind == kind) close_timer(t);
   }
-  void reset_deadline(const std::shared_ptr<Session>& s) {
+  void reset_deadline(SessionView s) {
     cancel_timer(s, TimerKind::deadline);
     const auto clock = now();
     const auto deadline = s->lifecycle.view().deadline;
     if(deadline) timer(s, TimerKind::deadline, deadline > clock ? deadline - clock : 0);
   }
-  Event snapshot(const std::shared_ptr<Session>& s, id_t request, bool initial = false) {
+  Event snapshot(SessionView s, RequestIdentity request, bool initial = false) {
+    auto ro = s.read();
     Event event;
-    event.request = request;
-    event.session = initial && s->result.finished() ? 0 : s->id;
-    event.tty = s->tty;
-    const auto clock = s->result.finished() ? s->finished_at : now();
-    event.event_sequence = s->event_sequence;
-    const auto lifecycle = s->lifecycle.view();
+    event.request = request.value();
+    event.session = initial && ro->result.finished() ? 0 : ro->id.value();
+    event.tty = ro->tty;
+    const auto clock = ro->result.finished() ? ro->finished_at : now();
+    event.event_sequence = ro->event_sequence;
+    const auto lifecycle = ro->lifecycle.view();
     event.watch_generation = lifecycle.generation;
     event.watching = lifecycle.watching;
     event.elapsed_ms = clock - lifecycle.started;
@@ -302,25 +380,25 @@ struct Engine::Impl {
     event.remaining_ms = lifecycle.deadline > clock ? lifecycle.deadline - clock : 0;
     event.has_wake = lifecycle.wake != 0;
     event.wake_remaining_ms = lifecycle.wake > clock ? lifecycle.wake - clock : 0;
-    event.truncated = s->truncated;
-    event.status =
-        s->result.finished() ? (s->error.empty() ? (s->reason.empty() ? "exited" : s->reason) : "failed") : (s->reason.empty() ? "running" : "terminating");
-    event.error = s->error;
-    event.output = s->id;
-    if(s->files) {
-      event.stdout_path = s->files->stdout_path;
-      event.stderr_path = s->files->stderr_path;
-      event.stdout_total = OutputFiles::size(s->files->out);
-      event.stderr_total = OutputFiles::size(s->files->err);
-      if(s->inline_limit < 0 || event.stdout_total + event.stderr_total <= static_cast<unsigned>(s->inline_limit)) {
-        event.stdout_bytes = OutputFiles::read(s->files->out, event.stdout_total);
-        event.stderr_bytes = OutputFiles::read(s->files->err, event.stderr_total);
+    event.truncated = ro->truncated;
+    event.status = ro->result.finished() ? (ro->error.empty() ? (ro->reason.empty() ? "exited" : ro->reason) : "failed")
+                                         : (ro->reason.empty() ? "running" : "terminating");
+    event.error = ro->error;
+    event.output = ro->id.value();
+    if(ro->files) {
+      event.stdout_path = ro->files->stdout_path;
+      event.stderr_path = ro->files->stderr_path;
+      event.stdout_total = OutputFiles::size(ro->files->out);
+      event.stderr_total = OutputFiles::size(ro->files->err);
+      if(ro->inline_limit < 0 || event.stdout_total + event.stderr_total <= static_cast<unsigned>(ro->inline_limit)) {
+        event.stdout_bytes = OutputFiles::read(ro->files->out, event.stdout_total);
+        event.stderr_bytes = OutputFiles::read(ro->files->err, event.stderr_total);
         event.inline_output = true;
       }
     }
-    event.has_returncode = s->result.finished() && s->pid > 0;
-    event.returncode = s->returncode;
-    event.signal = s->signal;
+    event.has_returncode = ro->result.finished() && ro->pid > 0;
+    event.returncode = ro->returncode;
+    event.signal = ro->signal;
     return event;
   }
   static void close_poll(Poll* poll) {
@@ -341,8 +419,7 @@ struct Engine::Impl {
   }
   static void close_timer(Timer* timer) {
     auto session = timer->owner->live_session(timer->session_id);
-    auto& timers = session->timers;
-    timers.erase(std::remove(timers.begin(), timers.end(), timer), timers.end());
+    std::erase(session->timers, timer);
     uv_timer_stop(&timer->handle);
     uv_close(reinterpret_cast<uv_handle_t*>(&timer->handle), [](uv_handle_t* handle) {
       auto* t = static_cast<Timer*>(handle->data);
@@ -352,7 +429,7 @@ struct Engine::Impl {
       owner->handle_closed(id);
     });
   }
-  void timer(const std::shared_ptr<Session>& s, TimerKind kind, id_t ms, id_t request = 0, bool initial = false) {
+  void timer(SessionView s, TimerKind kind, id_t ms, RequestIdentity request = {}, bool initial = false) {
     auto* value = new Timer{{}, this, s->id, kind, request, initial, s->lifecycle.view().generation};
     int code = uv_timer_init(&loop, &value->handle);
     if(code) {
@@ -360,7 +437,7 @@ struct Engine::Impl {
       throw std::runtime_error(uv_strerror(code));
     }
     value->handle.data = value;
-    require_lifecycle_transition(s->handles.pin());
+    require_lifecycle_transition(s->lifetime.pin());
     try {
       s->timers.push_back(value);
     } catch(...) {
@@ -377,11 +454,11 @@ struct Engine::Impl {
           const auto kind = t->kind;
           if(kind == TimerKind::wait) {
             if(t->initial) session->exposed = true;
-            owner->emit(owner->snapshot(session, t->request, t->initial));
+            owner->emit(owner->snapshot(session.view(), t->request, t->initial));
           }
           if(kind == TimerKind::watch && !session->result.exit_seen() && session->lifecycle.fire(owner->now(), t->generation)) {
             ++session->event_sequence;
-            auto event = owner->snapshot(session, 0);
+            auto event = owner->snapshot(session.view(), RequestIdentity{});
             event.event_kind = "wait_expired";
             owner->emit(std::move(event));
           }
@@ -438,13 +515,13 @@ struct Engine::Impl {
           if(eof) {
             if(p->error) close_poll(std::exchange(s->errors, nullptr));
             else close_poll(std::exchange(s->output, nullptr));
-            s->owner->settle(s);
+            s->owner->settle(s.view());
           }
         },
         0, 10);
     if(code) throw std::runtime_error(uv_strerror(code));
   }
-  Poll* poll(const std::shared_ptr<Session>& s, int fd, bool error) {
+  Poll* poll(SessionView s, int fd, bool error) {
     auto* value = new Poll{{}, this, s->id, fd, error};
     int code = uv_timer_init(&loop, &value->handle);
     if(code) {
@@ -453,7 +530,7 @@ struct Engine::Impl {
       throw std::runtime_error(uv_strerror(code));
     }
     value->handle.data = value;
-    require_lifecycle_transition(s->handles.pin());
+    require_lifecycle_transition(s->lifetime.pin());
     try {
       arm(value);
     } catch(...) {
@@ -511,12 +588,12 @@ struct Engine::Impl {
       if(eof) {
         if(poll->error) close_poll(std::exchange(session->errors, nullptr));
         else close_poll(std::exchange(session->output, nullptr));
-        owner->settle(session);
+        owner->settle(session.view());
       } else owner->arm(poll);
     });
     if(code) throw std::runtime_error(uv_strerror(code));
   }
-  Poll* poll(const std::shared_ptr<Session>& s, int fd, bool error) {
+  Poll* poll(SessionView s, int fd, bool error) {
     auto* value = new Poll{{}, this, s->id, fd, error};
     if(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) {
       delete value;
@@ -530,7 +607,7 @@ struct Engine::Impl {
       throw std::runtime_error(uv_strerror(code));
     }
     value->handle.data = value;
-    require_lifecycle_transition(s->handles.pin());
+    require_lifecycle_transition(s->lifetime.pin());
     try {
       arm(value);
     } catch(...) {
@@ -540,7 +617,7 @@ struct Engine::Impl {
     return value;
   }
 #endif
-  void spawn(const std::shared_ptr<Session>& s) {
+  void spawn(SessionView s) {
 #ifdef _WIN32
     s->files = std::make_unique<OutputFiles>();
 #else
@@ -569,7 +646,7 @@ struct Engine::Impl {
           require_lifecycle_transition(s->result.observed_exit());
           // Retain the unreaped leader while retiring any surviving group members.
           signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL);
-          settle(s);
+          settle(s.view());
         }));
       });
     } catch(...) {
@@ -583,7 +660,7 @@ struct Engine::Impl {
       throw;
     }
   }
-  void request_stop(const std::shared_ptr<Session>& s) noexcept {
+  void request_stop(SessionView s) noexcept {
     if(s->result.settled()) return;
     s->lifecycle.stop();
     cancel_timer(s, TimerKind::watch);
@@ -593,7 +670,7 @@ struct Engine::Impl {
       timer(s, TimerKind::kill, 1000);
     } catch(...) { signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL); }
   }
-  void settle(const std::shared_ptr<Session>& s) {
+  void settle(SessionView s) {
     if(s->result.settled() || !s->result.exit_seen() || s->output || s->errors) return;
     try {
       const auto status = reap_child(s->pid);
@@ -613,7 +690,7 @@ struct Engine::Impl {
     }
     complete(s);
   }
-  void complete(const std::shared_ptr<Session>& s) noexcept {
+  void complete(SessionView s) noexcept {
     if(!s->result.ready()) return;
     require_lifecycle_transition(s->result.publish());
     s->finished_at = now();
@@ -630,37 +707,38 @@ struct Engine::Impl {
     }
     if(!initial_delivered) emit(snapshot(s, s->initial_request, true));
     if(s->exposed) {
-      auto event = snapshot(s, 0);
+      auto event = snapshot(s, RequestIdentity{});
       event.event_kind = "terminal";
       emit(std::move(event));
     }
     completed.push_back(s->id);
     maybe_shutdown();
   }
-  void begin(const std::shared_ptr<Session>& s) {
+  void begin(std::unique_ptr<Session> s) {
+    require_owner_lane();
     // Every live process reserves a result slot before spawning. Otherwise
     // concurrent completions could overrun the retained-result capacity.
     while(sessions.size() >= completed_capacity) {
-      auto item = std::find_if(completed.begin(), completed.end(), [this](id_t id) { return sessions.at(id)->result_delivered; });
+      auto item = std::find_if(completed.begin(), completed.end(), [this](SessionIdentity id) { return sessions.at(id).read()->result_delivered; });
       if(item == completed.end()) throw std::runtime_error("result_capacity: wait for running sessions or acknowledge/release completed results");
       retire_session(*item);
       completed.erase(item);
     }
     const SessionJob job{this, s->id};
     ff::flow_runner<Blueprint, Receiver> runner(blueprint, s->controller, Receiver{job});
-    require_lifecycle_transition(sessions.emplace(s->id, s).second);
+    require_lifecycle_transition(sessions.try_emplace(job.id, std::move(s)).second);
     runner(job);
   }
   void maybe_shutdown() {
     if(!stopping) return;
-    for(const auto& item : sessions)
-      if(!item.second->result.finished()) return;
+    for(auto& item : sessions)
+      if(!item.second.read()->result.finished()) return;
     while(!sessions.empty()) retire_session(sessions.begin()->first);
     completed.clear();
     executor->close();
   }
   struct ActiveIds {
-    std::array<id_t, 32> values{};
+    std::array<SessionIdentity, 32> values{};
     std::size_t count = 0;
     auto begin() const noexcept { return values.begin(); }
     auto end() const noexcept { return values.begin() + count; }
@@ -681,7 +759,7 @@ struct Engine::Impl {
         for(auto id : live_ids()) {
           auto found = sessions.find(id);
           if(found != sessions.end()) {
-            auto session = found->second;
+            auto session = live_session(id);
             if(!session->result.finished()) session->controller->cancel(true);
           }
         }
@@ -745,7 +823,7 @@ void Engine::launch(id_t request, std::string shell, std::string command, std::s
 #else
   if(shell.empty() || shell.front() != '/' || command.empty()) throw std::invalid_argument("absolute shell path and command required");
 #endif
-  auto session = std::make_unique<Impl::Session>(impl_.get(), request);
+  auto session = std::make_unique<Impl::Session>(impl_.get(), RequestIdentity{request});
   session->shell = std::move(shell);
   session->command = std::move(command);
   session->cwd = std::move(cwd);
@@ -757,59 +835,57 @@ void Engine::launch(id_t request, std::string shell, std::string command, std::s
   session->wait_ms = wait_ms;
   session->timeout_ms = timeout_ms;
   impl_->post(request, [owner = impl_.get(), session = std::move(session)]() mutable {
-    // Owning transfer to the reactor. Only the current owner creates the
-    // temporary legacy shared registry entry; nothing else shares it
-    // with the caller thread.
-    owner->begin(std::shared_ptr<Impl::Session>(std::move(session)));
+    // Owning transfer to the reactor; the registry owns the sole Session.
+    owner->begin(std::move(session));
   });
 }
 void Engine::read(id_t request, id_t id, int wait_ms) {
   if(wait_ms < 0) throw std::invalid_argument("negative wait budget");
   impl_->post(request, [=, this] {
-    auto session = impl_->lookup(id);
-    if(session->result.finished()) impl_->emit(impl_->snapshot(session, request));
-    else impl_->timer(session, Impl::TimerKind::wait, wait_ms, request);
+    auto session = impl_->lookup(SessionIdentity{id});
+    if(session->result.finished()) impl_->emit(impl_->snapshot(session.view(), RequestIdentity{request}));
+    else impl_->timer(session.view(), Impl::TimerKind::wait, wait_ms, RequestIdentity{request});
   });
 }
 void Engine::watch(id_t request, id_t id, int wait_ms, int extend_by_ms) {
   if(wait_ms <= 0 || wait_ms > 300000 || extend_by_ms < 0) throw std::invalid_argument("invalid watch budget");
   impl_->post(request, [=, this] {
-    auto s = impl_->lookup(id);
+    auto s = impl_->lookup(SessionIdentity{id});
     if(s->result.exit_seen()) throw std::runtime_error("session_not_running: process has exited");
     s->lifecycle.watch(impl_->now(), wait_ms, extend_by_ms);
-    impl_->cancel_timer(s, Impl::TimerKind::watch);
-    if(extend_by_ms) impl_->reset_deadline(s);
-    impl_->timer(s, Impl::TimerKind::watch, wait_ms);
-    impl_->emit(impl_->snapshot(s, request));
+    impl_->cancel_timer(s.view(), Impl::TimerKind::watch);
+    if(extend_by_ms) impl_->reset_deadline(s.view());
+    impl_->timer(s.view(), Impl::TimerKind::watch, wait_ms);
+    impl_->emit(impl_->snapshot(s.view(), RequestIdentity{request}));
   });
 }
 void Engine::extend(id_t request, id_t id, int extend_by_ms) {
   if(extend_by_ms <= 0) throw std::invalid_argument("positive extension required");
   impl_->post(request, [=, this] {
-    auto s = impl_->lookup(id);
+    auto s = impl_->lookup(SessionIdentity{id});
     if(s->result.exit_seen()) throw std::runtime_error("session_not_running: process has exited");
     s->lifecycle.extend(impl_->now(), extend_by_ms);
-    impl_->reset_deadline(s);
-    impl_->emit(impl_->snapshot(s, request));
+    impl_->reset_deadline(s.view());
+    impl_->emit(impl_->snapshot(s.view(), RequestIdentity{request}));
   });
 }
 void Engine::unwatch(id_t request, id_t id) {
   impl_->post(request, [=, this] {
-    auto s = impl_->lookup(id);
+    auto s = impl_->lookup(SessionIdentity{id});
     s->lifecycle.unwatch();
-    impl_->cancel_timer(s, Impl::TimerKind::watch);
+    impl_->cancel_timer(s.view(), Impl::TimerKind::watch);
     if(s->result.finished()) s->result_delivered = true;
-    impl_->emit(impl_->snapshot(s, request));
+    impl_->emit(impl_->snapshot(s.view(), RequestIdentity{request}));
   });
 }
 void Engine::write(id_t request, id_t id, std::string input) {
   impl_->post(request, [this, request, id, input = std::move(input)] {
-    auto session = impl_->lookup(id);
+    auto session = impl_->lookup(SessionIdentity{id});
     if(!session->tty || !session->output || session->result.exit_seen() || !session->reason.empty()) throw std::runtime_error("stdin_closed: no writable PTY");
     if(session->input.size() + input.size() > 65536) throw std::runtime_error("input buffer full");
     session->input += input;
     impl_->arm(session->output);
-    auto event = impl_->snapshot(session, request);
+    auto event = impl_->snapshot(session.view(), RequestIdentity{request});
     event.status = "input_accepted";
     impl_->emit(std::move(event));
   });
@@ -817,7 +893,7 @@ void Engine::write(id_t request, id_t id, std::string input) {
 void Engine::resize(id_t request, id_t id, int rows, int columns) {
   if(rows < 1 || columns < 1 || rows > 65535 || columns > 65535) throw std::invalid_argument("invalid terminal size");
   impl_->post(request, [=, this] {
-    auto session = impl_->lookup(id);
+    auto session = impl_->lookup(SessionIdentity{id});
     if(!session->tty || !session->output || session->result.exit_seen()) throw std::runtime_error("no live PTY");
 #ifdef _WIN32
     throw std::runtime_error("pty_unsupported: Windows prototype has no ConPTY");
@@ -825,23 +901,23 @@ void Engine::resize(id_t request, id_t id, int rows, int columns) {
         winsize size{}; size.ws_row = rows; size.ws_col = columns;
         if (ioctl(session->output->fd, TIOCSWINSZ, &size)) throw std::runtime_error("resize failed");
 #endif
-    impl_->emit(impl_->snapshot(session, request));
+    impl_->emit(impl_->snapshot(session.view(), RequestIdentity{request}));
   });
 }
 void Engine::terminate(id_t request, id_t id) {
   impl_->post(request, [=, this] {
-    auto session = impl_->lookup(id);
+    auto session = impl_->lookup(SessionIdentity{id});
     if(!session->result.finished()) session->controller->cancel(true);
-    impl_->emit(impl_->snapshot(session, request));
+    impl_->emit(impl_->snapshot(session.view(), RequestIdentity{request}));
   });
 }
 void Engine::release(id_t request, id_t id) {
   impl_->post(request, [=, this] {
-    auto session = impl_->lookup(id);
+    auto session = impl_->lookup(SessionIdentity{id});
     if(!session->result.finished()) throw std::runtime_error("session still running; terminate first");
-    impl_->retire_session(id);
+    impl_->retire_session(SessionIdentity{id});
     auto& done = impl_->completed;
-    done.erase(std::remove(done.begin(), done.end(), id), done.end());
+    done.erase(std::remove(done.begin(), done.end(), SessionIdentity{id}), done.end());
     Event event;
     event.request = request;
     event.session = id;
@@ -851,14 +927,18 @@ void Engine::release(id_t request, id_t id) {
 }
 void Engine::release_output(id_t request, id_t id) {
   impl_->post(request, [=, this] {
-    auto found = impl_->sessions.find(id);
+    // The current local output allocation is deliberately the same numeric
+    // allocation as its session. Convert only at this existing owner map.
+    const OutputIdentity output{id};
+    const SessionIdentity session_id{output.value()};
+    auto found = impl_->sessions.find(session_id);
     // Handoff acknowledgement can be retried after the first reply is lost.
     if(found != impl_->sessions.end()) {
-      if(!found->second->result.finished()) throw std::runtime_error("output is still being written");
-      impl_->retire_session(id);
+      if(!found->second.read()->result.finished()) throw std::runtime_error("output is still being written");
+      impl_->retire_session(session_id);
     }
     auto& done = impl_->completed;
-    done.erase(std::remove(done.begin(), done.end(), id), done.end());
+    done.erase(std::remove(done.begin(), done.end(), session_id), done.end());
     Event event;
     event.request = request;
     event.status = "output_released";
@@ -867,7 +947,7 @@ void Engine::release_output(id_t request, id_t id) {
 }
 void Engine::acknowledge(id_t request, id_t id, bool terminal) {
   impl_->post(request, [=, this] {
-    auto session = impl_->lookup(id);
+    auto session = impl_->lookup(SessionIdentity{id});
     session->delivered = true;
     if(terminal && session->result.finished()) session->result_delivered = true;
     Event event;
@@ -882,11 +962,11 @@ void Engine::cancel_request(id_t request, id_t target) {
     for(auto id : impl_->live_ids()) {
       auto found = impl_->sessions.find(id);
       if(found == impl_->sessions.end()) continue;
-      auto session = found->second;
-      if(session->initial_request == target && !session->delivered && !session->result.finished()) session->controller->cancel(true);
+      auto session = impl_->live_session(id);
+      if(session->initial_request == RequestIdentity{target} && !session->delivered && !session->result.finished()) session->controller->cancel(true);
       for(auto* timer : std::vector<Impl::Timer*>(session->timers)) {
-        if(timer->kind == Impl::TimerKind::wait && timer->request == target && !timer->initial) {
-          auto event = impl_->snapshot(session, target);
+        if(timer->kind == Impl::TimerKind::wait && timer->request == RequestIdentity{target} && !timer->initial) {
+          auto event = impl_->snapshot(session.view(), RequestIdentity{target});
           event.status = "wait_cancelled";
           impl_->emit(std::move(event));
           Impl::close_timer(timer);
