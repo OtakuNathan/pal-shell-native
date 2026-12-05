@@ -593,3 +593,30 @@ Shell Service，不能替代现有 Remote v3 或 local engine。
   267 passed / 1 skipped、legacy 3/3；两个新 read fixture 重复
   30 次通过，ASan/UBSan read + join 3/3，Release Valgrind 两个
   read fixture 退出 0 bytes / 0 errors。未变更线上。
+
+### Output resource acquisition：typed create outcome 与局部回滚
+
+- 单一 owned-output factory 返回 `unique_ptr<OutputFiles>` 或
+  `OutputCreateFailure`（明确 acquisition stage + OS error；
+  Windows RNG native status 与 errno 分开）。真实 ProcessAwaitable
+  对 factory 失败直接走既有 generated spawn-failure receipt，
+  不需要抛异常；仅 allocator/其他未迁移 process library 边界仍
+  catch。创建失败没有 child PID，不会伪造 exit status。
+- POSIX 在 mkdtemp 前先取得字符串 buffer 所有权，成功后立即记录
+  directory ownership，避免原目录创建成功、path string 分配失败
+  而丢失清理路径的窗口。每个文件只在 O_EXCL 成功后进入 owner。
+  Windows 同样区分取得的 writer/reader descriptor、directory，
+  清理已取得的文件并尝试非递归移除 directory，不再 remove_all
+  未知内容。未改变目录选择、权限、文件名或 command authority。
+- Linux 实际 fixture：missing base 返回 directory/ENOENT，
+  正常两文件创建与回收、stderr EACCES 后 stdout+目录回滚；
+  模拟 stderr EEXIST 时保留非本次取得的文件，并清理本次 stdout。
+  另在真实 Engine 注入目录失败，收到 failed 且无 returncode/
+  output paths，保留 not_started 语义。重复 30 次通过。
+- 这里验证 acquisition rollback；正常 release 的物理 unlink
+  确认与失败重试仍是独立债务。没有宣称 destructor 可确认所有 OS
+  清理成功或对外部路径替换提供原子身份保证。Windows 未实测。
+- 本机全量 CTest 39/39、worker 144 passed / 1 skipped、host
+  267 passed / 1 skipped、legacy 3/3；create/join ASan/UBSan 2/2，
+  Release Valgrind acquisition fixture 117 alloc / 117 free、
+  0 bytes at exit、0 errors。未上线。

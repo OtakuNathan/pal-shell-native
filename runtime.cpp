@@ -185,10 +185,15 @@ struct Engine::Impl {
       retain();
       auto session = job.owner->live_session(job.id);
       session->awaitable = this;
+      std::optional<std::string> failure;
       try {
-        session->owner->spawn(session.view());
+        if(auto output_failure = session->owner->spawn(session.view())) failure = output_failure->diagnostic();
       } catch(const std::exception& e) {
-        session->error = e.what();
+        // Remaining allocator/process/library exception boundary.
+        failure = e.what();
+      }
+      if(failure) {
+        session->error = std::move(*failure);
         session->awaitable = nullptr;
         require_lifecycle_transition(session->result.settled_spawn_failure());
         release();
@@ -722,12 +727,10 @@ struct Engine::Impl {
     return value;
   }
 #endif
-  void spawn(SessionView s) {
-#ifdef _WIN32
-    s->files = std::make_unique<OutputFiles>(s->inline_limit != 0);
-#else
-    s->files = std::make_unique<OutputFiles>(output_dir);
-#endif
+  std::optional<::pal::shell::io::OutputCreateFailure> spawn(SessionView s) {
+    auto output = OutputFiles::create(output_dir, s->inline_limit != 0);
+    if(auto failure = std::get_if<::pal::shell::io::OutputCreateFailure>(&output)) return *failure;
+    s->files = std::get<std::unique_ptr<OutputFiles>>(std::move(output));
     std::unique_ptr<InputFile> input;
     if(s->stdin_text) {
       input = std::make_unique<InputFile>(*s->stdin_text);
@@ -764,6 +767,7 @@ struct Engine::Impl {
       for(auto* t : std::vector<Timer*>(s->timers)) close_timer(t);
       throw;
     }
+    return std::nullopt;
   }
   void request_stop(SessionView s) noexcept {
     if(s->result.settled()) return;

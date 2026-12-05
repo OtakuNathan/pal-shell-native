@@ -1,6 +1,10 @@
 #pragma once
 #include "native/io/output_write.hpp"
 #include "native/io/output_read.hpp"
+#include "native/io/output_create.hpp"
+#include <memory>
+#include <new>
+#include <variant>
 #include <windows.h>
 #include <algorithm>
 #include <cstdint>
@@ -14,51 +18,70 @@
 
 namespace portal::pal_shell {
 class OutputFiles {
-  std::filesystem::path directory_;
+  using Stage = ::pal::shell::io::OutputCreateStage;
+  using Failure = ::pal::shell::io::OutputCreateFailure;
+  std::filesystem::path directory_, stdout_native_, stderr_native_;
+  bool owns_directory_ = false;
   // Independent file positions: an inline observation must never seek the
-  // descriptor that a child or the capture owner is writing.
+  // descriptor that a child or capture owner is writing.
   int out_read_ = -1, err_read_ = -1;
+  OutputFiles() = default;
+
   static std::string utf8_bytes(std::filesystem::path path) {
     const auto bytes = path.u8string();
     return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
   }
+  void cleanup() noexcept {
+    if(out_read_ >= 0) _close(out_read_);
+    if(err_read_ >= 0) _close(err_read_);
+    if(out >= 0) {
+      _close(out);
+      DeleteFileW(stdout_native_.c_str());
+    }
+    if(err >= 0) {
+      _close(err);
+      DeleteFileW(stderr_native_.c_str());
+    }
+    // Never recursively remove unknown entries in the owned directory.
+    if(owns_directory_) RemoveDirectoryW(directory_.c_str());
+  }
 
 public:
+  using CreateResult = std::variant<std::unique_ptr<OutputFiles>, Failure>;
   int out = -1, err = -1;
   std::string stdout_path, stderr_path;
-  explicit OutputFiles(bool inline_read) {
+  [[nodiscard]] static CreateResult create(std::string, bool inline_read) {
+    std::unique_ptr<OutputFiles> owner(new(std::nothrow) OutputFiles);
+    if(!owner) return ::pal::shell::io::output_errno(Stage::allocation, ENOMEM);
     unsigned char random[16];
-    if(BCryptGenRandom(nullptr, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) throw std::runtime_error("output identity generation failed");
+    const auto random_error = BCryptGenRandom(nullptr, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if(random_error) return Failure{Stage::identity, {}, static_cast<std::uint32_t>(random_error)};
     std::string name = "pal-native-shell-";
     for(auto c : random) {
       name += "0123456789abcdef"[c >> 4];
       name += "0123456789abcdef"[c & 15];
     }
-    directory_ = std::filesystem::temp_directory_path() / name;
-    if(!std::filesystem::create_directory(directory_)) throw std::runtime_error("output directory exists");
-    try {
-      stdout_path = utf8_bytes(directory_ / "stdout");
-      stderr_path = utf8_bytes(directory_ / "stderr");
-      out = _wopen((directory_ / "stdout").c_str(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
-      err = _wopen((directory_ / "stderr").c_str(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
-      if(out < 0 || err < 0) throw std::runtime_error("output file creation failed");
-      if(inline_read) {
-        out_read_ = _wopen((directory_ / "stdout").c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
-        err_read_ = _wopen((directory_ / "stderr").c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
-        if(out_read_ < 0 || err_read_ < 0) throw std::runtime_error("output reader creation failed");
-      }
-    } catch(...) {
-      cleanup();
-      throw;
-    }
-  }
-  void cleanup() noexcept {
-    if(out_read_ >= 0) _close(out_read_);
-    if(err_read_ >= 0) _close(err_read_);
-    if(out >= 0) _close(out);
-    if(err >= 0) _close(err);
     std::error_code error;
-    std::filesystem::remove_all(directory_, error);
+    auto base = std::filesystem::temp_directory_path(error);
+    if(error) return Failure{Stage::temp_path, error};
+    owner->directory_ = base / name;
+    owner->stdout_native_ = owner->directory_ / "stdout";
+    owner->stderr_native_ = owner->directory_ / "stderr";
+    if(!std::filesystem::create_directory(owner->directory_, error)) return Failure{error ? Stage::directory : Stage::directory_exists, error};
+    owner->owns_directory_ = true;
+    owner->stdout_path = utf8_bytes(owner->stdout_native_);
+    owner->stderr_path = utf8_bytes(owner->stderr_native_);
+    owner->out = _wopen(owner->stdout_native_.c_str(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+    if(owner->out < 0) return ::pal::shell::io::output_errno(Stage::stdout_file, errno);
+    owner->err = _wopen(owner->stderr_native_.c_str(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+    if(owner->err < 0) return ::pal::shell::io::output_errno(Stage::stderr_file, errno);
+    if(inline_read) {
+      owner->out_read_ = _wopen(owner->stdout_native_.c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT, 0);
+      if(owner->out_read_ < 0) return ::pal::shell::io::output_errno(Stage::stdout_reader, errno);
+      owner->err_read_ = _wopen(owner->stderr_native_.c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT, 0);
+      if(owner->err_read_ < 0) return ::pal::shell::io::output_errno(Stage::stderr_reader, errno);
+    }
+    return owner;
   }
   ~OutputFiles() { cleanup(); }
   OutputFiles(const OutputFiles&) = delete;
