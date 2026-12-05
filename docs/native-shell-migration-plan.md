@@ -300,3 +300,27 @@ Shell Service，不能替代现有 Remote v3 或 local engine。
 - CTest 14/14，worker pytest 143 passed / 1 skipped。现有 runtime
   没有切换到新增 domain。下一批仍需补齐领域/业务方法、其他状态
   模型和 converter；Phase 1 尚未宣告验收完成。
+
+### Phase 1 第三批：Observation 与结果发布守卫
+
+- 现有 Local wire 的生成 `LocalEvent` 经过原 codec roundtrip，再投影为
+  owning passive snapshot；本地数字 output 和远端 opaque token 分离。
+  前台终态没有公开 Session ID 是合法结果；非终态没有 Session 则拒绝。
+  普通控制回执不伪装成进程 observation。
+- 目标绑定、WorkerEpoch、SessionId 同时相等才允许替换 retained snapshot；
+  相同数值的跨目标/跨绑定事件不得被采用。Query 区别 pending、完整结果、
+  错误，不把等待或无 session 的前台结果混为一谈。
+- 纯 `observation_is_current` 648 组输入与现有 Python 源函数对拍；
+  deadline/wake 语义时钟检查剩余时间变化及 overflow，不用每次时钟读数
+  改写 semantic revision。
+- Jacquard `ShellObservationDelivery` 明确一次事件的 prepare / claim /
+  abandon / durable commit / ack / retire。迟到的旧 claim 不可提交；
+  失败覆盖事件 frontier，但不增加已交付字节。生成关系与 guarded TLC
+  safe/mutant 测试通过。这是单事件 reducer，不是完整 HostObservation
+  owner；Pal 实际交付证明仍必须来自现有 host。
+- Jacquard `ShellSessionResultGate` 对拍结算的两个条件：进程结果结算
+  与 FF flow 结束。普通进程路径需要 exit 及输出 drain；spawn 失败
+  是独立路径。结果最多发布一次。该状态机**不证明物理 callback join
+  或允许 session 内存销毁**。生成关系与 guarded TLC safe/mutant 通过。
+- 本批 CTest 21/21；运行中的 Shell、工具/权限、v3 wire 未改变。
+  新 contract 仍是离线开发接口；未替换实际 Owner。

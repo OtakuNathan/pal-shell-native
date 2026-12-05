@@ -1,6 +1,6 @@
 #pragma once
 
-#include "native/contract/receipt.hpp"
+#include "native/contract/legacy_observation.hpp"
 #include <portal/rpc.h>
 
 namespace pal::shell::contract::wire_projection {
@@ -19,7 +19,8 @@ struct OperationWire {
 };
 struct OutputWire {
   std::string epoch;
-  std::string output;
+  w::option<std::uint64_t> local{};
+  w::option<std::string> remote{};
 };
 struct SnapshotWire {
   SessionWire identity;
@@ -48,6 +49,15 @@ struct DeliveryWire {
   std::uint8_t state = 0;
 };
 struct ReceiptWire {
+  w::option<FailureWire> failure{};
+};
+// A foreground terminal result does not have to expose a live session.
+// A pending operation has no process result yet.
+enum class QueryState : std::uint8_t { pending, complete, failed };
+struct QueryWire {
+  OperationWire identity;
+  std::uint8_t state = 0;
+  w::option<SnapshotWire> snapshot{};
   w::option<FailureWire> failure{};
 };
 
@@ -93,9 +103,33 @@ inline std::optional<ScopedObservation> decode_snapshot(SnapshotWire input) noex
                     exit};
   return ScopedObservation{std::move(*identity), snapshot};
 }
-inline bool may_replace(ScopedObservation before, ScopedObservation after, bool owner_still_current, bool retired) noexcept {
-  const auto same_identity = before.identity.epoch == after.identity.epoch && before.identity.session == after.identity.session;
-  return may_adopt({owner_still_current, retired, same_identity}) && nonregressing(before.snapshot, after.snapshot);
+// The host binding is supplied by the caller's retained owner, never by the
+// observation frame. A numerically equal session on a different target is
+// not the same session.
+struct BoundObservation {
+  TargetId target;
+  BindingId binding;
+  ScopedObservation value;
+};
+inline bool may_replace(BoundObservation before, BoundObservation after, bool owner_still_current, bool retired) noexcept {
+  const auto same_identity = before.target == after.target && before.binding == after.binding && before.value.identity.epoch == after.value.identity.epoch &&
+                             before.value.identity.session == after.value.identity.session;
+  return may_adopt({owner_still_current, retired, same_identity}) && nonregressing(before.value.snapshot, after.value.snapshot);
+}
+struct BoundOutputIdentity {
+  WorkerEpoch epoch;
+  OutputIdentity value;
+};
+inline std::optional<BoundOutputIdentity> decode_output(OutputWire input) noexcept {
+  auto epoch = WorkerEpoch::parse(std::move(input.epoch));
+  if(!epoch || input.local.present == input.remote.present) return std::nullopt;
+  if(input.local.present) {
+    if(!input.local.value) return std::nullopt;
+    return BoundOutputIdentity{std::move(*epoch), LocalOutputId{input.local.value}};
+  }
+  auto token = OutputToken::parse(std::move(input.remote.value));
+  if(!token) return std::nullopt;
+  return BoundOutputIdentity{std::move(*epoch), std::move(*token)};
 }
 inline bool valid_failure(FailureWire input) noexcept {
   return input.extent <= static_cast<std::uint8_t>(Extent::unknown) && !input.code.empty() && input.code.size() <= 128 &&
@@ -104,6 +138,28 @@ inline bool valid_failure(FailureWire input) noexcept {
 inline bool valid_observation(ObservationWire input) noexcept {
   if(input.snapshot.present == input.failure.present) return false;
   return input.snapshot.present ? bool(decode_snapshot(std::move(input.snapshot.value))) : valid_failure(std::move(input.failure.value));
+}
+inline bool valid_query(QueryWire input) noexcept {
+  auto epoch = WorkerEpoch::parse(std::move(input.identity.epoch));
+  auto operation = OperationId::parse(std::move(input.identity.operation));
+  if(!epoch || !operation || input.state > static_cast<std::uint8_t>(QueryState::failed)) return false;
+  switch(static_cast<QueryState>(input.state)) {
+  case QueryState::pending:
+    return !input.snapshot.present && !input.failure.present;
+  case QueryState::failed:
+    return !input.snapshot.present && input.failure.present && valid_failure(std::move(input.failure.value));
+  case QueryState::complete:
+    if(!input.snapshot.present || input.failure.present) return false;
+    auto value = std::move(input.snapshot.value);
+    auto snapshot_epoch = WorkerEpoch::parse(value.identity.epoch);
+    if(!snapshot_epoch || *snapshot_epoch != *epoch || value.state > static_cast<std::uint8_t>(ProcessState::failed)) return false;
+    if(!value.identity.session) return terminal(static_cast<ProcessState>(value.state));
+    return bool(decode_snapshot(std::move(value)));
+  }
+  return false;
+}
+inline bool valid_delivery(DeliveryWire input) noexcept {
+  return bool(decode_output(std::move(input.identity))) && input.state <= static_cast<std::uint8_t>(DeliveryState::failed);
 }
 } // namespace pal::shell::contract::wire_projection
 
@@ -115,7 +171,8 @@ using ShellObservationSequence = shell_w::sequence<shell_w::record<shell_wire::S
 PORTAL_WIRE_RECORD(shell_wire::SessionWire, 0x5101, 1, SHELL_SESSION_FIELDS);
 #define SHELL_OPERATION_FIELDS(X, T) X(T, 1, epoch, shell_w::blob<64>) X(T, 2, operation, shell_w::blob<128>)
 PORTAL_WIRE_RECORD(shell_wire::OperationWire, 0x5102, 1, SHELL_OPERATION_FIELDS);
-#define SHELL_OUTPUT_FIELDS(X, T) X(T, 1, epoch, shell_w::blob<64>) X(T, 2, output, shell_w::blob<128>)
+#define SHELL_OUTPUT_FIELDS(X, T)                                                                                                                              \
+  X(T, 1, epoch, shell_w::blob<64>) X(T, 2, local, shell_w::maybe<shell_w::u64>) X(T, 3, remote, shell_w::maybe<shell_w::blob<128>>)
 PORTAL_WIRE_RECORD(shell_wire::OutputWire, 0x5103, 1, SHELL_OUTPUT_FIELDS);
 #define SHELL_SNAPSHOT_FIELDS(X, T)                                                                                                                            \
   X(T, 1, identity, shell_w::record<shell_wire::SessionWire>)                                                                                                  \
@@ -142,6 +199,12 @@ PORTAL_WIRE_RECORD(shell_wire::EventCursorWire, 0x510a, 1, SHELL_CURSOR_FIELDS);
 #define SHELL_EVENTS_FIELDS(X, T)                                                                                                                              \
   X(T, 1, cursor, shell_w::u64) X(T, 2, observations, ShellObservationSequence) X(T, 3, failure, shell_w::maybe<shell_w::record<shell_wire::FailureWire>>)
 PORTAL_WIRE_RECORD(shell_wire::EventBatchWire, 0x510b, 1, SHELL_EVENTS_FIELDS);
+#define SHELL_QUERY_FIELDS(X, T)                                                                                                                               \
+  X(T, 1, identity, shell_w::record<shell_wire::OperationWire>)                                                                                                \
+  X(T, 2, state, shell_w::u8) X(T, 3, snapshot, shell_w::maybe<shell_w::record<shell_wire::SnapshotWire>>)                                                     \
+      X(T, 4, failure, shell_w::maybe<shell_w::record<shell_wire::FailureWire>>)
+PORTAL_WIRE_RECORD(shell_wire::QueryWire, 0x510c, 1, SHELL_QUERY_FIELDS);
+#undef SHELL_QUERY_FIELDS
 #undef SHELL_READ_FIELDS
 #undef SHELL_CURSOR_FIELDS
 #undef SHELL_EVENTS_FIELDS

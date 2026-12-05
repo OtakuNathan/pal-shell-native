@@ -1,22 +1,23 @@
-"""Verify the compiled cleanup topology, plus guarded positive/negative models."""
+"""Verify a generated relation and run its guarded safe/mutant TLC cases."""
 from pathlib import Path
 import hashlib
 import subprocess
 import sys
 import tempfile
 
-emitter, jar = map(lambda p: Path(p).resolve(strict=True), sys.argv[1:])
+emitter, jar = (Path(value).resolve(strict=True) for value in sys.argv[1:3])
+model, invariant = sys.argv[3:5]
 spec = Path(__file__).resolve().parents[1] / "spec/session"
 if hashlib.sha256(jar.read_bytes()).hexdigest() != "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88":
     raise SystemExit("Expected pinned TLC 2.19")
 for suffix, args in [("tla", []), ("cfg", ["cfg"])]:
-    if subprocess.check_output([str(emitter), *args]) != (spec / f"ShellOutputCleanup.{suffix}").read_bytes():
-        raise SystemExit("Generated cleanup relation drift")
-with tempfile.TemporaryDirectory(prefix="shell-cleanup-tlc-") as temp:
+    if subprocess.check_output([str(emitter), *args]) != (spec / f"{model}.{suffix}").read_bytes():
+        raise SystemExit(f"{model}: generated relation drift")
+with tempfile.TemporaryDirectory(prefix="shell-guarded-tlc-") as temp:
     for module, config, marker in (
-        ("ShellOutputCleanup", "ShellOutputCleanup", None),
-        ("ShellOutputCleanupGuards", "ShellOutputCleanupGuards", None),
-        ("ShellOutputCleanupGuards", "ShellOutputCleanupUnsafe", "Invariant ConfirmedRelease is violated"),
+        (model, model, None),
+        (model+"Guards", model+"Guards", None),
+        (model+"Guards", model+"Unsafe", f"Invariant {invariant} is violated"),
     ):
         proc = subprocess.run(["java", "-jar", str(jar), "-workers", "2", "-metadir", str(Path(temp)/config),
                                "-config", config+".cfg", module+".tla"], cwd=spec, text=True,

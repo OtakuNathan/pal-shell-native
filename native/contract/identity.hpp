@@ -43,6 +43,7 @@ using OperationId = Token<struct OperationTag, 128>;
 using WorkerEpoch = Token<struct WorkerEpochTag, 64>;
 using OutputToken = Token<struct OutputTag, 128>;
 using BindingId = Token<struct BindingTag, 128>;
+using TargetId = Number<struct TargetTag>; // zero identifies the existing local target
 using PublicSessionId = Number<struct PublicSessionTag>;
 using DeliveryRevision = Number<struct DeliveryRevisionTag>;
 using ByteCursor = Number<struct ByteCursorTag>;

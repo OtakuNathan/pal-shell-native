@@ -161,6 +161,29 @@ if(PAL_SHELL_NATIVE_DOMAIN)
     add_library(shell_session_clock_oracle OBJECT tests/session_clock_oracle.cpp)
     target_include_directories(shell_session_clock_oracle PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}" "${PAL_SHELL_JACQUARD_ROOT}/include")
+    if(NOT WIN32)
+      add_executable(shell_local_observation_adapter_test tests/local_observation_adapter.cpp "${LOCAL_WIRE_HEADER}")
+      target_include_directories(shell_local_observation_adapter_test PRIVATE "${portal_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
+      target_link_libraries(shell_local_observation_adapter_test PRIVATE pal-shell-domain)
+      add_test(NAME shell_local_observation_adapter COMMAND shell_local_observation_adapter_test)
+    endif()
+    add_executable(shell_session_result_gate_test tests/session_result_gate.cpp)
+    target_link_libraries(shell_session_result_gate_test PRIVATE pal-shell-domain)
+    add_test(NAME shell_session_result_gate COMMAND shell_session_result_gate_test)
+    add_executable(shell_session_result_gate_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_session_result_gate_emit PRIVATE SM_DEF="native/domain/session_result_gate.inc")
+    target_link_libraries(shell_session_result_gate_emit PRIVATE pal-shell-domain)
+    add_executable(shell_observation_facts_test tests/observation_facts.cpp)
+    target_link_libraries(shell_observation_facts_test PRIVATE pal-shell-domain)
+    add_test(NAME shell_observation_facts COMMAND shell_observation_facts_test)
+    add_test(NAME shell_observation_facts_parity COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_current_observation.py" "$<TARGET_FILE:shell_observation_facts_test>")
+    add_executable(shell_observation_delivery_test tests/observation_delivery.cpp)
+    target_link_libraries(shell_observation_delivery_test PRIVATE pal-shell-domain)
+    add_test(NAME shell_observation_delivery COMMAND shell_observation_delivery_test)
+    add_executable(shell_observation_delivery_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_observation_delivery_emit PRIVATE SM_DEF="native/domain/observation_delivery.inc")
+    target_link_libraries(shell_observation_delivery_emit PRIVATE pal-shell-domain)
     add_executable(shell_remote_operation_audit tests/remote_operation_audit.cpp)
     target_link_libraries(shell_remote_operation_audit PRIVATE pal-shell-domain)
     add_test(NAME shell_remote_operation_audit COMMAND "${Python3_EXECUTABLE}"
@@ -198,8 +221,16 @@ if(PAL_SHELL_NATIVE_DOMAIN)
         "$<TARGET_FILE:shell_session_clock_emit>" "${PAL_SHELL_TLA_JAR}")
       set_tests_properties(shell_session_clock_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_output_cleanup_tlc COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_output_cleanup.py"
-        "$<TARGET_FILE:shell_output_cleanup_emit>" "${PAL_SHELL_TLA_JAR}")
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_output_cleanup_emit>" "${PAL_SHELL_TLA_JAR}" ShellOutputCleanup ConfirmedRelease)
+      add_test(NAME shell_observation_delivery_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_observation_delivery_emit>" "${PAL_SHELL_TLA_JAR}" ShellObservationDelivery CurrentClaim)
+      add_test(NAME shell_session_result_gate_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_session_result_gate_emit>" "${PAL_SHELL_TLA_JAR}" ShellSessionResultGate OnlyJoinedFacts)
+      set_tests_properties(shell_session_result_gate_tlc PROPERTIES TIMEOUT 120)
+      set_tests_properties(shell_observation_delivery_tlc PROPERTIES TIMEOUT 120)
       set_tests_properties(shell_output_cleanup_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_local_admission_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_local_admission_native.py"

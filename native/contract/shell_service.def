@@ -1,7 +1,7 @@
 // Staged internal typed method inventory. Not an externally deployed protocol.
 // NAME, stable internal ID, revision, reply record, request record.
 SHELL_METHOD(Observe,          0x101, 1, ObservationWire, SessionWire)
-SHELL_METHOD(Query,            0x102, 1, ObservationWire, OperationWire)
+SHELL_METHOD(Query,            0x102, 1, QueryWire, OperationWire)
 SHELL_METHOD(DeliveryReceipt,  0x103, 1, ReceiptWire, DeliveryWire)
 SHELL_METHOD(ReleaseOutput,    0x104, 1, ReceiptWire, OutputWire)
 SHELL_METHOD(ReadSession,      0x105, 1, ObservationWire, ReadSessionWire)
