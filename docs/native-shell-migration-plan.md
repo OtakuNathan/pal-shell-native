@@ -820,3 +820,22 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   267 passed / 1 skipped、legacy 3/3；lookup/ingress/cleanup
   ASan/UBSan 3/3，Release ingress Valgrind 6,301 alloc /
   6,301 free、0 bytes at exit、0 errors。未上线。
+
+### Native publication outcome 与 identity exhaustion
+
+- 实际 Engine `post` 的 closed / unbound / capacity /
+  executor_closed 均返回 typed `PostAdmission`，旧同步 ABI 仅在
+  `post_compat` 将拒绝转成原异常文案。现有 FF publication guard
+  和 admission budget 不变；allocation/执行内部异常债务仍保留。
+- 全局及实例 identity source 使用 exclusive-end CAS 分配，耗尽
+  后不再增加计数，永不回绕，保留零值和全局最大值。Session 在
+  构造前取得 ID，失败发生于 submission 之前；兼容写 token 使用
+  独立 `WriteLeaseId`，不新增任何权限或改变授权判断。
+- 8 个并发 producer 对 2048 个 ID 检查 exactly-once，验证最大
+  值边界、零值拒绝及实际 Engine 耗尽后的重复拒绝。三个相关
+  Native fixtures 各重复 30 次通过。旧外部状态/文案保持一致；
+  没有改变远端调度、命令行为、工具面或进程隔离。
+- 本机 CTest 51/51、worker 151 passed / 1 skipped、host
+  267 passed / 1 skipped、legacy 3/3；相关 ASan/UBSan 3/3、
+  TSan 2/2，ID fixture Valgrind 31 alloc / 31 free、0 bytes
+  at exit、0 errors。未上线。

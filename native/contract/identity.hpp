@@ -24,6 +24,7 @@ using RequestId = Number<struct RequestTag>;
 
 using SessionId = Number<struct SessionTag>;
 using LocalOutputId = Number<struct LocalOutputTag>;
+using WriteLeaseId = Number<struct WriteLeaseTag>;
 
 // Opaque wire identities are not counters. Empty/malformed identities never
 // become valid values, and no ordering relation is defined for them.

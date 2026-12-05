@@ -14,7 +14,8 @@ enum class LocalStateRejection : std::uint8_t {
   session_running,
   output_writing,
   invalid_write_lease,
-  result_capacity
+  result_capacity,
+  identity_exhausted
 };
 [[nodiscard]] constexpr std::string_view rejection_diagnostic(LocalStateRejection failure) noexcept {
   switch(failure) {
@@ -36,6 +37,8 @@ enum class LocalStateRejection : std::uint8_t {
     return "output is still being written";
   case LocalStateRejection::invalid_write_lease:
     return "invalid write lease";
+  case LocalStateRejection::identity_exhausted:
+    return "local engine ID range exhausted";
   case LocalStateRejection::result_capacity:
     return "result_capacity: wait for running sessions or acknowledge/release completed results";
   }
