@@ -30,6 +30,10 @@ enum Key : std::size_t {
   deadline_elapsed_ms,
   wake_due,
   wake_elapsed_ms,
+  watch_generation,
+  event_sequence,
+  stdout_total,
+  stderr_total,
   key_count
 };
 constexpr std::array key_names{"session_id",
@@ -49,7 +53,11 @@ constexpr std::array key_names{"session_id",
                                "deadline_expired",
                                "deadline_elapsed_ms",
                                "wake_due",
-                               "wake_elapsed_ms"};
+                               "wake_elapsed_ms",
+                               "watch_generation",
+                               "event_sequence",
+                               "stdout_total",
+                               "stderr_total"};
 static_assert(key_names.size() == key_count);
 // Per-module Python-owned keys; no process-global Python-object lifetime.
 struct KeyState {
@@ -67,30 +75,49 @@ bool flag(PyObject* snapshot, KeyState* state, Key name, bool* value) noexcept {
   return true;
 }
 
-bool duration(PyObject* snapshot, KeyState* state, Key name, contract::Duration* value) noexcept {
+template <class Number> std::optional<Number> read_number(PyObject* snapshot, KeyState* state, Key name) noexcept {
   auto* raw = lookup(snapshot, state, name);
   if(!raw) {
-    if(PyErr_Occurred()) return false;
-    *value = contract::Duration{};
-    return true;
+    if(PyErr_Occurred()) return std::nullopt;
+    return Number{};
   }
   if(!PyLong_CheckExact(raw)) {
-    PyErr_Format(PyExc_TypeError, "%s must be an integer duration", key_names[name]);
-    return false;
+    PyErr_Format(PyExc_TypeError, "%s must be an integer counter", key_names[name]);
+    return std::nullopt;
   }
   auto count = PyLong_AsUnsignedLongLong(raw);
-  if(PyErr_Occurred()) return false;
-  *value = contract::Duration{count};
-  return true;
+  if(PyErr_Occurred()) return std::nullopt;
+  return Number{count};
+}
+
+std::optional<bool> read_terminal(PyObject* snapshot, KeyState* keys, bool required) noexcept {
+  auto* value = lookup(snapshot, keys, status);
+  if(!value) {
+    if(PyErr_Occurred()) return std::nullopt;
+    if(!required) return false;
+    PyErr_SetString(PyExc_KeyError, "status");
+    return std::nullopt;
+  }
+  if(!PyUnicode_CheckExact(value)) {
+    PyErr_SetString(PyExc_TypeError, "observation status must be a string");
+    return std::nullopt;
+  }
+  Py_ssize_t length = 0;
+  auto* text = PyUnicode_AsUTF8AndSize(value, &length);
+  if(!text) return std::nullopt;
+  auto parsed = contract::parse_process_status(std::string_view{text, static_cast<std::size_t>(length)});
+  return parsed && contract::terminal(*parsed);
 }
 
 bool add_clock(PyObject* state, PyObject* raw, KeyState* keys, bool visible, Key present_name, Key remaining_name, Key due_name, Key scheduled_name) noexcept {
   bool present = false;
   if(!flag(raw, keys, present_name, &present)) return false;
   if(!present || !visible) return true;
-  contract::Duration remaining, elapsed;
-  if(!duration(raw, keys, remaining_name, &remaining) || (remaining.present() && !duration(raw, keys, elapsed_ms, &elapsed))) return false;
-  auto result = domain::semantic_clock({present, visible, elapsed, remaining});
+  auto remaining = read_number<contract::Duration>(raw, keys, remaining_name);
+  if(!remaining) return false;
+  auto elapsed = remaining->present() ? read_number<contract::Duration>(raw, keys, elapsed_ms) : std::optional{contract::Duration{}};
+  if(!elapsed) return false;
+  auto result = domain::semantic_clock({present, visible, *elapsed, *remaining});
   if(!result) {
     PyErr_SetString(PyExc_OverflowError, "semantic observation clock overflow");
     return false;
@@ -124,21 +151,50 @@ PyObject* semantic_state(PyObject* module, PyObject* raw) noexcept {
     if(!value && PyErr_Occurred()) return nullptr;
     if(value && PyDict_SetItem(state.get(), keys->keys[key], value) != 0) return nullptr;
   }
-  bool terminal = false;
-  if(auto* value = lookup(raw, keys, status)) {
-    if(!PyUnicode_CheckExact(value)) {
-      PyErr_SetString(PyExc_TypeError, "observation status must be a string");
-      return nullptr;
-    }
-    Py_ssize_t length = 0;
-    auto* text = PyUnicode_AsUTF8AndSize(value, &length);
-    if(!text) return nullptr;
-    if(auto parsed = contract::parse_process_status(std::string_view{text, static_cast<std::size_t>(length)})) terminal = contract::terminal(*parsed);
-  } else if(PyErr_Occurred()) return nullptr;
-  if(!add_clock(state.get(), raw, keys, !terminal, has_deadline, remaining_ms, deadline_expired, deadline_elapsed_ms) ||
+  auto terminal = read_terminal(raw, keys, false);
+  if(!terminal) return nullptr;
+  if(!add_clock(state.get(), raw, keys, !*terminal, has_deadline, remaining_ms, deadline_expired, deadline_elapsed_ms) ||
      !add_clock(state.get(), raw, keys, true, has_wake, wake_remaining_ms, wake_due, wake_elapsed_ms))
     return nullptr;
   return state.release();
+}
+
+// Pure comparison of facts already assigned to the same observation owner.
+// The host retains identity and lifecycle authority; nothing is submitted here.
+struct OrderingFacts {
+  contract::WatchGeneration watch;
+  contract::EventSequence sequence;
+  bool terminal;
+  contract::OutputCoverage coverage;
+};
+std::optional<OrderingFacts> read_ordering(PyObject* raw, KeyState* keys) noexcept {
+  auto watch = read_number<contract::WatchGeneration>(raw, keys, watch_generation);
+  if(!watch) return std::nullopt;
+  auto sequence = read_number<contract::EventSequence>(raw, keys, event_sequence);
+  if(!sequence) return std::nullopt;
+  auto terminal = read_terminal(raw, keys, true);
+  if(!terminal) return std::nullopt;
+  auto stdout_bytes = read_number<contract::ByteCursor>(raw, keys, stdout_total);
+  if(!stdout_bytes) return std::nullopt;
+  auto stderr_bytes = read_number<contract::ByteCursor>(raw, keys, stderr_total);
+  if(!stderr_bytes) return std::nullopt;
+  return OrderingFacts{*watch, *sequence, *terminal, {*stdout_bytes, *stderr_bytes}};
+}
+PyObject* snapshot_is_older(PyObject* module, PyObject* args) noexcept {
+  PyObject *result, *previous;
+  if(!PyArg_UnpackTuple(args, "snapshot_is_older", 2, 2, &result, &previous)) return nullptr;
+  if(!PyDict_CheckExact(result) || !PyDict_CheckExact(previous)) {
+    PyErr_SetString(PyExc_TypeError, "observation snapshots must be dicts");
+    return nullptr;
+  }
+  auto* keys = key_state(module);
+  auto after = read_ordering(result, keys);
+  if(!after) return nullptr;
+  auto before = read_ordering(previous, keys);
+  if(!before) return nullptr;
+  return PyBool_FromLong(
+      contract::is_regression({after->watch < before->watch, after->sequence < before->sequence, before->terminal && !after->terminal,
+                               after->coverage.stdout_bytes < before->coverage.stdout_bytes || after->coverage.stderr_bytes < before->coverage.stderr_bytes}));
 }
 
 int traverse(PyObject* module, visitproc visit, void* arg) noexcept {
@@ -163,7 +219,9 @@ int initialize(PyObject* module) noexcept {
   }
   return 0;
 }
-PyMethodDef methods[] = {{"semantic_state", semantic_state, METH_O, "Project passive observation facts."}, {nullptr, nullptr, 0, nullptr}};
+PyMethodDef methods[] = {{"semantic_state", semantic_state, METH_O, "Project passive observation facts."},
+                         {"snapshot_is_older", snapshot_is_older, METH_VARARGS, "Compare already-owned observation facts."},
+                         {nullptr, nullptr, 0, nullptr}};
 PyModuleDef_Slot slots[] = {{Py_mod_exec, reinterpret_cast<void*>(initialize)}, {0, nullptr}};
 PyModuleDef definition = {
     PyModuleDef_HEAD_INIT, "_pal_shell_observation", "Passive observation metadata.", sizeof(KeyState), methods, slots, traverse, clear, free_module};

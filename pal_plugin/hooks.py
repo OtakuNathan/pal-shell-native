@@ -49,10 +49,13 @@ try:
     if dependency is not None:
         sys.path.insert(0, str(dependency))
     import _pal_shell_rpc
-    from pal_shell_native.observation_metadata import select_projection
-    if select_projection(resident=True)({'status': 'running', 'has_deadline': True, 'remaining_ms': 2, 'elapsed_ms': 3}) != {
+    from pal_shell_native.observation_metadata import select_metadata
+    semantic_state, snapshot_is_older = select_metadata(resident=True)
+    if semantic_state({'status': 'running', 'has_deadline': True, 'remaining_ms': 2, 'elapsed_ms': 3}) != {
             'status': 'running', 'has_deadline': True, 'deadline_elapsed_ms': 5}:
         raise RuntimeError('wrong bundled observation projection')
+    if not snapshot_is_older({'status': 'running'}, {'status': 'exited'}):
+        raise RuntimeError('wrong bundled observation ordering')
     from pal_shell_worker import PROTOCOL_VERSION
     from pal_shell_worker.files import FILE_PROTOCOL_VERSION
     if (PROTOCOL_VERSION != 3 or FILE_PROTOCOL_VERSION != 1 or not callable(_pal_shell_rpc.channel_request)

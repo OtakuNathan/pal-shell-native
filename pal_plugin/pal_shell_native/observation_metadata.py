@@ -27,9 +27,11 @@ def _load():
     return module
 
 
-def select_projection(*, resident):
+def select_metadata(*, resident):
     if resident:
-        return _load().semantic_state
+        metadata = _load()
+        return metadata.semantic_state, metadata.snapshot_is_older
     # Explicit sandbox role contract: no dependency on the resident DSO.
     from .role_observation import semantic_state
-    return semantic_state
+    from pal_shell_contracts.remote_lifecycle import snapshot_is_older
+    return semantic_state, snapshot_is_older

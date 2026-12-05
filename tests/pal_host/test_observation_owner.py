@@ -85,6 +85,21 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
     def state(self):
         return self.memory.active_l1_turn('t').metadata['observation_coverage'][NAMESPACE]
 
+    async def test_stale_metadata_cannot_replace_retained_terminal_observation(self):
+        accepted = self.raw(status='exited', returncode=0, watch_generation=5,
+                            event_sequence=10, stdout_total=20, stderr_total=30)
+        self.obs.record(accepted)
+        before = self.obs.latest[7]
+        for changes in ({'watch_generation': 4}, {'event_sequence': 9}, {'status': 'running'},
+                        {'stdout_total': 19}, {'stderr_total': 29}):
+            self.obs.record({**accepted, **changes})
+            self.assertIs(self.obs.latest[7], before, changes)
+            self.assertEqual(self.owner.sessions[7]['latest_status'], 'exited')
+        self.obs.record({**accepted, 'stdout_total': 21})
+        self.assertEqual(self.obs.latest[7].raw['stdout_total'], 21)
+        self.assertEqual(self.obs.latest[7].revision, before.revision)
+        self.assertFalse(self.obs.pending)
+
     async def test_fifty_clock_only_refreshes_are_silent_and_do_not_wake(self):
         self.obs.record(self.raw())
         self.project()

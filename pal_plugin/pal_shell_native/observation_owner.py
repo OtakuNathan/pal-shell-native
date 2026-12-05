@@ -20,8 +20,7 @@ from pal.execution.tool_facade import CompleteResult
 from .adapter import Completion, TERMINAL
 from .recovery import retry_read, exception_reason, LOGGER
 from .observations import event_metadata, observation_is_current, output_since
-from .observation_metadata import select_projection
-from pal_shell_contracts.remote_lifecycle import snapshot_is_older
+from .observation_metadata import select_metadata
 
 NAMESPACE = 'pal_shell_native'
 
@@ -41,7 +40,7 @@ class Snapshot:
 class ObservationOwner:
     def __init__(self, owner, *, resident):
         self.owner = owner
-        self.semantic_state = select_projection(resident=resident)
+        self.semantic_state, self.snapshot_is_older = select_metadata(resident=resident)
         self.latest = {}
         self.pending = {}
         self.claims = {}
@@ -61,7 +60,7 @@ class ObservationOwner:
         if not sid or sid not in self.owner.sessions:
             return
         previous = self.latest.get(sid)
-        if previous and snapshot_is_older(raw, previous.raw):
+        if previous and self.snapshot_is_older(raw, previous.raw):
             return
         state = self.semantic_state(raw)
         changed = previous is None or previous.state != state

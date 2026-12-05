@@ -67,6 +67,33 @@ class PassiveProjection(unittest.TestCase):
             native.semantic_state([])
 
 
+class PassiveOrdering(unittest.TestCase):
+    def test_stale_guard_matches_all_tlc_facts(self):
+        root = Path(__file__).resolve().parents[1]
+        expected = runpy.run_path(str(root / 'pal_plugin/pal_shell_contracts/_remote_transitions.py'))['STALE']
+        for facts in itertools.product((False, True), repeat=4):
+            older_watch, older_sequence, terminal_regression, lost_bytes = facts
+            for stream in ('stdout_total', 'stderr_total'):
+                before = dict(status='exited' if terminal_regression else 'running', watch_generation=5,
+                              event_sequence=10, stdout_total=20, stderr_total=30)
+                after = {**before, 'status': 'running', 'watch_generation': 4 if older_watch else 5,
+                         'event_sequence': 9 if older_sequence else 10}
+                if lost_bytes:
+                    after[stream] -= 1
+                self.assertEqual(native.snapshot_is_older(after, before), expected[facts], (facts, stream))
+
+    def test_sparse_counters_and_malformed_evidence(self):
+        before = {'status': 'running'}
+        self.assertFalse(native.snapshot_is_older(dict(before), before))
+        self.assertFalse(native.snapshot_is_older({**before, 'stdout_total': 7}, before))
+        for updates, failure in (({'event_sequence': -1}, OverflowError), ({'stdout_total': None}, TypeError),
+                                 ({'watch_generation': 2**64}, OverflowError), ({'status': None}, TypeError)):
+            with self.assertRaises(failure):
+                native.snapshot_is_older({**before, **updates}, before)
+        with self.assertRaises(KeyError):
+            native.snapshot_is_older({}, before)
+
+
 class PassivePackaging(unittest.TestCase):
     def test_wheel_staging_requires_observation_artifact(self):
         stage = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'packaging/build_palpkg.py'))['stage_wheel']

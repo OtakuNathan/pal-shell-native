@@ -32,12 +32,15 @@ class ObservationMetadataPackaging(unittest.TestCase):
             spec.loader.exec_module(module)
             self.assertEqual(Path(module._load().__file__).resolve(), native.resolve())
             self.assertEqual(Path(_pal_shell_observation.__file__), original)
-            self.assertEqual(module.select_projection(resident=True)({'returncode': None}), {'returncode': None})
+            project, older = module.select_metadata(resident=True)
+            self.assertTrue(older({'status': 'running'}, {'status': 'exited'}))
+            self.assertEqual(project({'returncode': None}), {'returncode': None})
 
     def test_role_profile_never_loads_native_extension(self):
         with patch.object(observation_metadata, '_load', side_effect=AssertionError('native import in role')):
-            project = observation_metadata.select_projection(resident=False)
+            project, older = observation_metadata.select_metadata(resident=False)
             self.assertEqual(project({'returncode': None}), {'returncode': None})
+            self.assertTrue(older({'status': 'running'}, {'status': 'exited'}))
 
     def test_no_fallback_to_already_imported_extension(self):
         with tempfile.TemporaryDirectory(prefix='shell-observation-') as directory:
@@ -47,7 +50,7 @@ class ObservationMetadataPackaging(unittest.TestCase):
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             with self.assertRaisesRegex(ImportError, 'no observation projection'):
-                module.select_projection(resident=True)
+                module.select_metadata(resident=True)
 
 
 if __name__ == '__main__':

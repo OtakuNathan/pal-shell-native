@@ -906,3 +906,25 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   0 errors、0 definite/indirect/possible lost bytes，Python interpreter
   still-reachable 403,823 bytes。实际 CMake install 到私有临时路径
   后可加载 projection；未打完整平台 wheel matrix。
+
+### Phase 5 — Native stale observation guard
+
+- 实际 resident `ObservationOwner.record` 的 stale guard 迁入同一
+  passive metadata DSO，使用独立的 `WatchGeneration`、
+  `EventSequence`、`ByteCursor` 和终态事实，直接消费已有
+  `is_regression(RegressionFacts)`。同一个已选定 observation owner
+  内的比较不新增任何 identity/admission/执行规则，Router/Worker
+  的原 guard 和 role 的 TLC-derived Python guard 均不变。
+- Native boundary 拒绝负数、超 uint64、unknown/null counter 及
+  缺失 status，且保留原 sparse counter 缺省 0。实际 host fixture
+  检查任意一种退行事实不能覆盖已保留终态，后续合法 bytes 增长
+  保留原 revision/pending 语义；未改 ACK、调度、授权或路由。
+- 16 个 TLC `STALE` truth-table entries × stdout/stderr 两种退行
+  投影，共 32 个 passive adapter 对照；原 formal tests 继续验证。
+  同机 CPython 3.13 单项 comparison 5 轮，每轮 200k calls 交替
+  对拍，Python 中位 428.4 ns、Native 114.7 ns（约 3.73x），
+  不将其等同端到端收益。
+- 本机 CTest 54/54、worker 158 passed / 1 skipped、host
+  271 passed / 1 skipped、legacy 4/4；ASan/UBSan binding
+  7/7（Python LSan disabled），Valgrind 0 errors、0 lost
+  bytes（Python interpreter still-reachable 403,823 bytes）。未上线。
