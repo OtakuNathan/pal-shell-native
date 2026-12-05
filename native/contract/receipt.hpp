@@ -1,6 +1,8 @@
 #pragma once
 #include "native/contract/identity.hpp"
 #include <variant>
+#include <string_view>
+#include <array>
 
 namespace pal::shell::contract {
 
@@ -9,6 +11,23 @@ namespace pal::shell::contract {
 enum class Extent : std::uint8_t { not_started, not_applied, applied, unknown };
 enum class ProcessState : std::uint8_t { running, terminating, exited, cancelled, timed_out, failed };
 enum class DeliveryState : std::uint8_t { pending, committed, failed };
+// These names are the existing compatibility projection; business data
+// remains ProcessState. One table drives both directions.
+inline constexpr std::array process_state_names{
+    std::pair{ProcessState::running, std::string_view{"running"}},     std::pair{ProcessState::terminating, std::string_view{"terminating"}},
+    std::pair{ProcessState::exited, std::string_view{"exited"}},       std::pair{ProcessState::cancelled, std::string_view{"cancelled"}},
+    std::pair{ProcessState::timed_out, std::string_view{"timed_out"}}, std::pair{ProcessState::failed, std::string_view{"failed"}},
+};
+[[nodiscard]] constexpr std::string_view process_state_name(ProcessState value) noexcept {
+  for(auto name : process_state_names)
+    if(name.first == value) return name.second;
+  return {};
+}
+[[nodiscard]] constexpr std::optional<ProcessState> parse_process_status(std::string_view value) noexcept {
+  for(auto name : process_state_names)
+    if(name.second == value) return name.first;
+  return std::nullopt;
+}
 
 struct Failure {
   Extent extent;

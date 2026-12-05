@@ -5,6 +5,7 @@
 #include "native/domain/engine_handle_join.hpp"
 #include "native/domain/engine_owned_output_release.hpp"
 #include "native/domain/output_capture.hpp"
+#include "native/domain/process_observation.hpp"
 #include "native/contract/identity.hpp"
 #ifdef PAL_SHELL_GENERATED_CLOCK
 #include "native/domain/engine_ingress.hpp"
@@ -59,6 +60,7 @@ static std::atomic<id_t> next_id{1};
 using SessionIdentity = ::pal::shell::contract::SessionId;
 using RequestIdentity = ::pal::shell::contract::RequestId;
 using OutputIdentity = ::pal::shell::contract::LocalOutputId;
+using StopCause = ::pal::shell::domain::StopCause;
 
 struct Engine::Impl {
   static thread_local Impl* delivering;
@@ -88,7 +90,8 @@ struct Engine::Impl {
   struct Session {
     Impl* owner;
     SessionIdentity id;
-    std::string shell, command, cwd, reason, error;
+    std::string shell, command, cwd, error;
+    StopCause stop_cause = StopCause::none;
     bool tty = false, exposed = false, delivered = false;
     EngineResultGate result;
     EngineHandleJoin lifetime;
@@ -96,7 +99,8 @@ struct Engine::Impl {
     bool result_delivered = false;
     bool allow_privilege = false;
     EngineClock lifecycle;
-    id_t event_sequence = 0, finished_at = 0;
+    ::pal::shell::contract::EventSequence event_sequence;
+    ::pal::shell::contract::MonotonicTime finished_at;
     int wait_ms = 0, timeout_ms = 0, returncode = 0, signal = 0, inline_limit = 0;
     ::pal::shell::domain::OutputCaptureBudget capture;
     bool truncated = false;
@@ -477,14 +481,19 @@ struct Engine::Impl {
     const auto deadline = s->lifecycle.view().deadline;
     if(deadline) timer(s, TimerKind::deadline, deadline > clock ? deadline - clock : 0);
   }
+  static void advance_observation(SessionView session) noexcept {
+    auto next = ::pal::shell::domain::next_event_sequence(session->event_sequence);
+    require_lifecycle_transition(next.has_value());
+    session->event_sequence = *next;
+  }
   Event snapshot(SessionView s, RequestIdentity request, bool initial = false) {
     auto ro = s.read();
     Event event;
     event.request = request.value();
     event.session = initial && ro->result.finished() ? 0 : ro->id.value();
     event.tty = ro->tty;
-    const auto clock = ro->result.finished() ? ro->finished_at : now();
-    event.event_sequence = ro->event_sequence;
+    const auto clock = ro->result.finished() ? ro->finished_at.value() : now();
+    event.event_sequence = ro->event_sequence.value();
     const auto lifecycle = ro->lifecycle.view();
     event.watch_generation = lifecycle.generation;
     event.watching = lifecycle.watching;
@@ -494,8 +503,10 @@ struct Engine::Impl {
     event.has_wake = lifecycle.wake != 0;
     event.wake_remaining_ms = lifecycle.wake > clock ? lifecycle.wake - clock : 0;
     event.truncated = ro->truncated;
-    event.status = ro->result.finished() ? (ro->error.empty() ? (ro->reason.empty() ? "exited" : ro->reason) : "failed")
-                                         : (ro->reason.empty() ? "running" : "terminating");
+    const auto state = ::pal::shell::domain::process_state({ro->result.finished(), !ro->error.empty(), ro->stop_cause});
+    auto status = ::pal::shell::contract::process_state_name(state);
+    require_lifecycle_transition(!status.empty());
+    event.status = status;
     event.error = ro->error;
     event.output = ro->id.value();
     if(ro->files) {
@@ -597,14 +608,14 @@ struct Engine::Impl {
             owner->emit(owner->snapshot(session.view(), t->request, t->initial));
           }
           if(kind == TimerKind::watch && !session->result.exit_seen() && session->lifecycle.fire(owner->now(), t->generation)) {
-            ++session->event_sequence;
+            advance_observation(session.view());
             auto event = owner->snapshot(session.view(), RequestIdentity{});
             event.event_kind = "wait_expired";
             owner->emit(std::move(event));
           }
           close_timer(t);
           if(kind == TimerKind::deadline && !session->result.settled()) {
-            if(session->reason.empty()) session->reason = "timed_out";
+            session->stop_cause = ::pal::shell::domain::first_stop_cause(session->stop_cause, StopCause::deadline);
             session->controller->cancel(true);
           } else if(kind == TimerKind::kill && !session->result.settled()) {
             signal_child(session->pid, session->tty && session->output ? session->output->fd : -1, SIGKILL);
@@ -797,7 +808,7 @@ struct Engine::Impl {
     if(s->result.settled()) return;
     s->lifecycle.stop();
     cancel_timer(s, TimerKind::watch);
-    if(s->reason.empty()) s->reason = "cancelled";
+    s->stop_cause = ::pal::shell::domain::first_stop_cause(s->stop_cause, StopCause::cancelled);
     signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGTERM);
     try {
       timer(s, TimerKind::kill, 1000);
@@ -826,9 +837,9 @@ struct Engine::Impl {
   void complete(SessionView s) noexcept {
     if(!s->result.ready()) return;
     require_lifecycle_transition(s->result.publish());
-    s->finished_at = now();
+    s->finished_at = ::pal::shell::contract::MonotonicTime{now()};
     s->lifecycle.stop();
-    ++s->event_sequence;
+    advance_observation(s);
     if(!s->lifecycle.view().watching) s->result_delivered = true;
     bool initial_delivered = s->exposed;
     for(auto* t : std::vector<Timer*>(s->timers)) {
@@ -1042,7 +1053,8 @@ void Engine::unwatch(id_t request, id_t id) {
 void Engine::write(id_t request, id_t id, std::string input) {
   impl_->post(request, [this, request, id, input = std::move(input)] {
     auto session = impl_->lookup(SessionIdentity{id});
-    if(!session->tty || !session->output || session->result.exit_seen() || !session->reason.empty()) throw std::runtime_error("stdin_closed: no writable PTY");
+    if(!session->tty || !session->output || session->result.exit_seen() || session->stop_cause != StopCause::none)
+      throw std::runtime_error("stdin_closed: no writable PTY");
     if(session->input.size() + input.size() > 65536) throw std::runtime_error("input buffer full");
     session->input += input;
     impl_->arm(session->output);

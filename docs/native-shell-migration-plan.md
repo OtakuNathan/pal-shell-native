@@ -704,3 +704,47 @@ passive Reply mailbox microbench 有局部 ~30% improvement，不能
   267 passed / 1 skipped、legacy 3/3；三个 output metadata
   fixture ASan/UBSan 3/3，Release Valgrind 均 0 bytes at exit /
   0 errors。未上线。
+
+### Native process observation typed facts
+
+- 实际 Session 不再保存 stop-reason string；`StopCause` 是既有
+  stop lifecycle 上的 first-wins fact。由 generated result gate 的
+  finished fact + execution error + StopCause 计算统一
+  `ProcessState`，原 status 名称只在 ABI projection 处出现。
+  未增加新 FSM 或执行策略，旧状态优先级不变。
+- `ProcessState` parse/format 共用 constexpr name table；local/v3
+  passive adapter 与实际 Engine projection 使用同一类型，不再
+  各自硬编码字面量。EventSequence 和 finished-at 实际 Session
+  字段现在分别为强类型 EventSequence/MonotonicTime；下一序号
+  先检查 overflow，不允许 wrap 成旧观察。
+- Pure constexpr fixture 对原 12 组 status facts、9 组 first-cause
+  选择、所有 canonical names 及序号上界检查。既有 passive
+  semantic state parity 与 local/v3 decoded observation fixture
+  保持验证。实际外部 status/协议/授权没有变化。
+
+### 当前阶段门禁复核（不把局部 CTest 通过等同整体迁移）
+
+以 `experiment/native-shell-service` 的实际 owner 和 build config
+为依据，仍保留完整 Phase 0–7 目标。当前 `PAL_SHELL_NATIVE_DOMAIN`
+与 `PAL_SHELL_GENERATED_CLOCK` 默认均 OFF，实验 profile 必须显式
+启用；没有生产 fallback，也没有线上切换。
+
+| 原阶段 | 已有真实证据 | 仍未通过的原门禁 |
+|---|---|---|
+| 0 baseline | 固定依赖、C++20、Linux regression 与同机 Release 对拍 | 完整跨平台/端到端资源统计 |
+| 1 typed domain | 契约、generated relations、守卫 TLC；local 实际 owner 有若干已集成 reducer | 统一 service production dispatch 与完整协议/owner 对拍 |
+| 2 Engine | local unique Session owner/Lease、FF ingress、nonblocking reply writer、byte mailbox、typed file IO/retirement | 全 Engine exception-disabled build、完整 FF graph、macOS/Windows/ARM 验收 |
+| 3 Worker | 离线旧 v3 observation parity、现有独立 worker 回归 | Common Native Worker Service 未替代 Python owner；远端执行与授权边界未变更 |
+| 4 Hub/Slot/Router | 已有 detached contracts/guards | 现有生产 Hub/Slot/Router 和 RPC 生命周期仍未完成迁移 |
+| 5 Observation/Output | 实际 local file capture/read/release，passive metadata contracts | Python ObservationOwner/NativeShellOwner 仍拥有 host receipts/claims/delivery |
+| 6 File | 既有共享 File Core 和旧回归仍在 | 尚未建立并切换 Pal/worker 单一 Native File authority |
+| 7 release | 实验提交、本机回归及 scoped sanitizer/Valgrind | 最终 package、完整平台/旧新版矩阵、线上激活均未完成 |
+
+不将 detached state/codec fixture 当作实际生产所有权迁移。现有
+远端命令执行、权限、授权和自动调度路径保持现状；防御性校验、
+被动观察与本地资源生命周期可以独立检验。
+
+本次实际 typed observation 验收：CTest 46/46、worker 149 passed /
+1 skipped、host 267 passed / 1 skipped、legacy 3/3；
+ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
+1,242 free，0 bytes at exit、0 errors。未上线。

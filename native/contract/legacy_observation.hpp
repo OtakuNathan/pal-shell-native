@@ -44,16 +44,6 @@ struct LegacySnapshotFields {
   std::optional<std::string> observation_error;
 };
 
-[[nodiscard]] inline std::optional<ProcessState> parse_process_status(std::string value) noexcept {
-  if(value == "running") return ProcessState::running;
-  if(value == "terminating") return ProcessState::terminating;
-  if(value == "exited") return ProcessState::exited;
-  if(value == "cancelled") return ProcessState::cancelled;
-  if(value == "timed_out") return ProcessState::timed_out;
-  if(value == "failed") return ProcessState::failed;
-  return std::nullopt;
-}
-
 [[nodiscard]] inline PassiveSnapshotResult snapshot_from_legacy(LegacySnapshotFields value) noexcept {
   auto status = parse_process_status(std::move(value.status));
   if(!status) return SnapshotDecodeCode::invalid_status;
