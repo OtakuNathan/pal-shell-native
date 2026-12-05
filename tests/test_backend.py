@@ -41,6 +41,7 @@ class BackendTests(unittest.TestCase):
         event = self.run_shell('printf hello; printf error >&2; exit 7')
         self.assertEqual((event['session_id'], event['status'], event['returncode']), (0, 'exited', 7))
         self.assertEqual(event['stdout_bytes'], b'hello')
+        self.assertNotIn('observation_error', event)
         self.assertEqual(event['stderr_bytes'], b'error')
         self.call('release_output', event['output_id'])
 

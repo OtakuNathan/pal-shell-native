@@ -1,5 +1,6 @@
 #pragma once
 #include "native/io/output_write.hpp"
+#include "native/io/output_read.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -53,16 +54,8 @@ public:
     if(fstat(fd, &status)) throw std::system_error(errno, std::generic_category(), "output size");
     return static_cast<std::uint64_t>(status.st_size);
   }
-  static std::string read(int fd, std::size_t size) {
-    std::string result(size, '\0');
-    std::size_t offset = 0;
-    while(offset < size) {
-      auto count = pread(fd, &result[offset], size - offset, static_cast<off_t>(offset));
-      if(count < 0 && errno == EINTR) continue;
-      if(count <= 0) throw std::system_error(count < 0 ? errno : EIO, std::generic_category(), "output read");
-      offset += static_cast<std::size_t>(count);
-    }
-    return result;
+  [[nodiscard]] ::pal::shell::io::OutputReadReceipt read(bool error, std::uint64_t length) const {
+    return ::pal::shell::io::read_output(error ? err : out, length);
   }
   [[nodiscard]] ::pal::shell::io::OutputWriteReceipt append(std::span<const char> bytes, bool error = false) noexcept {
     return ::pal::shell::io::append_output(error ? err : out, bytes);

@@ -488,10 +488,23 @@ struct Engine::Impl {
       event.stderr_path = ro->files->stderr_path;
       event.stdout_total = OutputFiles::size(ro->files->out);
       event.stderr_total = OutputFiles::size(ro->files->err);
-      if(ro->inline_limit < 0 || event.stdout_total + event.stderr_total <= static_cast<unsigned>(ro->inline_limit)) {
-        event.stdout_bytes = OutputFiles::read(ro->files->out, event.stdout_total);
-        event.stderr_bytes = OutputFiles::read(ro->files->err, event.stderr_total);
-        event.inline_output = true;
+      const auto limit = static_cast<std::uint64_t>(std::max(ro->inline_limit, 0));
+      if(ro->inline_limit < 0 || (event.stdout_total <= limit && event.stderr_total <= limit - event.stdout_total)) {
+        auto out = ro->files->read(false, event.stdout_total);
+        if(!out.complete()) {
+          event.observation_error = "stdout inline observation: " + std::error_code(out.error, std::generic_category()).message();
+        } else {
+          auto err = ro->files->read(true, event.stderr_total);
+          if(!err.complete()) {
+            event.observation_error = "stderr inline observation: " + std::error_code(err.error, std::generic_category()).message();
+          } else {
+            event.stdout_bytes = std::move(out.bytes);
+            event.stderr_bytes = std::move(err.bytes);
+            event.inline_output = true;
+          }
+        }
+        // On read failure leave exact totals/paths and the process result
+        // untouched. No partial read is published as complete inline data.
       }
     }
     event.has_returncode = ro->result.finished() && ro->pid > 0;
@@ -711,7 +724,7 @@ struct Engine::Impl {
 #endif
   void spawn(SessionView s) {
 #ifdef _WIN32
-    s->files = std::make_unique<OutputFiles>();
+    s->files = std::make_unique<OutputFiles>(s->inline_limit != 0);
 #else
     s->files = std::make_unique<OutputFiles>(output_dir);
 #endif

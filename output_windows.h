@@ -1,5 +1,6 @@
 #pragma once
 #include "native/io/output_write.hpp"
+#include "native/io/output_read.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <cstdint>
@@ -14,6 +15,9 @@
 namespace portal::pal_shell {
 class OutputFiles {
   std::filesystem::path directory_;
+  // Independent file positions: an inline observation must never seek the
+  // descriptor that a child or the capture owner is writing.
+  int out_read_ = -1, err_read_ = -1;
   static std::string utf8_bytes(std::filesystem::path path) {
     const auto bytes = path.u8string();
     return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
@@ -22,7 +26,7 @@ class OutputFiles {
 public:
   int out = -1, err = -1;
   std::string stdout_path, stderr_path;
-  OutputFiles() {
+  explicit OutputFiles(bool inline_read) {
     unsigned char random[16];
     if(BCryptGenRandom(nullptr, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) throw std::runtime_error("output identity generation failed");
     std::string name = "pal-native-shell-";
@@ -38,12 +42,19 @@ public:
       out = _wopen((directory_ / "stdout").c_str(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
       err = _wopen((directory_ / "stderr").c_str(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
       if(out < 0 || err < 0) throw std::runtime_error("output file creation failed");
+      if(inline_read) {
+        out_read_ = _wopen((directory_ / "stdout").c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+        err_read_ = _wopen((directory_ / "stderr").c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+        if(out_read_ < 0 || err_read_ < 0) throw std::runtime_error("output reader creation failed");
+      }
     } catch(...) {
       cleanup();
       throw;
     }
   }
   void cleanup() noexcept {
+    if(out_read_ >= 0) _close(out_read_);
+    if(err_read_ >= 0) _close(err_read_);
     if(out >= 0) _close(out);
     if(err >= 0) _close(err);
     std::error_code error;
@@ -57,21 +68,10 @@ public:
     if(n < 0) throw std::runtime_error("output size failed");
     return n;
   }
-  static std::string read(int fd, std::size_t length) {
-    auto position = _lseeki64(fd, 0, SEEK_CUR);
-    _lseeki64(fd, 0, SEEK_SET);
-    std::string result(length, '\0');
-    std::size_t offset = 0;
-    while(offset < length) {
-      int n = _read(fd, &result[offset], static_cast<unsigned>(std::min<std::size_t>(length - offset, 65536)));
-      if(n <= 0) {
-        _lseeki64(fd, position, SEEK_SET);
-        throw std::runtime_error("output read failed");
-      }
-      offset += n;
-    }
-    _lseeki64(fd, position, SEEK_SET);
-    return result;
+  [[nodiscard]] ::pal::shell::io::OutputReadReceipt read(bool error, std::uint64_t length) const {
+    const int descriptor = error ? err_read_ : out_read_;
+    if(length && descriptor < 0) return {{}, EBADF};
+    return ::pal::shell::io::read_output(descriptor, length);
   }
   [[nodiscard]] ::pal::shell::io::OutputWriteReceipt append(std::span<const char> bytes, bool error = false) noexcept {
     return ::pal::shell::io::append_output(error ? err : out, bytes);

@@ -223,7 +223,7 @@ int main(int argc, char** argv) {
     engine.bind([&](const Event& event) {
       try {
         w::bytes body;
-        if(w::encode_into<w::record<LocalEvent>>(project(event), body) != w::errc::ok) replies.stop();
+        if(!event.observation_error.empty() || w::encode_into<w::record<LocalEvent>>(project(event), body) != w::errc::ok) replies.stop();
         else replies.send(0, std::move(body));
       } catch(...) { replies.stop(); }
     });

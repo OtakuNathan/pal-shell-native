@@ -563,3 +563,33 @@ Shell Service，不能替代现有 Remote v3 或 local engine。
   3/3，Release pure/runtime capture 两个 Valgrind fixture 退出均
   0 bytes / 0 errors。最终 runtime fault/pure fixture 重复 20 次通过。
   此批未激活线上版本。
+
+### Inline observation：非抛出 OS read receipt 与完整性
+
+- `read_output` 返回实际读到的 prefix + OS error；EINTR/提前 EOF、
+  size_t/off_t/string range 失败明确区分，不把补零当成真实输出。
+  纯读取 helper 在 `-fno-exceptions` target 编译；string allocation
+  策略仍是第三方/allocator 债务，不宣称整个 Engine 无异常。
+- 实际 snapshot 只有两路 inline read 均完整才发布 inline bytes；
+  其中一路失败时保留原 output identity、两个文件路径、已确认的
+  file totals、process status 和真实 returncode，独立记录
+  `observation_error`。直接 CPython adapter 仅在有此诊断时附加
+  原有 host 语义字段，正常事件 shape 不变。local worker 本来只
+  读 metadata（inline limit=0），原 wire 无该字段，若出现无法
+  编码的诊断则显式断开，绝不默默丢弃；未新增协议或工具。
+- POSIX 读使用原 owned descriptor positional read。Windows 对
+  inline reader 单独打开只读、non-inherited descriptor（仍为
+  同一 private output 文件），不再 seek 正在被 child/capture
+  写入的 FD；inline limit=0 不创建额外 reader。Windows 代码
+  未有平台工具链实测。
+- Pure fixture 检查错误/实际 short prefix、地址范围、文件位置不变。
+  Linux 实际 Engine fixture 对自身 benign output 注入 partial
+  pread + EIO，stdout/先成功 stdout 后 stderr 两种情况均检查：
+  退出码 0/7 不改写、inline bytes 不虚构、实际文件仍完整可读；
+  正常 Python event 不增加字段。File size metadata failure 的
+  representation 仍未收敛（旧 local/v3 proof 要求已知总量），
+  不使用伪造的 0 bytes 解决此债务。
+- 本机全量 CTest 38/38、worker 144 passed / 1 skipped、host
+  267 passed / 1 skipped、legacy 3/3；两个新 read fixture 重复
+  30 次通过，ASan/UBSan read + join 3/3，Release Valgrind 两个
+  read fixture 退出 0 bytes / 0 errors。未变更线上。
