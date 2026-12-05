@@ -1,0 +1,7 @@
+// Both Portal projections replay the same semantic inventory.
+#define SHELL_METHOD(Name, Id, Revision, Reply, Request) \
+  BEGIN_CALLABLE_GROUP(Name) \
+    DECL_CALLABLE(pal::shell::contract::wire_projection::Reply, pal::shell::contract::wire_projection::Request) \
+  END_CALLABLE_GROUP
+#include "native/contract/shell_service.def"
+#undef SHELL_METHOD

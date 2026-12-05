@@ -13,6 +13,7 @@ static_assert(!std::is_convertible_v<RequestId, SessionId>);
 static_assert(!std::is_convertible_v<WorkerEpoch, WatchGeneration>);
 static_assert(!std::is_convertible_v<Duration, MonotonicTime>);
 static_assert(!std::is_convertible_v<std::uint64_t, OperationId>);
+static_assert(!std::is_convertible_v<OperationId, WorkerEpoch>);
 #if !defined(_MSC_VER) && defined(__cpp_exceptions)
 #error The native session clock must be tested without exceptions.
 #endif

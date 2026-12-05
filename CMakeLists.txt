@@ -161,6 +161,31 @@ if(PAL_SHELL_NATIVE_DOMAIN)
     add_library(shell_session_clock_oracle OBJECT tests/session_clock_oracle.cpp)
     target_include_directories(shell_session_clock_oracle PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}" "${PAL_SHELL_JACQUARD_ROOT}/include")
+    add_executable(shell_remote_operation_audit tests/remote_operation_audit.cpp)
+    target_link_libraries(shell_remote_operation_audit PRIVATE pal-shell-domain)
+    add_test(NAME shell_remote_operation_audit COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_remote_audit.py" "$<TARGET_FILE:shell_remote_operation_audit>")
+    add_executable(shell_local_admission_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_local_admission_emit PRIVATE SM_DEF="native/domain/local_admission.inc")
+    target_link_libraries(shell_local_admission_emit PRIVATE pal-shell-domain)
+    add_executable(shell_local_admission_test tests/local_admission.cpp)
+    target_link_libraries(shell_local_admission_test PRIVATE pal-shell-domain)
+    add_test(NAME shell_local_admission COMMAND shell_local_admission_test)
+    add_test(NAME shell_local_admission_parity COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_local_admission_native.py"
+      "$<TARGET_FILE:shell_local_admission_test>")
+    add_executable(shell_output_cleanup_test tests/output_cleanup.cpp)
+    target_link_libraries(shell_output_cleanup_test PRIVATE pal-shell-domain)
+    add_test(NAME shell_output_cleanup COMMAND shell_output_cleanup_test)
+    add_executable(shell_output_cleanup_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_output_cleanup_emit PRIVATE SM_DEF="native/domain/output_cleanup.inc")
+    target_link_libraries(shell_output_cleanup_emit PRIVATE pal-shell-domain)
+    add_executable(shell_contract_test tests/shell_contract.cpp)
+    target_include_directories(shell_contract_test PRIVATE "${portal_SOURCE_DIR}")
+    target_link_libraries(shell_contract_test PRIVATE pal-shell-domain)
+    add_test(NAME shell_contract COMMAND shell_contract_test)
+    add_test(NAME shell_contract_facts COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_observation_facts.py" "$<TARGET_FILE:shell_contract_test>")
     add_executable(shell_session_clock_test tests/session_clock.cpp $<TARGET_OBJECTS:shell_session_clock_oracle>)
     target_link_libraries(shell_session_clock_test PRIVATE pal-shell-domain)
     add_test(NAME shell_session_clock COMMAND shell_session_clock_test)
@@ -172,6 +197,14 @@ if(PAL_SHELL_NATIVE_DOMAIN)
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_session_clock.py"
         "$<TARGET_FILE:shell_session_clock_emit>" "${PAL_SHELL_TLA_JAR}")
       set_tests_properties(shell_session_clock_tlc PROPERTIES TIMEOUT 120)
+      add_test(NAME shell_output_cleanup_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_output_cleanup.py"
+        "$<TARGET_FILE:shell_output_cleanup_emit>" "${PAL_SHELL_TLA_JAR}")
+      set_tests_properties(shell_output_cleanup_tlc PROPERTIES TIMEOUT 120)
+      add_test(NAME shell_local_admission_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_local_admission_native.py"
+        "$<TARGET_FILE:shell_local_admission_test>" "$<TARGET_FILE:shell_local_admission_emit>" "${PAL_SHELL_TLA_JAR}")
+      set_tests_properties(shell_local_admission_tlc PROPERTIES TIMEOUT 120)
     endif()
   endif()
 endif()

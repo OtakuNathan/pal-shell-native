@@ -279,3 +279,24 @@ generated-clock 仓库构建，middle 是升级库但未切 clock 的对照。
 单次小样本、OS spawn/sleep 支配成本，**不能据此声明速度或内存有实质
 提升**。下轮依然需要 lane/internal 延迟、allocation 计数、完整 local/remote
 trace 对拍。原始 JSON 在本地 `build/benchmarks/`；脚本可重跑。
+
+### Phase 1 第二批：离线契约与状态验证
+
+本批没有安装新的服务路由、改变实际命令执行/鉴权，也未改生产 wire。
+`shell_service.def` 是新增内部观察、查询、交付与释放契约的第一批
+方法清单；Portal Import/Export 与 typed wire descriptor 由同一清单展开。
+已经通过真实无异常的 in-memory codec/dispatch fixture。它还不是完整
+Shell Service，不能替代现有 Remote v3 或 local engine。
+
+- OperationId、WorkerEpoch、OutputToken 是不同的有界不透明值；
+  LocalOutputId、SessionId、PublicSessionId 与 revision/cursor 互不转换。
+- 独立 LocalAdmission 和 OutputCleanup 使用 Jacquard；生成关系与
+  guarded TLC 模型通过，cleanup 缺省证据的负例被预期拒绝。
+- Local admission 144 组、observation 24 组事实与原 guard 对拍一致。
+- RemoteOperation 的 1,440 组合法转换经独立 Jacquard audit driver
+  逐项对照。该 audit 是测试投影，仅验证现有 TLC oracle，不是远端
+  权威、路由器或执行实现；原 14 项 remote TLC 正例/负例/witness
+  均重新跑过，现有 Python 表仍与其原模型一致。
+- CTest 14/14，worker pytest 143 passed / 1 skipped。现有 runtime
+  没有切换到新增 domain。下一批仍需补齐领域/业务方法、其他状态
+  模型和 converter；Phase 1 尚未宣告验收完成。
