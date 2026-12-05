@@ -118,6 +118,58 @@ int main() {
     for(auto count : position) CHECK(count == frames);
   }
 
+  // A continuously reading peer exercises FF's empty-to-nonempty wake
+  // edge as publishers overlap the consumer. No command frames are involved.
+  for(unsigned round = 0; round < 8; ++round) {
+    Pair pair;
+    Writer writer(pair.fd[0], 128 * 1024);
+    constexpr unsigned lanes = 4, frames = 50, frame_size = 32;
+    std::latch launch{1};
+    std::array<std::thread, lanes> producers;
+    for(unsigned i = 0; i < lanes; ++i) {
+      producers[i] = std::thread([&, i] {
+        launch.wait();
+        for(unsigned j = 0; j < frames; ++j) {
+          writer.enqueue(Writer::Frame(frame_size, static_cast<std::uint8_t>(i * frames + j)));
+          std::this_thread::yield();
+        }
+      });
+    }
+    launch.count_down();
+    auto bytes = read_exact(pair.fd[1], lanes * frames * frame_size);
+    for(auto& producer : producers) producer.join();
+    std::array<unsigned, lanes> positions{};
+    for(std::size_t offset = 0; offset < bytes.size(); offset += frame_size) {
+      const auto value = bytes[offset];
+      const auto lane = value / frames;
+      CHECK(lane < lanes && value % frames == positions[lane]++);
+      for(unsigned j = 0; j < frame_size; ++j) CHECK(bytes[offset + j] == value);
+    }
+    for(auto position : positions) CHECK(position == frames);
+  }
+
+  // Stop may race the outstanding passive publishers. The external caller
+  // joins them before destroying the writer, which then reclaims its suffix.
+  for(unsigned round = 0; round < 8; ++round) {
+    Pair pair;
+    Writer writer(pair.fd[0], 128 * 1024);
+    std::latch race{1};
+    std::array<std::thread, 4> producers;
+    for(auto& producer : producers) {
+      producer = std::thread([&] {
+        race.wait();
+        for(unsigned i = 0; i < 100; ++i) writer.enqueue(Writer::Frame(64, 11));
+      });
+    }
+    std::thread closer([&] {
+      race.wait();
+      writer.stop();
+    });
+    race.count_down();
+    for(auto& producer : producers) producer.join();
+    closer.join();
+  }
+
   {
     Pair pair;
     Writer writer(pair.fd[0], 128 * 1024);

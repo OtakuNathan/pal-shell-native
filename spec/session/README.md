@@ -48,3 +48,18 @@ and owner join. The unsafe receipt mutant must violate `NoEarlyJoin`.
 Readiness, partial nonblocking sends, FIFO/per-producer order, queue pressure,
 and peer teardown are verified separately by the socketpair fixture. This
 model is not a proof of the peer receiving or admitting an operation.
+
+## Passive reply mailbox publication
+
+`ShellReplyMailbox` is a low-level data-structure model, not a second
+business lifecycle machine. It models byte reservation/rollback, atomic
+tail exchange, potentially delayed predecessor link, notification owed
+after linking, coalesced wake claim, and single-consumer FIFO take.
+`ByteAccount` includes unlinked reservations, `FIFO` compares exchange
+order with taken order plus suffix, and `NoLostWake` requires either an
+owner drain, a pending notification, or an owed publisher wake when a
+head is visible. The unsafe visibility mutant must violate NoLostWake.
+The C++ memory-order obligation (producer release link, coalesced
+acq_rel exchange, consumer acquire link) is explicit; the finite model
+does not prove the language memory model, allocator behavior, or fairness.
+The writer lifecycle remains the generated `ShellReplyWriter` machine.

@@ -197,6 +197,11 @@ if(PAL_SHELL_NATIVE_DOMAIN)
         set_tests_properties(shell_engine_startup PROPERTIES TIMEOUT 30)
       endif()
     endif()
+    add_executable(shell_local_reply_queue_test tests/local_reply_queue.cpp)
+    target_include_directories(shell_local_reply_queue_test PRIVATE .)
+    target_link_libraries(shell_local_reply_queue_test PRIVATE pal-shell-domain Threads::Threads)
+    add_test(NAME shell_local_reply_queue COMMAND shell_local_reply_queue_test)
+    set_tests_properties(shell_local_reply_queue PROPERTIES TIMEOUT 30)
     add_executable(shell_reply_writer_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
     target_compile_definitions(shell_reply_writer_emit PRIVATE SM_DEF="native/domain/reply_writer.inc")
     target_link_libraries(shell_reply_writer_emit PRIVATE pal-shell-domain)
@@ -289,6 +294,9 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       add_test(NAME shell_session_result_gate_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_session_result_gate_emit>" "${PAL_SHELL_TLA_JAR}" ShellSessionResultGate OnlyJoinedFacts)
+      add_test(NAME shell_reply_mailbox_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_reply_mailbox_tla.py" "${PAL_SHELL_TLA_JAR}")
+      set_tests_properties(shell_reply_mailbox_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_reply_writer_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_reply_writer_emit>" "${PAL_SHELL_TLA_JAR}" ShellReplyWriter NoEarlyJoin)

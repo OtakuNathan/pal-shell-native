@@ -490,3 +490,44 @@ Shell Service，不能替代现有 Remote v3 或 local engine。
   1 skipped，legacy CTest 3/3。Passive writer fixture ASan/UBSan
   重复 20 次通过、TSan 重复 20 次通过；Release Valgrind 317 alloc /
   317 free，退出时 0 bytes，0 errors。仍仅 Linux 实测。
+
+### Local Reply mailbox：按字节预算的 MPSC 发布
+
+- generated profile 的实际 Reply writer 去掉最后的 deque publication
+  mutex。FF 仍负责 coalesced 唤醒与 owner executor；固定容量 ring
+  无法表达原 8 MiB **字节**预算且不增加帧数限制，因此这里使用
+  按需分配的单消费者 linked mailbox。不预分配超大 slot array。
+- 每个 frame 独立一次 byte reservation CAS；分配失败归还 reservation
+  并在现有连接级错误边界断开。Tail exchange 确定全局 FIFO 顺序，
+  producer release predecessor link；唯一 consumer 只有见到 acquire
+  link 才移动 frame 和释放旧 dummy node，pop 后归还 byte budget。
+  未链接的 reservation 计入预算，active frame 仍不计。所有 producer
+  和 writer join 后，唯一 queue owner 清理任何未交付 suffix。
+- 前一个 producer 暂停于 exchange/link 之间时，后续 producer 可以
+  完成发布，但 owner 不绕过 FIFO gap、不 spin。生产者在 link 后
+  才 notify；owner 的 coalesced wake claim 改为 acq_rel exchange，
+  acquire 所有此前合并的发布。这个算法无应用层 mutex，但不是
+  wait-free：暂停的 producer 可延迟其后 FIFO；分配器仍可能有内部
+  同步，不宣称整个进程或整个仓库 lock-free。
+- `ShellReplyMailbox` TLC 低层协议验证 ByteAccount/FIFO/NoLostWake，
+  缺失 visibility obligation 的 mutant 得到预期反例；writer 的业务
+  topology 继续由 Jacquard `ShellReplyWriter` 生成。TLC 不是 C++
+  memory model 或 OS delivery 证明。
+- pure fixture 确定性暂停首个 exchange/link，验证后续链接不可越过、
+  精确 byte capacity 和清理；另有 8 producer x 3,000 frames 的
+  并发 FIFO 压力。真实 passive socketpair fixture 增加 owner/producer
+  overlap、空队列 wake、并发 stop 与后缀清理。均不执行命令、不改变
+  wire、remote 功能或授权。pure queue 可在 `-fno-exceptions` 下编译。
+- 本机全量 CTest 34/34、worker 143 passed / 1 skipped、host
+  267 passed / 1 skipped、legacy CTest 3/3；两个 passive fixture
+  普通重复 50 次、ASan/UBSan 重复 20 次、TSan 重复 20 次均通过；
+  Release Valgrind 两个 fixture 都 0 bytes at exit、0 errors。
+  pure queue 另在关闭异常的 target 通过。其他平台未验收。
+- 可重跑的 passive microbench 在 `benchmarks/reply_mailbox.cpp`：
+  `g++ -O3 -DNDEBUG -std=c++20 -pthread -I. benchmarks/reply_mailbox.cpp -o build/benchmarks/reply_mailbox`。
+  Ryzen 5 7640HS、2 producer / 1 consumer、20,000 x 256-byte frames，
+  每次 11 个交替样本，回归结束后重复 5 次的 run-median 再取中位数，
+  旧 mutex/deque 156.5 ns/frame，新 MPSC 109.1 ns/frame（约低 30%）。
+  各 run median 范围分别为 142.8–173.4 / 100.8–121.1 ns/frame。
+  仅合成 publication/copy/allocator 测量，不代表 socket、OS 或
+  Pal 端到端延迟，也不表明该 allocator 的 RSS 已降低。

@@ -1,18 +1,16 @@
 #pragma once
 #include "native/domain/reply_writer.hpp"
+#include "native/io/local_reply_queue.hpp"
 #include <executor/uv_executor.h>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <latch>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <thread>
-#include <vector>
 
 namespace pal::shell::io {
 // Output-only writer for an existing private Unix socket. The caller retains
@@ -20,13 +18,12 @@ namespace pal::shell::io {
 // object. Only the writer lane accesses the poll handle and active frame.
 class LocalReplyWriter final {
 public:
-  using Frame = std::vector<std::uint8_t>;
+  using Frame = LocalReplyQueue::Frame;
 
 private:
   using Executor = flux_foundry::uv_executor;
   using Lifetime = domain::ReplyWriterLifetime;
   int fd_;
-  const std::size_t limit_;
   Lifetime lifetime_;
   uv_loop_t loop_{};
   uv_poll_t poll_{};
@@ -36,11 +33,7 @@ private:
   int init_error_ = 0;
   std::thread writer_;
   std::atomic<bool> wake_pending_{false};
-  // Short publishing critical section only; no OS IO or owner wait under it.
-  // A later queue-only migration can replace this without changing IO.
-  std::mutex pending_guard_;
-  std::deque<Frame> pending_;
-  std::size_t queued_ = 0;
+  LocalReplyQueue pending_;
   Frame active_;
   std::size_t offset_ = 0;
 
@@ -63,19 +56,17 @@ private:
   void notify() noexcept {
     if(wake_pending_.exchange(true, std::memory_order_acq_rel)) return;
     flux_foundry::task_wrapper_sbo task([this]() noexcept {
-      wake_pending_.store(false, std::memory_order_release);
+      // Acquire every publication coalesced into this notification. A
+      // publisher after this exchange owns a separate wake.
+      wake_pending_.exchange(false, std::memory_order_acq_rel);
       drain();
     });
     if(executor_->try_dispatch_batch(&task, 1) != 1) stop();
   }
   bool take_frame() noexcept {
-    std::lock_guard lock(pending_guard_);
-    if(pending_.empty()) return false;
-    active_ = std::move(pending_.front());
-    pending_.pop_front();
-    queued_ -= active_.size();
+    active_ = pending_.pop();
     offset_ = 0;
-    return true;
+    return !active_.empty();
   }
   void drain() noexcept {
     while(lifetime_.open()) {
@@ -128,8 +119,8 @@ private:
   }
 
 public:
-  LocalReplyWriter(int fd, std::size_t limit) : fd_(fd), limit_(limit) {
-    if(!limit_) throw std::invalid_argument("reply queue limit must be positive");
+  LocalReplyWriter(int fd, std::size_t limit) : fd_(fd), pending_(limit) {
+    if(!limit) throw std::invalid_argument("reply queue limit must be positive");
     writer_ = std::thread([this] { run(); });
     ready_.wait();
     if(init_error_ || init_exception_) {
@@ -148,24 +139,13 @@ public:
 
   // Outcome is connection-level, exactly as the previous reply writer:
   // pressure/invalid frame means disconnect, never pretend delivery succeeded.
-  void enqueue(Frame frame) {
-    if(frame.empty() || frame.size() > limit_) {
+  void enqueue(Frame frame) noexcept {
+    if(!lifetime_.open()) return;
+    if(pending_.push(std::move(frame)) != LocalReplyQueue::PushResult::accepted) {
       stop();
       return;
     }
-    bool full = false;
-    {
-      std::lock_guard lock(pending_guard_);
-      if(!lifetime_.open()) return;
-      if(frame.size() > limit_ - queued_) full = true;
-      else {
-        const auto size = frame.size();
-        pending_.push_back(std::move(frame));
-        queued_ += size;
-      }
-    }
-    if(full) stop();
-    else notify();
+    notify();
   }
   void stop() noexcept {
     if(!lifetime_.stop()) return;
