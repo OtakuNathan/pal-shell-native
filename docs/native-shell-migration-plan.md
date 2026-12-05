@@ -1,0 +1,207 @@
+# Shell Native 第二阶段：Native 微内核迁移计划
+
+状态：施工前设计，尚未改业务代码。基线 Shell Native 0.9.1 commit 466dda61；已与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
+
+## 1. 现状盘点
+
+当前 Shell Native 不是纯 Python shell：实际进程、PTY、IO、计时和输出文件已在 C++。但从 Pal 工具到 engine，再到观察/历史提交的很多 ownership 仍由 Python 维持。Remote worker 也是 Python 事件循环包住 C++ Runtime 与 C++ RPC extension。
+
+| 源码范围 | 规模（含注释/空行） | 当前职责 |
+|---|---:|---|
+| 顶层 C++ .cpp/.h | 2,415 行 | Engine、platform process、native RPC、Python binding、local subprocess |
+| pal_plugin/pal_shell_native | 5,184 行 | Pal facade、LocalEngine client、ShellRuntime/Router、交付与观察、文件路由、role |
+| pal_plugin/pal_shell_remote | 1,067 行 | Hub、Slot、transport generation、ExecutionGate |
+| pal_plugin/pal_shell_contracts | 727 行 | 配置、contracts、已生成的 remote transition table |
+| python/pal_shell_worker | 5,720 行 | Worker 协议、operation、权限/管理适配、文件分发 |
+| 其中 _file_core | 3,422 行 | **Pal 导出的共享文件引擎，不是 Shell 自己的另一份授权实现** |
+
+Python 总计约 12.7k 行；这不是删除行数 KPI。目标是去掉 native business state 的 Python owner、重复 dispatch/serialization 和无意义分配，保留必要边界。
+
+当前调用路径：
+
+```text
+Pal Native resident
+ -> Python capability / ExecutionRuntime facade
+ -> Python NativeShellOwner + ShellRouter (ticket / delivery)
+    -> local: Python ShellRuntime + LocalEngine
+               -> private inherited socket / typed Portal record
+               -> C++ local_engine -> C++ Engine (FF/libuv)
+    -> remote: Python HubPort -> 独立 Python Hub -> RemoteSlot
+               -> C++ RPC extension + Python transport/MsgPack
+               -> 独立 Python Worker -> C++ runtime extension -> C++ Engine
+ <- Python observation / output / ACK / recovery
+ <- Pal accepted tool result、L1、channel presentation
+```
+
+直接问题不是“Python 比 C++ 慢”，而是 **一个 command/session 的生存期被拆散到多份对象及多层 loop**：
+
+- runtime.cpp 中 Session、timer、poll、awaitable、receiver 通过多个 shared_ptr 保活；需要重新推理真正的 owner 和 physical join。
+- local_engine.cpp::Replies 有线程、mutex/CV、阻塞 socket transfer；rpc_transport.h 和 runtime.cpp 也分别管理线程、promise/future、admission mutex。它们是旧 FF 版本遗留，不是架构必要机制。
+- adapter.py 持有 request futures、completion、session owner；router.py 又持有 remote operation/ticket/epoch/materialization；runtime.py 再持有 input/output lease、pending result、lifecycle gate；observation_owner.py 另有 revision、prepared/claim/coverage/ACK。每层必须同步证据，容易引入重复状态或提前释放。
+- Hub 的 ExecutionGate 与 Worker operation journal 不应简单合并：它们属于不同进程及不同权威，各有独立提交/恢复义务。但状态、证据与转换契约可共享 domain vocabulary。
+- SessionLifecycle 是纯 owner clock transition，仍用 bool 与 throwing API，并非 Jacquard 生成。已有 TLA+ 验证应保留并升级到 generated relation 一致性。
+- Local wire 有 local_wire.json 生成的 typed record；remote protocol v3 经 rpc.def 的 string request/response 包装 MsgPack/map。统一 domain 不等于第一步就换 remote wire。
+- Pal 控制/L1/工具元数据的适配继续遵守 Pal 公共契约；不能把 L1 owner 复制到 Shell。
+
+## 2. 目标架构：一个 Shell Service、多个 backend
+
+```text
+Pal Native core
+   │ Python plugin facade: register / schema / decorator / host receipts
+   ▼
+Shell Host Owner (native, 独立服务边界)
+   │ typed Operation / Session / Output / Observation contracts
+   │ FF owner lanes + Lease + Jacquard
+   ├── LocalBackend  ── private local IPC ─┐
+   └── RemoteBackend ─ authenticated RPC ─┤
+                                          ▼
+                           Common Shell Worker Service (C++)
+                                    │ one command/session domain
+                                    ▼
+                           Process engine + platform IO
+```
+
+**Local 和 Remote 不再是两套业务实现。** Local 仍可以是独立进程，只是 transport 不同；Remote 使用同一 worker domain，但连接、generation、admission 来自既有认证边界。Role/Bunshin 仍使用分离的最小权限 local owner，不获取 resident remote target 权限。Shell sidecar 不能进入 Pal 常驻模块，两个进程不能直接共享指针。
+
+管理员授权 capability 维持独立受保护边界，沿当前已验证的授权/helper 合同；普通 engine 不获得它，本轮不修改 OS 授权配置、不扩大受批准操作范围。0.9.1 的 target-0 提权已只委托明确配置且同机认证的 worker，未配置则拒绝，无直接 sudo fallback。
+
+### 工程约束
+
+1. 一套 .def 作为 Shell Service 语义方法清单，Portal 生成 import/export/typed adapter。当前 local wire 与 remote v3 是显式 codec/translation adapter，而非两份业务方法表。
+2. 边界使用 type erasure（Transport/Backend/HostPort），内部保留强类型。FF 用 constexpr blueprint 描述流程、awaitable 交还执行权、via/thread affinity 保证 owner。
+3. 一个可变对象只有一个 owner lane。默认 value/unique_ptr；访问权限用 Lease（owner-local bare，跨线程用相应 decorated）。只有 physical join 后可销毁。真实跨代 lifetime pin 与 access authority 分开；不拿 Lease 假装延长生命周期。
+4. 业务状态机必须 Jacquard 生成，加 guarded TLA+；compile-time topology 不证明动态 guard。不得用 bool 堆、字符串状态、异常或隐式 fallback 规避状态机。
+5. Native business logic 用 typed outcomes，明确 failure/submission extent，面向实际 exception-disabled build。CPython/OS/library 边界显式翻译。可能已提交的请求只 reconcile 原 ticket，不自动重发或换 backend。
+6. 保持可观察行为等价：session scope、wait/watch/extend/unwatch、terminal 与 ACK、预算、权限、错误提示、原始 delivery route、插件生命周期、Bunshin 权限。状态不确定就诚实保留。
+
+## 3. Phase 0：冻结基线、升级基础库
+
+- 0.9.1 作为行为 oracle：独立 worker 143 passed / 1 skipped，Pal host 266 passed / 1 skipped；实际 NativeCoreHost + packaged plugin 的普通命令、后台 session、未配置权限拒绝均通过。线上有 6 个 configured remote target，不代表各设备已装新版 worker。
+- 建独立 development branch/worktree；保留现有上线 artifact。收集 local/remote 相同的 benign workload trace，标准化非因果随机 ID/时间，但不弱化状态、effect、输出、错误及 receipt 顺序。仅使用测试 fixture。
+- 建 benchmark baseline：短命令、后台 session create/read/release、固定 stdout/stderr、并发独立 session、p50/p95/p99、CPU/RSS、allocation、跨语言次数。分别测冷启动/热路径；不要让 OS 进程启动时间掩盖框架延迟。
+- Shell 当前 C++17、FF pin a93d2469、Portal pin 0839bd77，下载带 SHA256；尚无 CMake 的 Lease/Jacquard pin。Pal 当前 C++20、FF eedb15cf、Portal 7ae55b01、Lease f99738a7、Jacquard d5296bb0。先确认 exact revision/header/GIL/DSO/平台支持，不盲目复制。支持显式 pinned local dependency roots 离线构建，保留 checksum/source provenance。
+- 切 C++20、Release/noexceptions、Lease checked profiles。适用时单独隔离依赖边界；沿用 compact development -> human release 格式化流程。先验收依赖升级，不同时改变业务义务。
+
+验收：原有 worker/host/lifecycle 回归通过，原协议保持相容；记录 Linux/macOS/ARM、Windows 实验支持的真实验证/跳过范围。
+
+## 4. 施工顺序
+
+### Phase 1 — Shared typed domain + generated machine
+
+候选目录（尚未创建）：native/contract、native/domain、native/spec。先写独立构建/测试模块，不接实际 spawn/network。
+
+- 强类型 RequestId、OperationId、SessionId、OutputId、WorkerEpoch、Generation、WatchGeneration、EventSequence、DeliveryReceipt、Failure/Extent，避免混用。
+- 一份 Shell Service 方法 inventory：提交、查询/观察、已存在 session controls、输出读取/交付/释放、join/close。特殊管理员授权 capability 保持独立适配。
+- command/receipt 为 closed typed variants，admission 校验范围/组合；local wire/remote v3 后续由契约投影。
+- 保留 spec/session 下 SessionLifecycle、LocalAdmission、HostObservation、OutputCleanup 和 spec/remote 下 RemoteOperation、RemoteExecution、RemoteEventDelivery 的现有规范。将有限 topology 转成 Jacquard DSL；动态 guards/identity/effects 显式。
+- _remote_transitions.py 已是 TLC 生成物；新 C++ reducer 先跟现有导出逐项对拍（已有 1,440 组合），再统一生成源。保留 exact epoch、monotone completion、retired identity、UNKNOWN、late receipt、stale restore、unsigned/signed settlement。
+
+验收：pure domain tests、generated relation、TLC safe configs、既有 mutants/witness、新旧 trace 对拍。本期不上线 worker。
+
+### Phase 2 — Modern C++ Engine + Local transport
+
+路径：runtime.cpp、session_lifecycle.h、process_posix.cpp、process_windows.cpp、local_engine.cpp。
+
+- Engine 成为一个 owner-lane registry。Session 明确 ownership；poll/timer/awaitable/receiver 传 typed ID + scoped Lease 或确实必要的保活 token，先设计 callback/physical join 的退役顺序，不机械替换 shared_ptr。
+- FF constexpr blueprint 编排 launch、capture、wait/timeout、cancel、reap、completion、close。平台必须的 blocking wait 放独立 lane/awaitable，回执回原 owner；不能损害 PTY、child reap、process-group cleanup 或 Windows/macOS 行为来追求“无锁”。
+- Replies 等 frame queue 改 bounded owner-lane async IO/backpressure，代替 mutex/CV writer；与后续 remote 共用 transport 机制。保持 frame limits/request boundary/unknown outcome。
+- Typed failure/noexception build；CPython binding 若阶段需要，留薄适配。GIL 不作为 native ownership，不在 owner loop 等 Python callback。
+- 保留私有本地 socket 进程边界，role 不继承 resident privilege route。
+
+验收：session lifecycle、process/PTY/stdin/out/resize/kill/watch/extend/unwatch/release、output cap、backpressure/close/race、callback join、Valgrind/ASan/UBSan，原 Python facade 仍能跑全本地回归。
+
+### Phase 3 — Common Worker Service（local/remote 共用）
+
+路径：Worker 的普通 operation journal、output reservations、event sequence、native command bridge。
+
+- standalone local worker 与 standalone remote worker 链同一业务 library，不复制 session state 或 codec。不同进程仍各自拥有权威，不共享 native 内存。
+- 保持 admitted operation identity、epoch、dedup、一次执行、read-only query、cancel/settlement、output retirement。
+- 先实现现有 remote v3 的显式兼容 adapter，把现有 worker 作为 oracle。若新协议收益被证明，再显式协商版本；未识别版本拒绝，不猜测/重发。
+- 认证/授权及管理员 helper 合同不变，保持独立最小可信边界；不将鉴权降级为普通 engine bool、不自动授权。这里不迁移受保护 helper 的授权逻辑。
+- 不新增网络能力；测试使用私有 loopback/fixture。
+
+验收：独立 worker（不需 Pal resident/LLM）、v3 wire oracle、lost/failed reply、stale epoch/unknown effect、capacity/ACK/close；旧 host/new worker、new host/旧 worker、声明的 capability 矩阵。
+
+### Phase 4 — Native Hub / Slot / Router
+
+路径：pal_shell_remote/{hub,slot,execution_gate,admission}.py、pal_shell_native/router.py、rpc_transport.h。
+
+- 提取 TargetBinding / TransportEpoch / OperationLedger，C++ owner lane 独立 slot/registry/generation pin。保留确切 target identity，不偷偷重新选择接口。
+- 将 ExecutionGate（TLA-derived reducer）、ShellRouter ticket/operation context、epoch frontier、reconcile/poll、session ID translation 搬到 native host owner；本地/远端使用一致 typed receipt。
+- Transport 无业务判断，仅 frame/连接/异步交付，保留现有认证、网络边界、错误。read-only probe/reconcile 才按既有 policy 重试。
+- rpc_transport.h 的旧 thread+future+mutex+shared_ptr Pending 逐项用 FF/Lease/ exactly-once awaitable 收；先验收 generic transport，再替 Slot。Hub 作为独立 native sidecar，不进入 Pal resident。
+
+验收：remote gate/conformance、late event/read/restore/ACK/epoch changes、v3 integration、aliases、连接失败/teardown、独立并发 sessions、join、故障下保留原 ticket、模块 lifecycle。
+
+### Phase 5 — Observation / Output / Host receipts
+
+路径：adapter.py、observation_owner.py、snapshot_delivery.py、runtime.py::NativeShellOwner。此阶段对减少 Python 热路径 materialization/分配非常关键，但必须等 worker/host typed identity 稳定。
+
+- 一个 native owner 管 revision、completion/event、claim/prepared、coverage frontier、output retention/failure/ACK。区分 revision、event seq、watch generation、byte cursor；state refresh 不等于 LLM wakeup。
+- Pal 实际交付返回 DeliveryReceipt 后才释放/ACK。save/read failure 保留 output，绝不改变真实 exit/effect；native 不自己安装 L1、不重复发送。
+- Input snapshot lease 必须随 operation/input-use 生命周期。在未知提交、已签名未确定操作时保持 pin（0.9.1 已有回归）；transient/Bunshin scope 按现有权限退役/join。
+- Output bytes/chunks、预算、metadata、delivery receipt 分离。跨 Python 边界仅传实际需要的 owning value/handle，避免 deepcopy raw dict、重复物化 stdout/stderr。复用 Pal snapshot/pager/history 权威。
+- events.py 剩下 typed host callback glue：将 ready observation 交给 Pal offer_background_observation，native 决定 readiness，Python adapter 做 channel/工具边界。
+
+验收：output_cleanup、observations、production、tool_contract、Bunshin transient/delivery、native package integration；保存失败、ACK 失败、late receipt/cancel、无权 wake、输出释放、compact 后 input pin、Valgrind/checked reclamation。
+
+### Phase 6 — File engine 与残余 Worker
+
+_file_core 由 Pal 的 scripts/export_file_core.py 生成，有 source hash check 与共享授权语义。先确定单一 Native File Service contract/ownership，再与 Pal 主线共同切换，不在 Shell 复制一份 remote file edit 授权。
+
+- 先把 WorkerFiles transfer retention/operation receipts、host files.py 的 typed boundary 收归服务，保持原文件引擎及 authority。
+- 如进一步 native 化 read/write/edit，单一 authoritative 实现同时供 Pal 和 worker；验证 scope/revision、原子写入、错误/unknown、结果退役、并发修改。
+- Python 保留真正必要的工具声明/装饰器、配置/manifest、Pal plugin lifecycle 与 delivery callback、平台 setup/既有受保护 helper 等冷边界。Worker 可变原生 executable，不牺牲鉴权。
+
+验收：file-core export conformance、Pal file contract、standalone file worker parity、错误/恢复/权限负例，同 Pal 发版。
+
+### Phase 7 — Release & ownership 清账
+
+- 逐项删除无业务 ownership 的 Python adapter、重复状态、无意义反射、unused raw refs/shared_ptr/locks/futures。OS/CPython/其他 ABI 边界留明确理由，不为数字换裸指针。
+- 0.9.1 保留独立 oracle/显式 legacy profile；生产不 silent fallback。
+- 统一 package、standalone worker、Pal ABI、版本协商、local reload / remote rollout 顺序。旧/新 worker 矩阵必须有证据；不能替换 active session、undelivered output、pending approval 或 unknown submission 的 owner。
+- 全测通过且宿主/plugin idle 后按授权激活。Remote worker 独立逐设备验收，不自动升级其他设备或改其权限。保存旧配置、artifact 和 recovery state。
+
+## 5. 验收方法
+
+| Gate | 要求 |
+|---|---|
+| Build | C++20、独立 native service、准确 pin、Release noexception、Lease checked、平台/后端能力矩阵 |
+| Contract | Portal/schema generated consistency；local/remote/v3 对拍，typed error/extent 一致 |
+| Formal | 原 spec + Jacquard generated relation/guard conformance；TLC safe/mutant/witness，不以 inventory-only 替代 |
+| Native | CTest process/session/transport/domain/worker、Valgrind/ASan/UBSan、checked owner、late callback、shutdown join |
+| Host/Worker | 现有 worker profile、全部 tests/pal_host、file-core export、实际 NativeCoreHost 包装载、Bunshin role lifecycle |
+| Lifecycle | lost reply、旧 epoch、重复提交、stale restore、cancel before/after submit、ACK 后不能 resurrection；不自动重发 |
+| Authorization | 原有授权/拒绝、local helper 缺失/identity mismatch、未授权普通 execution；用 stub/隔离 fixture，不在用户设备做真实提升权限测试 |
+| Performance | 同 workload 同机器同版本，p50/p95/p99、alloc/RSS、CPU、跨语言与上下文切换、owner queue；实际测量 |
+| Packaging | wheel/.palpkg/standalone artifact hashes、动态库、ABI、实际加载 owner；不可覆盖 mapped binary，不破坏配置 |
+
+已有入口（路径占位符根据 pinned build 替换）：
+
+```sh
+cmake -S . -B build/check -DBUILD_TESTING=ON -DPython3_EXECUTABLE=/path/to/python
+cmake --build build/check --parallel 4
+ctest --test-dir build/check --output-on-failure
+
+PYTHONPATH=pal_plugin:tests/pal_host_support:<shell-wheel-dir>:<pal-native-build>:<pal-checkout>/src \
+  python -m pytest -q tests/pal_host
+
+# Existing worker tests: test_backend.py, test_execution_gate.py,
+# test_remote.py, test_remote_admission.py, test_file_worker.py,
+# test_session_lifecycle.py, management/installer mocks, transport, worker_environment.
+
+scripts/check_session_tla.sh /path/to/tla2tools.jar
+python scripts/check_remote_tla.py /path/to/tla2tools.jar --output-dir <private-dir>
+```
+
+测试使用短的独立临时目录（避免 AF_UNIX path too long），结束清理自有 scratch。不把 GitHub push、paid model request 当自动验收的一部分。CI 的 Pal host pin 等对应 revision 实际发布再更新。
+
+## 6. 第一批开工交付项
+
+1. Phase 0 + 1：独立 worktree、依赖/build profiles、typed Shell Service contract、pure domain 与 formal tests。
+2. Phase 2：Engine/Session ownership 与 FF 生命周期现代化，清理 local worker 实际阻塞。
+3. Phase 3：common worker service + 原 v3 相容。
+4. Phase 4 + 5：逐个替换 Hub/Router/Observation Python 热路径。
+5. Phase 6/7：单一文件契约、薄 facade、完整发布验收。
+
+**先统一语义和所有权，再换 transport 与语言，最后清理兼容层。** 第一阶段不改线上；每个段落都可独立构建、验证、对拍、回退。

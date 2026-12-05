@@ -6,6 +6,8 @@ observations, approvals and Bunshin integration. Its bundled C++ sidecar runs
 local POSIX commands over a private Portal Typed RPC connection. The engine uses
 Flux Foundry and statically linked libuv.
 
+[Native Shell second-stage architecture and migration plan](docs/native-shell-migration-plan.md) — audited 0.9.1 baseline and staged native ownership/contract work.
+
 Install the plugin package through Pal and attach it.
 Attaching replaces Pal's built-in shell through the generic execution extension
 port. Detaching restores the built-in shell after outstanding work is settled.
