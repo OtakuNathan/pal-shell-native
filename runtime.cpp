@@ -3,6 +3,7 @@
 #include "native/domain/engine_clock.hpp"
 #include "native/domain/engine_result_gate.hpp"
 #include "native/domain/engine_handle_join.hpp"
+#include "native/domain/output_capture.hpp"
 #include "native/contract/identity.hpp"
 #ifdef PAL_SHELL_GENERATED_CLOCK
 #include "native/domain/engine_ingress.hpp"
@@ -35,6 +36,7 @@
 #include <set>
 #include <signal.h>
 #include <stdexcept>
+#include <system_error>
 #include <variant>
 #ifndef _WIN32
 #include <sys/ioctl.h>
@@ -94,7 +96,7 @@ struct Engine::Impl {
     EngineClock lifecycle;
     id_t event_sequence = 0, finished_at = 0;
     int wait_ms = 0, timeout_ms = 0, returncode = 0, signal = 0, inline_limit = 0;
-    id_t output_limit = 0, captured = 0;
+    ::pal::shell::domain::OutputCaptureBudget capture;
     bool truncated = false;
     pid_t pid = -1;
     RequestIdentity initial_request;
@@ -107,7 +109,8 @@ struct Engine::Impl {
     std::thread waiter;
     ff::lite_ptr<ff::flow_controller> controller = ff::make_lite_ptr<ff::flow_controller>();
     ProcessAwaitable* awaitable = nullptr;
-    explicit Session(Impl* owner_, RequestIdentity request) : owner(owner_), id(SessionIdentity{owner_->allocate_id()}), initial_request(request) {}
+    explicit Session(Impl* owner_, RequestIdentity request, id_t output_limit)
+        : owner(owner_), id(SessionIdentity{owner_->allocate_id()}), capture(output_limit), initial_request(request) {}
   };
   class SessionEntry final {
     std::unique_ptr<Session> owner;
@@ -571,6 +574,28 @@ struct Engine::Impl {
       throw std::runtime_error(uv_strerror(code));
     }
   }
+  void capture_output(SessionView s, std::span<const char> bytes, bool error_stream) {
+    if(!s->error.empty()) return;
+    const auto allowance = s->capture.plan(bytes.size());
+    const auto receipt = s->files->append(bytes.first(static_cast<std::size_t>(allowance.writable)), error_stream);
+    // A partial OS write is real output, not an uncommitted byte request.
+    require_lifecycle_transition(s->capture.commit(allowance, receipt.written));
+    if(!receipt.complete()) {
+#ifdef _WIN32
+      s->error = "output append failed";
+#else
+      s->error = "PTY output file: " + std::error_code(receipt.error, std::generic_category()).message();
+#endif
+      s->controller->cancel(true);
+      return;
+    }
+    require_lifecycle_transition(receipt.written == allowance.writable);
+    if(allowance.writable != allowance.requested) {
+      s->truncated = true;
+      s->error = s->capture.limited() ? "output_limit_exceeded: retained output is incomplete" : "output byte counter overflow";
+      s->controller->cancel(true);
+    }
+  }
 #ifdef _WIN32
   void arm(Poll* p) {
     const int code = uv_timer_start(
@@ -591,21 +616,7 @@ struct Engine::Impl {
               eof = true;
               break;
             }
-            try {
-              if(s->error.empty()) {
-                auto amount = s->output_limit ? std::min<id_t>(count, s->output_limit - s->captured) : id_t(count);
-                s->files->append(bytes, amount, p->error);
-                s->captured += amount;
-                if(amount != id_t(count)) {
-                  s->truncated = true;
-                  s->error = "output_limit_exceeded: retained output is incomplete";
-                  s->controller->cancel(true);
-                }
-              }
-            } catch(const std::exception& e) {
-              s->error = e.what();
-              s->controller->cancel(true);
-            }
+            p->owner->capture_output(s.view(), std::span<const char>(bytes, static_cast<std::size_t>(count)), p->error);
           }
           if(eof) {
             if(p->error) close_poll(std::exchange(s->errors, nullptr));
@@ -658,21 +669,7 @@ struct Engine::Impl {
         for(int round = 0; round < 32; ++round) {
           const auto count = ::read(poll->fd, bytes, sizeof(bytes));
           if(count > 0) {
-            try {
-              if(session->error.empty()) {
-                const auto amount = session->output_limit ? std::min<id_t>(count, session->output_limit - session->captured) : static_cast<id_t>(count);
-                session->files->append(bytes, amount, poll->error);
-                session->captured += amount;
-                if(amount != static_cast<id_t>(count)) {
-                  session->truncated = true;
-                  session->error = "output_limit_exceeded: retained output is incomplete";
-                  session->controller->cancel(true);
-                }
-              }
-            } catch(const std::exception& e) {
-              session->error = e.what();
-              session->controller->cancel(true);
-            }
+            owner->capture_output(session.view(), std::span<const char>(bytes, static_cast<std::size_t>(count)), poll->error);
           } else if(count < 0 && errno == EINTR) continue;
           else {
             eof = count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK);
@@ -724,7 +721,7 @@ struct Engine::Impl {
       s->stdin_text.reset();
     }
     Child child =
-        spawn_child(s->shell, s->command, s->cwd, s->tty, s->files->out, s->files->err, s->output_limit != 0, s->allow_privilege, input ? input->fd() : -1);
+        spawn_child(s->shell, s->command, s->cwd, s->tty, s->files->out, s->files->err, s->capture.limited(), s->allow_privilege, input ? input->fd() : -1);
     s->pid = child.pid;
     try {
       if(child.output >= 0) s->output = poll(s, std::exchange(child.output, -1), false);
@@ -937,12 +934,11 @@ void Engine::launch(id_t request, std::string shell, std::string command, std::s
 #else
   if(shell.empty() || shell.front() != '/' || command.empty()) throw std::invalid_argument("absolute shell path and command required");
 #endif
-  auto session = std::make_unique<Impl::Session>(impl_.get(), RequestIdentity{request});
+  auto session = std::make_unique<Impl::Session>(impl_.get(), RequestIdentity{request}, output_limit);
   session->shell = std::move(shell);
   session->command = std::move(command);
   session->cwd = std::move(cwd);
   session->inline_limit = inline_limit;
-  session->output_limit = output_limit;
   session->allow_privilege = allow_privilege;
   session->stdin_text = std::move(stdin_text);
   session->tty = tty;

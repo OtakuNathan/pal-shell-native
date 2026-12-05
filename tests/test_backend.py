@@ -75,6 +75,26 @@ class BackendTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'stdin_pty_conflict'):
             self.runtime.run_with_stdin(next(self.ids), '/bin/sh', 'true', '', True, 5000, 0, 4096, '')
 
+    def test_combined_capture_budget_preserves_exact_retained_prefixes(self):
+        event = self.call('run_limited', '/bin/sh', 'printf abc; printf def >&2',
+                          '', False, 5000, 0, 4096, 6)
+        self.assertEqual(event['status'], 'exited', event)
+        self.assertEqual(event['stdout_bytes'], b'abc')
+        self.assertEqual(event['stderr_bytes'], b'def')
+        self.assertFalse(event['truncated'])
+        self.call('release_output', event['output_id'])
+
+        event = self.call('run_limited', '/bin/sh', 'printf abc; printf def >&2',
+                          '', False, 5000, 0, 4096, 5)
+        self.assertEqual(event['status'], 'failed', event)
+        self.assertIn('output_limit_exceeded', event['error'])
+        self.assertTrue(event['truncated'])
+        self.assertIsNotNone(event['returncode'])
+        self.assertEqual(event['stdout_total'] + event['stderr_total'], 5)
+        self.assertTrue(b'abc'.startswith(event['stdout_bytes']))
+        self.assertTrue(b'def'.startswith(event['stderr_bytes']))
+        self.call('release_output', event['output_id'])
+
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux privilege gate')
     def test_ordinary_children_cannot_clear_privilege_gate(self):
         source = ('import ctypes,pathlib; '

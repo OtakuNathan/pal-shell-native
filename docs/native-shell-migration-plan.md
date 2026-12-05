@@ -531,3 +531,35 @@ Shell Service，不能替代现有 Remote v3 或 local engine。
   各 run median 范围分别为 142.8–173.4 / 100.8–121.1 ns/frame。
   仅合成 publication/copy/allocator 测量，不代表 socket、OS 或
   Pal 端到端延迟，也不表明该 allocator 的 RSS 已降低。
+
+### Engine owner-mediated output capture：typed byte receipts
+
+- POSIX / Windows pipe capture 回调不再分别做相同的 budget subtraction、
+  exception-driven append。单一 `OutputCaptureBudget` 保存 immutable
+  limit 和 typed ByteCursor；allowance 与当前 cursor 绑定，commit
+  校验计划/实际写入，无 underflow/overflow 或过量提交。
+  只统计 owner-mediated capture；子进程直接写入的文件仍以真实
+  file metadata 为准，不把这个计数当作全部输出大小。
+- `append_output` 是现有 owned descriptor 的非抛异常 IO 边界，返回
+  实际写入 prefix 及 OS error，正确处理 EINTR / short write。
+  两个平台的实际 owner 均提交 receipt.written，即便后续写失败；
+  configured cap 仍用原截断/取消语义，IO failure 与 quota truncation
+  分离。错误和 effect 不重写为 not_started。未改变权限、
+  命令方法、wire 或输出交付/ACK 协议。
+- constexpr/pure fixture 在 `-fno-exceptions` target 检查精确 cap、
+  stale/forged allowance、partial commit 和计数上界；真实 passive
+  pipe short-write/EAGAIN 及 invalid descriptor 的回执对拍。
+  Linux 实际 Engine linker fixture 注入对其自有临时输出的
+  4-byte short write + ENOSPC，验证终态失败仍保留实际 4 bytes 和
+  returncode。另通过原 backend ABI 验证两个流合计 6-byte exact
+  cap 和 5-byte truncation。实际 cap/failure 两条路径均未改变
+  原 disposition。
+- Windows owned file wrapper 禁止 copy，并修正 C++20 char8_t path
+  字节适配；尚无 Windows 工具链可进行实测。Native 全体 noexception
+  仍未达成：OutputFiles 创建/读取、allocator/library boundary、
+  runtime 其他 expected rejection 和 snapshot publication 尚需收敛。
+- 本机全量 CTest 36/36、worker 144 passed / 1 skipped、host
+  267 passed / 1 skipped、legacy 3/3；native capture + join ASan/UBSan
+  3/3，Release pure/runtime capture 两个 Valgrind fixture 退出均
+  0 bytes / 0 errors。最终 runtime fault/pure fixture 重复 20 次通过。
+  此批未激活线上版本。
