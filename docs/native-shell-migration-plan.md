@@ -839,3 +839,23 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   267 passed / 1 skipped、legacy 3/3；相关 ASan/UBSan 3/3、
   TSan 2/2，ID fixture Valgrind 31 alloc / 31 free、0 bytes
   at exit、0 errors。未上线。
+
+### 实际终态退出码 evidence
+
+- 原 runtime 在 `reap_child` 异常后仍按 `pid > 0` 发布
+  `has_returncode=true`，会将默认 0 冒充真实退出码。现 Session
+  与 FF completion 的值类型使用 `optional<ExitStatus>`，只在取得
+  明确 OS status 时产生 evidence；POSIX 非 terminal wait status
+  也不投影为退出码。失败保留原 diagnostic，现有 wire 的
+  `has_returncode=false` 能表示缺失，不需要改工具或协议。
+- 未改变现有生成 lifecycle 的 transition、reap/cleanup 控制、
+  权限或 remote dispatch。本次仅修正结果事实，不能据此宣称
+  OS failure 下的 physical join 已全部验证。
+- 在 Linux 的私有 benign fixture 中，真实 child 由测试 wrapper
+  正常 reap，随后模拟 status 不可用；实际 Engine 发布 `failed`
+  且没有退出码。对照 exit 7 保持原值。Portal local record 的
+  encode/decode 同样保持 unknown flag。两个用例分别重复 30 次。
+- 本机 CTest 52/52、worker 151 passed / 1 skipped、host
+  267 passed / 1 skipped、legacy 3/3；相关 ASan/UBSan 3/3，
+  Release fixture Valgrind 主进程 68 alloc / 68 free、0 bytes
+  at exit、0 errors（子进程有 invalid FD close warning）。未上线。

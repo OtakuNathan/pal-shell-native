@@ -96,6 +96,10 @@ struct Engine::Impl {
     bool initial;
     id_t generation = 0;
   };
+  struct ExitStatus {
+    int returncode;
+    int signal;
+  };
   struct Session {
     Impl* owner;
     SessionIdentity id;
@@ -110,7 +114,8 @@ struct Engine::Impl {
     EngineClock lifecycle;
     ::pal::shell::contract::EventSequence event_sequence;
     ::pal::shell::contract::MonotonicTime finished_at;
-    int wait_ms = 0, timeout_ms = 0, returncode = 0, signal = 0, inline_limit = 0;
+    int wait_ms = 0, timeout_ms = 0, inline_limit = 0;
+    std::optional<ExitStatus> exit_status;
     ::pal::shell::domain::OutputCaptureBudget capture;
     bool truncated = false;
     pid_t pid = -1;
@@ -187,12 +192,12 @@ struct Engine::Impl {
       std::terminate();
     }
   }
-  using Result = ff::result_t<int, std::exception_ptr>;
+  using Result = ff::result_t<std::optional<ExitStatus>, std::exception_ptr>;
   struct SessionJob {
     Impl* owner;
     SessionIdentity id;
   };
-  struct ProcessAwaitable final : ff::awaitable_base<ProcessAwaitable, int, std::exception_ptr> {
+  struct ProcessAwaitable final : ff::awaitable_base<ProcessAwaitable, std::optional<ExitStatus>, std::exception_ptr> {
     using async_result_type = Result;
     SessionJob job;
     explicit ProcessAwaitable(ff::result_t<SessionJob, std::exception_ptr>&& value) : job(std::move(value).value()) {}
@@ -590,9 +595,11 @@ struct Engine::Impl {
         // untouched. No partial read is published as complete inline data.
       }
     }
-    event.has_returncode = ro->result.finished() && ro->pid > 0;
-    event.returncode = ro->returncode;
-    event.signal = ro->signal;
+    if(ro->result.finished() && ro->exit_status) {
+      event.has_returncode = true;
+      event.returncode = ro->exit_status->returncode;
+      event.signal = ro->exit_status->signal;
+    }
     return event;
   }
   static void close_poll(Poll* poll) {
@@ -864,17 +871,19 @@ struct Engine::Impl {
     try {
       const auto status = reap_child(s->pid);
 #ifdef _WIN32
-      s->signal = 0;
-      s->returncode = status;
+      s->exit_status = ExitStatus{status, 0};
 #else
-      s->signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
-      s->returncode = s->signal ? -s->signal : WEXITSTATUS(status);
+      if(WIFSIGNALED(status)) {
+        const auto signal = WTERMSIG(status);
+        s->exit_status = ExitStatus{-signal, signal};
+      } else if(WIFEXITED(status)) s->exit_status = ExitStatus{WEXITSTATUS(status), 0};
+      else s->error = "reap child: terminal exit status unavailable";
 #endif
     } catch(const std::exception& e) { s->error = e.what(); }
     require_lifecycle_transition(s->result.settled_after_reap(!s->output, !s->errors));
     auto* awaitable = std::exchange(s->awaitable, nullptr);
     if(awaitable) {
-      awaitable->resume(Result(ff::value_tag, s->returncode));
+      awaitable->resume(Result(ff::value_tag, s->exit_status));
       awaitable->release();
     }
     complete(s);

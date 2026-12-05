@@ -47,6 +47,15 @@ int main() {
   event.returncode = 7;
   // Terminal deadline is intentionally hidden in the semantic contract.
   CHECK(std::holds_alternative<LocalEvent>(project_local_event(event)));
+  event.status = "failed";
+  event.has_returncode = false;
+  event.error = "reap child: status unavailable";
+  auto failed = std::get<LocalEvent>(project_local_event(event));
+  CHECK(failed.status == "failed" && !failed.has_returncode && failed.error == event.error);
+  bytes.clear();
+  CHECK(w::encode_into<w::record<LocalEvent>>(failed, bytes) == w::errc::ok);
+  auto decoded = w::decode<w::record<LocalEvent>>(w::view(bytes));
+  CHECK(decoded && !decoded.value.has_returncode);
   for(auto status : control_status_names) {
     Event receipt;
     receipt.status = control_status_name(status.first);
