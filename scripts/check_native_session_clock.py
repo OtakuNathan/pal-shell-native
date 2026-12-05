@@ -1,7 +1,9 @@
 """Check exact generated topology and guarded model, including negative witnesses."""
 import argparse
+import hashlib
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -11,7 +13,9 @@ args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
 spec = root / "spec/session"
 jar = args.jar.resolve(strict=True)
-subprocess.run(["python3", str(root / "scripts/check_session_clock_relation.py"),
+if hashlib.sha256(jar.read_bytes()).hexdigest() != "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88":
+    raise SystemExit("Supply the verified TLC 2.19 jar used by the session specification")
+subprocess.run([sys.executable, str(root / "scripts/check_session_clock_relation.py"),
                 str(args.emitter.resolve(strict=True)), str(spec)], check=True)
 cases = [
     ("ShellSessionClock", "ShellSessionClock", None),

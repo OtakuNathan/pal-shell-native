@@ -1,6 +1,6 @@
 #include "runtime.h"
 #include "input_file.h"
-#include "session_lifecycle.h"
+#include "native/domain/engine_clock.hpp"
 #ifdef _WIN32
 #include "output_windows.h"
 #else
@@ -71,7 +71,7 @@ struct Engine::Impl {
     bool flow_done = false, finished = false;
     bool result_delivered = false;
     bool allow_privilege = false;
-    SessionLifecycle lifecycle;
+    EngineClock lifecycle;
     id_t event_sequence = 0, finished_at = 0;
     int wait_ms = 0, timeout_ms = 0, returncode = 0, signal = 0, inline_limit = 0;
     id_t output_limit = 0, captured = 0;
@@ -230,7 +230,8 @@ struct Engine::Impl {
   void reset_deadline(const std::shared_ptr<Session>& s) {
     cancel_timer(s, TimerKind::deadline);
     const auto clock = now();
-    if(s->lifecycle.deadline) timer(s, TimerKind::deadline, s->lifecycle.deadline > clock ? s->lifecycle.deadline - clock : 0);
+    const auto deadline = s->lifecycle.view().deadline;
+    if(deadline) timer(s, TimerKind::deadline, deadline > clock ? deadline - clock : 0);
   }
   Event snapshot(const std::shared_ptr<Session>& s, id_t request, bool initial = false) {
     Event event;
@@ -239,13 +240,14 @@ struct Engine::Impl {
     event.tty = s->tty;
     const auto clock = s->finished ? s->finished_at : now();
     event.event_sequence = s->event_sequence;
-    event.watch_generation = s->lifecycle.generation;
-    event.watching = s->lifecycle.watching;
-    event.elapsed_ms = clock - s->lifecycle.started;
-    event.has_deadline = s->lifecycle.deadline != 0;
-    event.remaining_ms = s->lifecycle.deadline > clock ? s->lifecycle.deadline - clock : 0;
-    event.has_wake = s->lifecycle.wake != 0;
-    event.wake_remaining_ms = s->lifecycle.wake > clock ? s->lifecycle.wake - clock : 0;
+    const auto lifecycle = s->lifecycle.view();
+    event.watch_generation = lifecycle.generation;
+    event.watching = lifecycle.watching;
+    event.elapsed_ms = clock - lifecycle.started;
+    event.has_deadline = lifecycle.deadline != 0;
+    event.remaining_ms = lifecycle.deadline > clock ? lifecycle.deadline - clock : 0;
+    event.has_wake = lifecycle.wake != 0;
+    event.wake_remaining_ms = lifecycle.wake > clock ? lifecycle.wake - clock : 0;
     event.truncated = s->truncated;
     event.status = s->finished ? (s->error.empty() ? (s->reason.empty() ? "exited" : s->reason) : "failed") : (s->reason.empty() ? "running" : "terminating");
     event.error = s->error;
@@ -287,7 +289,7 @@ struct Engine::Impl {
     uv_close(reinterpret_cast<uv_handle_t*>(&timer->handle), [](uv_handle_t* handle) { delete static_cast<Timer*>(handle->data); });
   }
   void timer(const std::shared_ptr<Session>& s, TimerKind kind, id_t ms, id_t request = 0, bool initial = false) {
-    auto* value = new Timer{{}, s, kind, request, initial, s->lifecycle.generation};
+    auto* value = new Timer{{}, s, kind, request, initial, s->lifecycle.view().generation};
     int code = uv_timer_init(&loop, &value->handle);
     if(code) {
       delete value;
@@ -543,7 +545,7 @@ struct Engine::Impl {
     s->finished_at = now();
     s->lifecycle.stop();
     ++s->event_sequence;
-    if(!s->lifecycle.watching) s->result_delivered = true;
+    if(!s->lifecycle.view().watching) s->result_delivered = true;
     bool initial_delivered = s->exposed;
     for(auto* t : std::vector<Timer*>(s->timers)) {
       if(t->kind == TimerKind::wait) {
@@ -667,7 +669,7 @@ void Engine::launch(id_t request, std::string shell, std::string command, std::s
 }
 void Engine::read(id_t request, id_t id, int wait_ms) {
   if(wait_ms < 0) throw std::invalid_argument("negative wait budget");
-  impl_->post(request, [=] {
+  impl_->post(request, [=, this] {
     auto session = impl_->lookup(id);
     if(session->finished) impl_->emit(impl_->snapshot(session, request));
     else impl_->timer(session, Impl::TimerKind::wait, wait_ms, request);
@@ -675,7 +677,7 @@ void Engine::read(id_t request, id_t id, int wait_ms) {
 }
 void Engine::watch(id_t request, id_t id, int wait_ms, int extend_by_ms) {
   if(wait_ms <= 0 || wait_ms > 300000 || extend_by_ms < 0) throw std::invalid_argument("invalid watch budget");
-  impl_->post(request, [=] {
+  impl_->post(request, [=, this] {
     auto s = impl_->lookup(id);
     if(s->exit_seen) throw std::runtime_error("session_not_running: process has exited");
     s->lifecycle.watch(impl_->now(), wait_ms, extend_by_ms);
@@ -687,7 +689,7 @@ void Engine::watch(id_t request, id_t id, int wait_ms, int extend_by_ms) {
 }
 void Engine::extend(id_t request, id_t id, int extend_by_ms) {
   if(extend_by_ms <= 0) throw std::invalid_argument("positive extension required");
-  impl_->post(request, [=] {
+  impl_->post(request, [=, this] {
     auto s = impl_->lookup(id);
     if(s->exit_seen) throw std::runtime_error("session_not_running: process has exited");
     s->lifecycle.extend(impl_->now(), extend_by_ms);
@@ -696,7 +698,7 @@ void Engine::extend(id_t request, id_t id, int extend_by_ms) {
   });
 }
 void Engine::unwatch(id_t request, id_t id) {
-  impl_->post(request, [=] {
+  impl_->post(request, [=, this] {
     auto s = impl_->lookup(id);
     s->lifecycle.unwatch();
     impl_->cancel_timer(s, Impl::TimerKind::watch);
@@ -718,7 +720,7 @@ void Engine::write(id_t request, id_t id, std::string input) {
 }
 void Engine::resize(id_t request, id_t id, int rows, int columns) {
   if(rows < 1 || columns < 1 || rows > 65535 || columns > 65535) throw std::invalid_argument("invalid terminal size");
-  impl_->post(request, [=] {
+  impl_->post(request, [=, this] {
     auto session = impl_->lookup(id);
     if(!session->tty || !session->output || session->exit_seen) throw std::runtime_error("no live PTY");
 #ifdef _WIN32
@@ -731,14 +733,14 @@ void Engine::resize(id_t request, id_t id, int rows, int columns) {
   });
 }
 void Engine::terminate(id_t request, id_t id) {
-  impl_->post(request, [=] {
+  impl_->post(request, [=, this] {
     auto session = impl_->lookup(id);
     if(!session->finished) session->controller->cancel(true);
     impl_->emit(impl_->snapshot(session, request));
   });
 }
 void Engine::release(id_t request, id_t id) {
-  impl_->post(request, [=] {
+  impl_->post(request, [=, this] {
     auto session = impl_->lookup(id);
     if(!session->finished) throw std::runtime_error("session still running; terminate first");
     impl_->sessions.erase(id);
@@ -752,7 +754,7 @@ void Engine::release(id_t request, id_t id) {
   });
 }
 void Engine::release_output(id_t request, id_t id) {
-  impl_->post(request, [=] {
+  impl_->post(request, [=, this] {
     auto found = impl_->sessions.find(id);
     // Handoff acknowledgement can be retried after the first reply is lost.
     if(found != impl_->sessions.end()) {
@@ -768,7 +770,7 @@ void Engine::release_output(id_t request, id_t id) {
   });
 }
 void Engine::acknowledge(id_t request, id_t id, bool terminal) {
-  impl_->post(request, [=] {
+  impl_->post(request, [=, this] {
     auto session = impl_->lookup(id);
     session->delivered = true;
     if(terminal && session->finished) session->result_delivered = true;
@@ -780,7 +782,7 @@ void Engine::acknowledge(id_t request, id_t id, bool terminal) {
   });
 }
 void Engine::cancel_request(id_t request, id_t target) {
-  impl_->post(request, [=] {
+  impl_->post(request, [=, this] {
     auto current = impl_->sessions;
     for(const auto& item : current) {
       auto session = item.second;
@@ -801,7 +803,7 @@ void Engine::cancel_request(id_t request, id_t target) {
   });
 }
 void Engine::acquire_write(id_t request) {
-  impl_->post(request, [=] {
+  impl_->post(request, [=, this] {
     // Keep API 2 lease tokens for existing callers without excluding other
     // tool calls or shell sessions. State changes stay on the reactor.
     const id_t lease = impl_->allocate_id();
@@ -814,7 +816,7 @@ void Engine::acquire_write(id_t request) {
   });
 }
 void Engine::release_write(id_t request, id_t lease) {
-  impl_->post(request, [=] {
+  impl_->post(request, [=, this] {
     if(!impl_->write_leases.erase(lease)) throw std::runtime_error("invalid write lease");
     Event event;
     event.request = request;

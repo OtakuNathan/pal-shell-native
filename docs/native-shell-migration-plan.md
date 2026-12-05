@@ -1,6 +1,6 @@
 # Shell Native 第二阶段：Native 微内核迁移计划
 
-状态：Phase 0 的依赖升级与 Phase 1 第一项 SessionClock 已在独立 development worktree 验证；完整 Phase 1–7 未完成。基线 Shell Native 0.9.1 commit 466dda61；已与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
+状态：Phase 0 的依赖升级与 Phase 1 第一项 SessionClock 已在独立 development worktree 验证，实验 Engine 已接入生成 clock；完整 Phase 1–7 未完成。基线 Shell Native 0.9.1 commit 466dda61；已与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
 
 ## 1. 现状盘点
 
@@ -233,7 +233,7 @@ Facade 描述修正；业务与 0.9.1 的 native engine 相同）。本次未激
 
 ```sh
 cmake -S . -B build/modern -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
-  -DPAL_SHELL_NATIVE_DOMAIN=ON -DPAL_SHELL_LEASE_CHECKING=ON \
+  -DPAL_SHELL_NATIVE_DOMAIN=ON -DPAL_SHELL_GENERATED_CLOCK=ON -DPAL_SHELL_LEASE_CHECKING=ON \
   -DPAL_SHELL_JACQUARD_ROOT=/exact/jacquard-d5296bb0 \
   -DPAL_SHELL_LEASE_ROOT=/exact/lease-f99738a7 \
   -DPAL_SHELL_TLA_JAR=/path/to/tla2tools.jar
@@ -245,3 +245,37 @@ domain profile 的 `-fno-exceptions` 是独立纯领域目标，不代表现有
 process/Portal/Python/worker 已没有 exception 或 shared_ptr 债务。
 开发分支使用 `.clang-format.compact` 对实际修改的 C++ 文件原地格式化；
 人类发布分支待验收后从 exact development commit 派生，不合回逻辑。
+
+
+### Engine 第一条实际迁移路线
+
+`PAL_SHELL_GENERATED_CLOCK=ON` 将上述生成 clock 接入共用
+`pal-shell-engine`，故本地 worker 与原 remote extension 使用同一 clock。
+Engine 自己只取 value snapshot；stop、extend、watch、unwatch、fire
+及 spawn 前失败均由同一个 owner reducer 决定。新的 domain 不存另一份
+旧 clock，也不在运行期 fallback。现有 Engine/Python 抛出错误的 ABI
+尚未改迁移，临时 `EngineClock` bridge 只做 typed code 到既有诊断翻译。
+显式 pre-migration 编译 profile 留作 legacy oracle 和现有打包入口。
+实际 generated-clock profile 完成两套 worker/host 回归（143 + 267 项通过，
+各 1 个跳过），CTest 6/6（包括生成关系、TLC 正例及负例）。
+显式 pre-migration profile CTest 3/3；旧四个 session TLA+ 模型也实际通过。
+
+### 第一轮本机性能基线（2026-12-05）
+
+Debian Linux x86_64，CPython 3.13，同机独立进程串行运行
+`benchmarks/native_phase0.py --rounds 150`。只执行本地无权限提升的
+固定 fixture；baseline 为已归档的 0.9.2 原 wheel；modern 是上述
+generated-clock 仓库构建，middle 是升级库但未切 clock 的对照。
+
+| Metric | baseline | middle | modern |
+|---|---:|---:|---:|
+| foreground p50 / p95 / p99 ms | 4.691 / 5.549 / 5.750 | 4.634 / 5.561 / 5.727 | 4.621 / 5.631 / 5.727 |
+| background handoff p50 / p95 / p99 ms | 1.371 / 1.558 / 1.593 | 1.329 / 1.611 / 1.664 | 1.341 / 1.530 / 1.559 |
+| background read p50 ms | 15.030 | 14.725 | 14.842 |
+| concurrent 8 p50 / p95 / p99 ms | 5.595 / 7.160 / 7.688 | 5.620 / 7.221 / 7.700 | 5.462 / 7.213 / 7.470 |
+| peak Python process RSS KiB | 14892 | 14968 | 14812 |
+| own CPU seconds | 0.2310 | 0.2313 | 0.2251 |
+
+单次小样本、OS spawn/sleep 支配成本，**不能据此声明速度或内存有实质
+提升**。下轮依然需要 lane/internal 延迟、allocation 计数、完整 local/remote
+trace 对拍。原始 JSON 在本地 `build/benchmarks/`；脚本可重跑。

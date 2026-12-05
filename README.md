@@ -150,6 +150,8 @@ The in-progress native-domain development profile is described in
 [the staged migration plan](docs/native-shell-migration-plan.md).
 It is opt-in while the production engine still has legacy ownership
 boundaries. It requires exact local Jacquard and Lease source trees.
+Set `PAL_SHELL_GENERATED_CLOCK=ON` with the domain profile to exercise the
+Jacquard clock in both local and remote worker engines.
 For the 1,000-capture embedded-Python GIL lifetime regression, also install the
 Python embedding development library and run:
 

@@ -114,18 +114,28 @@ endif()
 # The staged domain is built independently from the legacy engine. Published
 # workers still use the existing ABI and do not require unreleased headers.
 option(PAL_SHELL_NATIVE_DOMAIN "Build the staged native domain and formal emitter" OFF)
+option(PAL_SHELL_GENERATED_CLOCK "Integrate the native generated clock into the staged engine" OFF)
 option(PAL_SHELL_LEASE_CHECKING "Retain native assertion/access checks in optimized builds" OFF)
 set(PAL_SHELL_JACQUARD_PIN "d5296bb0dff255f929968d741efe7b69e44f3f0c")
 set(PAL_SHELL_LEASE_PIN "f99738a73fdfef0fcd3684b6e63e746273283345")
 set(PAL_SHELL_JACQUARD_ROOT "" CACHE PATH "Exact local Jacquard source root")
 set(PAL_SHELL_LEASE_ROOT "" CACHE PATH "Exact local Lease source root")
 set(PAL_SHELL_TLA_JAR "" CACHE FILEPATH "Pinned TLC jar for guarded native domain checks")
+if(PAL_SHELL_GENERATED_CLOCK AND NOT PAL_SHELL_NATIVE_DOMAIN)
+  message(FATAL_ERROR "PAL_SHELL_GENERATED_CLOCK requires PAL_SHELL_NATIVE_DOMAIN")
+endif()
 if(PAL_SHELL_NATIVE_DOMAIN)
   if(NOT EXISTS "${PAL_SHELL_JACQUARD_ROOT}/include/jacquard/machine.hpp")
     message(FATAL_ERROR "Supply PAL_SHELL_JACQUARD_ROOT at ${PAL_SHELL_JACQUARD_PIN}")
   endif()
   if(NOT EXISTS "${PAL_SHELL_LEASE_ROOT}/lease/lease.hpp")
     message(FATAL_ERROR "Supply PAL_SHELL_LEASE_ROOT at ${PAL_SHELL_LEASE_PIN}")
+  endif()
+  if(PAL_SHELL_GENERATED_CLOCK)
+    # Engine still has legacy exception/CPython boundaries; the pure domain
+    # driver separately proves the same reducer builds with exceptions off.
+    target_include_directories(pal-shell-engine PRIVATE "${PAL_SHELL_JACQUARD_ROOT}/include")
+    target_compile_definitions(pal-shell-engine PRIVATE PAL_SHELL_GENERATED_CLOCK=1)
   endif()
   add_library(pal-shell-domain INTERFACE)
   target_include_directories(pal-shell-domain INTERFACE

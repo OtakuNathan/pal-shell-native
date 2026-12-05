@@ -6,7 +6,7 @@ VARIABLES now, started, deadline, wake, generation, fired, duplicate, stale, lat
 
 vars == <<state, event, now, started, deadline, wake, generation, fired, duplicate, stale, late>>
 Running == state \in {"RunningWatched", "RunningUnwatched"}
-Watched == state \in {"RunningWatched", "StoppedWatched"}
+Watched == state \in {"Created", "RunningWatched", "StoppedWatched"}
 Available == Running /\ (deadline = 0 \/ now < deadline)
 Step(e) == Next /\ event' = e
 
