@@ -21,8 +21,9 @@
 #include <atomic>
 #include <cerrno>
 #include <deque>
+#include <exception>
 #include <fcntl.h>
-#include <future>
+#include <latch>
 #ifdef _WIN32
 #include <filesystem>
 #endif
@@ -31,6 +32,7 @@
 #include <set>
 #include <signal.h>
 #include <stdexcept>
+#include <variant>
 #ifndef _WIN32
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -214,6 +216,19 @@ struct Engine::Impl {
   uv_loop_t loop{};
   UvExecutor* executor = nullptr;    // Constructed and closed on its owning loop thread.
   ff::lite_ptr<Blueprint> blueprint; // Immutable graph; executor belongs to this runtime.
+  // The public constructor is synchronous. This one-shot receipt belongs to
+  // the Engine (not a caller stack) and is published before work is admitted.
+  struct LoopInitFailure {
+    int code;
+  };
+  struct ExecutorInitFailure {
+    int code;
+  };
+  using StartupOutcome = std::variant<std::monostate, LoopInitFailure, ExecutorInitFailure, std::exception_ptr>;
+  struct StartupReceipt {
+    std::latch ready{1};
+    StartupOutcome outcome;
+  } startup;
   std::thread reactor;
 #ifndef NDEBUG
   std::thread::id reactor_identity;
@@ -246,38 +261,71 @@ struct Engine::Impl {
     return id;
   }
 
+  // Construct only after uv_loop_init succeeds. The executor's destructor
+  // requests asynchronous handle close; drain it even on startup failure
+  // before returning the error to the public constructor.
+  struct ReactorLoop final {
+    uv_loop_t* loop;
+    explicit ReactorLoop(uv_loop_t* initialized) noexcept : loop(initialized) {}
+    ReactorLoop(const ReactorLoop&) = delete;
+    ReactorLoop& operator=(const ReactorLoop&) = delete;
+    ~ReactorLoop() noexcept {
+      if(uv_loop_alive(loop)) uv_run(loop, UV_RUN_DEFAULT);
+      require_lifecycle_transition(uv_loop_close(loop) == 0);
+    }
+  };
+
+  void run_ready() noexcept {
+    startup.ready.count_down();
+    uv_run(&loop, UV_RUN_DEFAULT);
+    executor = nullptr;
+    require_lifecycle_transition(retired_sessions.empty());
+  }
+
+  StartupOutcome start_reactor() {
+#ifndef NDEBUG
+    reactor_identity = std::this_thread::get_id();
+#endif
+    if(int rc = uv_loop_init(&loop)) return LoopInitFailure{rc};
+    ReactorLoop loop_owner{&loop};
+    UvExecutor local(std::nothrow, &loop, executor_capacity);
+    if(local.error()) return ExecutorInitFailure{local.error()};
+    executor = &local;
+    auto bp = ff::make_blueprint<SessionJob>() | ff::via(executor) | ff::await<ProcessAwaitable>(executor) | ff::end();
+    blueprint = ff::make_lite_ptr<Blueprint>(std::move(bp));
+    // No fallible startup work after publication. Runtime invariant failures
+    // are not an alternate initialization result.
+    run_ready();
+    return std::monostate{};
+  }
+
+  void reactor_main() noexcept {
+    StartupOutcome outcome;
+    try {
+      outcome = start_reactor();
+    } catch(...) {
+      // FF allocation/library exception boundary only; UV status failures
+      // have their own typed results. All owned resources have unwound.
+      outcome = std::current_exception();
+    }
+    if(!std::holds_alternative<std::monostate>(outcome)) {
+      executor = nullptr;
+      startup.outcome = std::move(outcome);
+      startup.ready.count_down();
+    }
+  }
+
   explicit Impl(unsigned capacity, id_t first, id_t end, std::string directory)
       : completed_capacity(capacity), generation_id(first), end_id(end), output_dir(std::move(directory)) {
     if(capacity < 1 || capacity > 32) throw std::invalid_argument("completed capacity must be 1..32");
-    std::promise<void> ready;
-    auto started = ready.get_future();
-    reactor = std::thread([this, &ready] {
-      bool announced = false;
-      try {
-#ifndef NDEBUG
-        reactor_identity = std::this_thread::get_id();
-#endif
-        if(uv_loop_init(&loop)) throw std::runtime_error("uv_loop_init failed");
-        UvExecutor local(&loop, executor_capacity);
-        executor = &local;
-        auto bp = ff::make_blueprint<SessionJob>() | ff::via(executor) | ff::await<ProcessAwaitable>(executor) | ff::end();
-        blueprint = ff::make_lite_ptr<Blueprint>(std::move(bp));
-        announced = true;
-        ready.set_value();
-        uv_run(&loop, UV_RUN_DEFAULT);
-        executor = nullptr;
-        require_lifecycle_transition(retired_sessions.empty());
-        if(uv_loop_close(&loop)) std::terminate();
-      } catch(...) {
-        if(announced) std::terminate(); // Constructor no longer owns the promise.
-        ready.set_exception(std::current_exception());
-      }
-    });
-    try {
-      started.get();
-    } catch(...) {
+    reactor = std::thread([this] { reactor_main(); });
+    startup.ready.wait();
+    if(!std::holds_alternative<std::monostate>(startup.outcome)) {
       reactor.join();
-      throw;
+      // Existing public C++/CPython ABI is still exception-based.
+      if(std::holds_alternative<LoopInitFailure>(startup.outcome)) throw std::runtime_error("uv_loop_init failed");
+      if(auto failure = std::get_if<ExecutorInitFailure>(&startup.outcome)) throw std::runtime_error(uv_strerror(failure->code));
+      std::rethrow_exception(std::get<std::exception_ptr>(startup.outcome));
     }
   }
   ~Impl() { shutdown(); }

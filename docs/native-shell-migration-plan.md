@@ -402,3 +402,28 @@ Shell Service，不能替代现有 Remote v3 或 local engine。
   FF runtime graph；Common Service 实际生产 dispatch、Hub、
   Observation host owner 及 File Engine 尚未完成。没有改变工具面、
   wire、受保护授权或线上运行版本。
+
+### Engine 冷启动：一次性回执与资源归属
+
+- `runtime.cpp` 移除启动用 `std::promise/std::future`；不再捕获
+  构造器栈上的 promise。一次性回执属于 Engine 自身，`std::latch`
+  只在原有同步构造边界等待，不进入 reactor 热路径。
+- Loop init / executor init 的错误以两种 typed outcome 保留原始
+  libuv code，原有 C++/CPython API 边界翻译为兼容错误。FF allocator
+  等第三方抛出异常仍是显式的迁移债务；不会把运行期不变量失败当作
+  可继续启动的结果。
+- 成功初始化的 UV loop 有独立 scoped owner。FF executor 析构先要求
+  关闭自身 handle，启动任一步失败时也必须 drain close callback，再
+  完成 `uv_loop_close`，然后才向同步构造者交付失败并 join reactor。
+- Linux linker fixture 不执行命令、不引入生产 fault hook，注入
+  loop init 失败、executor init 失败、executor handle 已成功注册后
+  blueprint allocator 失败；三条错误均到达调用者，所有成功初始化
+  的 loop 都恰好关闭一次。另验证 32 次正常构造/关闭及重复 close。
+- CTest 27/27（含此前 TLC）、worker 143 passed / 1 skipped，
+  host 267 passed / 1 skipped，legacy profile 3/3；ASan/UBSan
+  启动/Session join fixture 2/2。
+  新 Release startup fixture Valgrind 退出时 0 bytes、0 errors。
+  fault fixture 仅 Linux 实测，未声明其他平台通过。
+- 此批只处理 cold startup；原 ingress mutex、local Reply writer、
+  运行期异常以及业务 FF graph 仍需后续独立处理。没有更改命令、
+  权限、工具 schema、remote protocol 或线上进程。
