@@ -7,8 +7,6 @@ import asyncio
 from dataclasses import dataclass
 import itertools
 import os
-import sys
-import time
 from pathlib import Path
 import tempfile
 import weakref
@@ -219,7 +217,7 @@ class ShellRouter(ShellRuntime):
                 raise RemoteFailure('invalid_target', 'Remote port does not support alias resolution')
         result = await self._run_resolved(cmd, target=target, sudo=sudo, delivery_context=delivery_context,
                                           target_route=resolved, **kwargs)
-        return {**result, 'target_name': name if target == 0 or name != 'local' else str(target)}
+        return {**result, 'target_name': result.get('target_name', name if target == 0 or name != 'local' else str(target))}
 
     async def _run_resolved(self, cmd, *, target=0, sudo=False, delivery_context=None, target_route=None, **kwargs):
         if type(target) is not int or target < 0:
@@ -233,7 +231,7 @@ class ShellRouter(ShellRuntime):
             raise ShellRejected('stdin_pty_conflict: stdin requires tty=false')
         if target == 0:
             if sudo:
-                return await self.local_privileged(cmd, **kwargs)
+                return await self.local_privileged(cmd, delivery_context=delivery_context, **kwargs)
             return {**await super().run(cmd, **kwargs), 'target': 0}
         if sudo:
             if kwargs.get('tty'):
@@ -309,33 +307,33 @@ class ShellRouter(ShellRuntime):
             raise RemoteFailure('stdin_unsupported',
                 'Update this worker and, for sudo, its protected helper to support stdin')
 
-    async def local_privileged(self, cmd, **kwargs):
-        if not sys.platform.startswith('linux'):
-            raise ShellRejected('sudo_unsupported: local privilege approval currently requires Linux')
+    async def local_privileged(self, cmd, *, delivery_context=None, **kwargs):
+        """Reuse the worker's existing privilege admission, never execute direct sudo."""
         if kwargs.get('tty'):
             raise ShellRejected('privilege_pty_unsupported: an approved command cannot open a privileged PTY')
         self._check_stdin(kwargs.get('stdin'))
         if self._closed or self._closing is not None or self.owner.closed:
             raise ShellRejected('shell runtime is closed')
-        cwd = os.path.abspath(os.path.expanduser(kwargs.get('cwd') or os.getcwd()))
-        args = {'action': 'sudo', 'cmd': cmd, 'cwd': cwd}
-        if kwargs.get('stdin') is not None:
-            args['stdin'] = kwargs['stdin']
-        approval = {'operation_id': uuid4().hex, 'worker_id': 'local host',
-                    'runtime_epoch': self.epoch, 'expires_at': time.time() + 600}
-        task = asyncio.current_task()
-        # Include approval waiting in turn interruption and runtime close.
-        self._foreground[task] = kwargs.get('turn_id', '')
+        port = self._port()
         try:
-            await self.owner.approvals.request(kwargs.get('turn_id', ''), 0, args, approval)
-            if time.time() >= approval['expires_at']:
-                raise RemoteFailure('approval_expired', 'Approval expired before execution')
-            # Approval is not a sudo password. Do not open an authentication PTY
-            # or capture a password; the OS may still deny noninteractive sudo.
-            options = {**kwargs, 'cwd': cwd, '_approval': approval['operation_id']}
-            return {**await super().run(cmd, **options), 'target': 0}
-        finally:
-            self._foreground.pop(task, None)
+            route = await port.call('resolve_local_privilege', {})
+        except asyncio.CancelledError:
+            self._release_unsubmitted_input(delivery_context)
+            raise
+        if port is not self.owner.remote_port:
+            raise RemoteFailure('backend_unavailable', 'Local privilege worker generation changed')
+        cwd = os.path.abspath(os.path.expanduser(kwargs.get('cwd') or os.getcwd()))
+        result = await self.privileged(route['target'], 'sudo', cmd=cmd,
+            delivery_context=delivery_context, target_route=route, local_privilege=True,
+            **{**kwargs, 'cwd': cwd})
+        # The actual worker target owns all session/output/recovery receipts.
+        # Never relabel its remote ticket as a direct local engine session.
+        return {**result, 'target_name': route['target_name']}
+
+    def _release_unsubmitted_input(self, context):
+        lease = (context or {}).get('input_lease_id')
+        if lease:
+            self.owner.release_input_lease(lease)
 
     def _capture_context(self, ticket, cmd, tty, context=None):
         core = self.owner.core
@@ -345,9 +343,13 @@ class ShellRouter(ShellRuntime):
             'budget': None, 'cmd': cmd, 'tty': tty, 'target': ticket.target, 'committed': False, **(context or {}),
         }
 
-    async def privileged(self, target, action, *, cmd='', delivery_context=None, target_route=None, **kwargs):
+    async def privileged(self, target, action, *, cmd='', delivery_context=None, target_route=None, local_privilege=False, **kwargs):
         port = self._port()
-        await self.sync_target(target)
+        try:
+            await self.sync_target(target)
+        except asyncio.CancelledError:
+            self._release_unsubmitted_input(delivery_context)
+            raise
         ticket = Ticket(target, '', uuid4().hex, kwargs.get('turn_id', ''), kind=action if action == 'shutdown' else 'execution')
         if target_route:
             ticket.binding, ticket.target_name = target_route['binding'], target_route['target_name']
@@ -360,6 +362,13 @@ class ShellRouter(ShellRuntime):
         try:
             metadata = await self._rpc(ticket, 'metadata', {'refresh': True} if kwargs.get('stdin') is not None else {})
             ticket.epoch = metadata['runtime_epoch']
+            if local_privilege:
+                identity = await port.call('identity', {})
+                if (not identity.get('machine_identity') or
+                        metadata.get('machine_identity') != identity['machine_identity'] or
+                        not target_route or metadata.get('worker_id') != target_route.get('worker_id') or
+                        port is not self.owner.remote_port):
+                    raise RemoteFailure('privilege_target_mismatch', 'Configured local privilege worker is not the authenticated same-machine target')
             self._require_privilege_gate(metadata)
             self._require_stdin(metadata, kwargs.get('stdin'), privileged=True)
             args = {'action': action, 'target': target}
@@ -408,6 +417,7 @@ class ShellRouter(ShellRuntime):
                 await asyncio.shield(self.cancel_prepared(ticket))
                 self.operations.pop(ticket.operation_id, None)
                 self.operation_context.pop(ticket.operation_id, None)
+                self._release_unsubmitted_input(delivery_context)
             raise
         except Exception as exc:
             if not submitted:

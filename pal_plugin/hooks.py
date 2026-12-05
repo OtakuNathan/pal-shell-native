@@ -8,6 +8,8 @@ import sys
 def verify(context):
     try:
         from pal.core.runtime import PalCore
+        from pal.core.native_host import NativeCoreHost, NativeCoreControlRuntime
+        from pal.core.control_runtime import CoreControlRuntime
         from pal.execution.runtime import ExecutionRuntime
         from pal.execution.session_state import FileDeliveryManifest
         from pal.execution.tool_facade import ToolGuidance
@@ -17,8 +19,12 @@ def verify(context):
 
         if not callable(diagnostic_text) or not callable(exception_diagnostic) or not SHELL_EVIDENCE_CAPABILITIES:
             raise RuntimeError("Pal lacks diagnostics or Bunshin shell verification")
-        if not callable(PalCore.start_background_turn):
-            raise RuntimeError("Pal lacks background-turn admission")
+        if not all(callable(getattr(host, "active_turn_context", None)) for host in (PalCore, NativeCoreHost)):
+            raise RuntimeError("Pal lacks resident active context")
+        if not all(callable(getattr(control, member, None))
+                   for control in (CoreControlRuntime, NativeCoreControlRuntime)
+                   for member in ("can_start_background_turn", "offer_background_observation", "deliver")):
+            raise RuntimeError("Pal lacks resident observation or approval admission")
         if "search_enum_fields" not in ToolGuidance.model_fields:
             raise RuntimeError("Pal lacks enum-field tool discovery support")
         if "remote" not in FileDeliveryManifest.__dataclass_fields__ or not callable(ExecutionRuntime.unbind_result_history):

@@ -1,3 +1,26 @@
+## 0.9.1 — Native resident compatibility and shared privilege path
+
+- The package acceptance hook checks current resident control/observation
+  contracts, including NativeCoreHost. The isolated host integration test
+  installs the actual package, mounts it into the Native resident, and tests
+  ordinary local execution, background session reads, and unconfigured
+  local privilege refusal without using OS sudo or a live model.
+- A local privileged request now uses the existing worker's protected
+  authorization/management path, selected only through an explicitly
+  configured same-machine Unix-socket target. Missing or mismatched identity
+  refuses before approval. The direct local engine no longer accepts a
+  privileged request, even at its private wire boundary.
+- The actual worker owns session, output and unknown-submission receipts.
+  Cancellation before signed submission releases the input lease; cancellation
+  after submission preserves it until reconciliation. There is no silent
+  fallback to another backend or direct sudo.
+- Ordinary local execution stays C++ and remote protocol 3 / native API 2
+  remain unchanged. No automatic enrollment, root helper installation or
+  OS privilege-policy modification is part of the package update.
+- Validated locally against Pal Native ABI 79 / IR 21, main at f9482c97.
+  The public CI pin can be advanced only after the matching host revision
+  is published; the current local validation does not push either repository.
+
 ## 0.9.0
 
 - The remote plugin package bundles a C++ local worker and the Python Hub's

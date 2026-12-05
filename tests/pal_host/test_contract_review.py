@@ -68,7 +68,7 @@ class ContractReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('still running in the background', terminal.llm_text)
 
     async def test_nonzero_exit_is_explained_in_description_and_model_result(self):
-        description = await self.tool('read_tool', {'name': 'run_shell'})
+        description = await self.tool('man_tool', {'name': 'run_shell'})
         self.assertIn('kind=complete means a shell result was returned', description.llm_text)
         self.assertIn('rg/grep exit 1 means no matches', description.llm_text)
         result = await self.tool('run_shell', {'cmd': 'printf command-output; printf cause >&2; exit 7'})

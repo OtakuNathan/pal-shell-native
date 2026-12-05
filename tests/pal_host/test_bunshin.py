@@ -336,7 +336,7 @@ class BunshinNativeTests(unittest.IsolatedAsyncioTestCase):
         lease = repository.leases.claim_lease("verify", "role", ttl_seconds=60)
         workspace = {"runtime_root": str(self.root), "repo_path": str(self.root), "invocation_id": "role",
             "review_scratch_dir": str(self.root / "scratch"), "artifact_dir": str(self.root / "artifacts"),
-            "artifact_stage_dir": str(self.root / "stage"), "bunshin_v2": {
+            "artifact_stage_dir": str(self.root / "stage"), "bunshin": {
                 "workflow_id": "wf", "invocation_id": "role", "lease_resource_key": "verify",
                 "fencing_token": lease.fencing_token, "role": "verifier", "mode": "module",
                 "authoring_input_fingerprint": "input", "authoring_contract_version": AUTHORING_CONTRACT_VERSION}}

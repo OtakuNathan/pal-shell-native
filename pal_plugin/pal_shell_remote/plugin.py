@@ -23,12 +23,15 @@ class RemoteHubClient:
     def start(self):
         config = self.runtime_root / 'config' / 'remote.toml'
         try:
-            targets = tomllib.loads(config.read_text()).get('targets', [])
+            config_data = tomllib.loads(config.read_text())
         except FileNotFoundError:
-            targets = []
+            config_data = {}
+        targets = config_data.get('targets', [])
         if not isinstance(targets, list):
             raise ValueError('remote.toml targets must be an array of tables')
         if not targets:
+            if config_data.get('local_privilege_target') is not None:
+                raise ValueError('local_privilege_target requires an explicit configured worker')
             # Default-enabled local-only installations need no RPC package or sidecar.
             self.port = HubPort(None)
             return self._attach()

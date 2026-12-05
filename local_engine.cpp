@@ -9,7 +9,6 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
-#include <set>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <thread>
@@ -101,19 +100,9 @@ LocalEvent project(const Event& event) {
             event.returncode, event.signal, event.has_returncode, event.tty, event.truncated};
 }
 
-std::string shell_quote(const std::string& input) {
-    std::string output = "'";
-    for (char c : input) {
-        if (c == '\'') output += "'\\''";
-        else output += c;
-    }
-    return output + "'";
-}
-
 class Controller {
 public:
-    Controller(Engine& engine, bool role, std::string epoch)
-        : engine_(engine), role_(role), epoch_(std::move(epoch)) {}
+    explicit Controller(Engine& engine) : engine_(engine) {}
     std::string submit(LocalCommand c) {
         const auto& op = c.operation;
         const auto q = c.request;
@@ -122,18 +111,9 @@ public:
         last_request_ = q;
         try {
             if (op == "run") {
-                if (c.authorized) {
-#if defined(__linux__)
-                    if (role_ || c.tty || c.epoch != epoch_ || c.approval.empty() ||
-                        approvals_.size() >= 65536 || !approvals_.insert(c.approval).second)
-                        return "invalid or retired local approval";
-                    auto command = "exec /usr/bin/sudo -n -- /bin/sh -c " + shell_quote(c.text);
-                    if (c.has_stdin) engine_.run_authorized_with_stdin(q, "/bin/sh", command, c.cwd, false, c.wait, c.timeout, 0, c.stdin);
-                    else engine_.run_authorized(q, "/bin/sh", command, c.cwd, false, c.wait, c.timeout, 0);
-#else
-                    return "local sudo requires Linux";
-#endif
-                } else if (c.has_stdin)
+                if (c.authorized)
+                    return "local privileged execution must use the configured authenticated worker";
+                if (c.has_stdin)
                     engine_.run_with_stdin(q, c.shell, c.text, c.cwd, c.tty, c.wait, c.timeout, 0, c.stdin);
                 else engine_.run(q, c.shell, c.text, c.cwd, c.tty, c.wait, c.timeout, 0);
             } else if (op == "read") engine_.read(q, s, c.wait);
@@ -157,10 +137,7 @@ public:
     }
 private:
     Engine& engine_;
-    bool role_;
-    std::string epoch_;
     EngineID last_request_ = 0;
-    std::set<std::string> approvals_;
 };
 }
 
@@ -180,7 +157,7 @@ int main(int argc, char** argv) {
         std::signal(SIGPIPE, SIG_IGN);
         Replies replies(fd);
         Engine engine(capacity, first, end, output);
-        Controller controller(engine, scope == "role", epoch);
+        Controller controller(engine);
         engine.bind([&](const Event& event) {
             try {
                 w::bytes body;

@@ -47,7 +47,7 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("manage_shell_session", generation.indirect_aliases)
         description = generation.record_for_alias("prototype_run_shell").compiled_description
         self.assertIn('`manage_shell_session` (indirect)', description)
-        schema = await self.tool("read_tool", name="manage_shell_session")
+        schema = await self.tool("man_tool", name="manage_shell_session")
         self.assertTrue(schema.ok, schema.text)
         self.assertIn("terminate", str(schema.structured))
         direct = await self.tool("manage_shell_session", session_id=1)
@@ -214,7 +214,12 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
                          binding=binding)
         direct = dict(generation.direct_aliases); direct.pop("run_shell")
         indirect = dict(generation.indirect_aliases); indirect["run_shell"] = record
-        projected = replace(generation, direct_aliases=direct, indirect_aliases=indirect)
+        specs = dict(generation.provider_specs); specs.pop("run_shell", None)
+        dispatch = generation.dispatch_factory(generation.generation_id, direct, indirect,
+                                               generation.canonical_bindings.actions, specs)
+        projected = replace(generation, direct_aliases=direct, indirect_aliases=indirect,
+                            provider_specs=specs, dispatch=dispatch,
+                            canonical_bindings=replace(generation.canonical_bindings, dispatch=dispatch))
         self.runtime._registry_generation = projected
         await self.host.shell.run("sleep 60", wait_ms=0)
         result = await self.tool("call_tool", name="run_shell", args={"cmd": "true"})

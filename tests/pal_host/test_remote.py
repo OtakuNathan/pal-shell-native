@@ -686,7 +686,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         from pal.shared import RuntimeStatus
         import pal_shell_remote
         saved_modules = {name: module for name, module in sys.modules.items() if name.startswith(('pal_shell_native', 'pal_shell_remote', 'pal_shell_contracts'))}
-        source = Path(pal_shell_remote.__file__).resolve().parent.parent
+        source = Path(__file__).resolve().parents[2] / "pal_plugin"
         artifact = build_test_package(source, self.path)
         result = PackageService(self.path).install(artifact)
         self.assertEqual(result['status'], 'ready')
@@ -725,7 +725,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
                 record = self.runtime.registry_generation.record_for_alias(f'{action}_shell_session')
                 self.assertIsNotNone(record)
                 self.assertEqual(record.canonical_path, f'op_exec_session_{action}')
-            installed_contract = await self.tool('read_tool', name='read_shell_session')
+            installed_contract = await self.tool('man_tool', name='read_shell_session')
             self.assertTrue(installed_contract.ok, installed_contract.text)
             self.assertIn('output_ref', installed_contract.text)
             reply = await self.tool('run_shell', cmd='printf installed-palpkg', target=1)
@@ -1238,9 +1238,16 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         original = self.core._execute_turn_effect_async
         async def model(continuation, effect):
             if isinstance(effect, LLMPreflightEffect):
+                self.core.turn_executor._begin_l1_turn(continuation, effect.assembly_context)
                 return EffectResult(status='ok', payload=LLMPreflightAdvice(status='ready'))
             if isinstance(effect, LLMRequestEffect):
-                model_calls.append(effect.assembly_context.event.payload)
+                self.runtime.prepare_prompt_context(self.memory, continuation,
+                    context_view=self.memory.l1_context_view(continuation.turn_id))
+                opening = effect.assembly_context.event.payload
+                identity = getattr(opening, "metadata", {}).get("observation_id")
+                if identity:
+                    opening = self.memory.l1_store.turns.message(continuation.turn_id, identity)
+                model_calls.append(opening)
                 return EffectResult(status='ok', payload=generation_result_from_values(text='completed'))
             if isinstance(effect, MailboxReplyEffect):
                 replies.append(continuation.delivery_binding)

@@ -106,8 +106,7 @@ REMOTE_RUN_GUIDANCE = RUN_GUIDANCE.model_copy(update={
         "SSH success alone is neither remote enrollment nor permission to install a worker or edit target configuration. "
     ) + RUN_GUIDANCE.use_when + (
         " Use sudo=true and tty=false for one privileged command, with cmd containing the command itself without a sudo prefix. "
-        "Every privileged command requires approval from the originating authenticated user. Local Linux uses noninteractive system sudo, "
-        "which may still deny access when OS authentication is unavailable. Remote Linux supports fixed APT actions by default; "
+        "Every privileged command requires approval from the originating authenticated user. Local privilege requires the configured same-machine authenticated worker; missing configuration is a refusal. Linux supports fixed APT actions by default; "
         "general commands (including pacman) require shell_command enabled in both the worker and protected helper policy. "
         "Ordinary Linux execution blocks setuid/file-capability elevation, including sudo inside scripts or PTYs; it never retries with privilege. "
         "Inspect list_targets for configured management support."

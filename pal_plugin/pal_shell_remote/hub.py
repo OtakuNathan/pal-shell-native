@@ -16,7 +16,7 @@ from .slot import RemoteSlot
 
 
 class RemoteHub:
-    def __init__(self, targets, *, cache_directory=None):
+    def __init__(self, targets, *, cache_directory=None, local_privilege_target=None):
         from pal_shell_worker.transport import Executor
         targets = list(targets)
         self.slots = {}
@@ -25,6 +25,14 @@ class RemoteHub:
         shortcuts = [t.shortcut for t in targets if t.shortcut]
         if len(shortcuts) != len(set(shortcuts)):
             raise ValueError('Target shortcuts must be unique')
+        self.local_privilege_target = None
+        if local_privilege_target is not None:
+            if type(local_privilege_target) is not int or local_privilege_target <= 0:
+                raise ValueError('local_privilege_target must be a positive configured target ID')
+            selected = next((t for t in targets if t.target == local_privilege_target), None)
+            if selected is None or selected.ssh_host or selected.worker_port or not Path(selected.socket_path).is_absolute():
+                raise ValueError('local_privilege_target requires an explicit direct local Unix socket worker')
+            self.local_privilege_target = selected.target
         self.executor = Executor() if targets else None
         from .capability_cache import CapabilityCache
         cache = CapabilityCache(Path(cache_directory)) if cache_directory is not None else None
@@ -40,6 +48,10 @@ class RemoteHub:
             elif method == 'identity':
                 from pal_shell_worker.metadata import machine_identity
                 result = {'machine_identity': machine_identity()}
+            elif method == 'resolve_local_privilege':
+                if self.local_privilege_target is None:
+                    raise RemoteError('privilege_unconfigured', 'Local privilege requires a configured same-machine worker')
+                result = resolve_target([slot.config for slot in self.slots.values()], self.local_privilege_target)
             elif method == 'resolve':
                 result = resolve_target([slot.config for slot in self.slots.values()], params.get('target'))
             elif method == 'list':
@@ -108,8 +120,10 @@ async def serve(config, directory):
         import _pal_shell_rpc
         if not Path(_pal_shell_rpc.__file__).resolve().is_relative_to(Path(dependency).resolve()):
             raise RuntimeError("Hub loaded RPC from outside its plugin generation")
-    targets = [Target(**item) for item in tomllib.loads(config.read_text()).get('targets', [])]
-    hub = RemoteHub(targets, cache_directory=config.parent.parent / 'data' / 'remote-capabilities')
+    config_data = tomllib.loads(config.read_text())
+    targets = [Target(**item) for item in config_data.get('targets', [])]
+    hub = RemoteHub(targets, cache_directory=config.parent.parent / 'data' / 'remote-capabilities',
+                    local_privilege_target=config_data.get('local_privilege_target'))
     endpoint = SidecarEndpoint(directory, 'remote', runtime_dir_override=directory)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

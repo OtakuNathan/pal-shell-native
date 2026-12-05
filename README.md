@@ -90,11 +90,11 @@ package checksum. Download the separate worker bundle when setting up a remote
 machine. The worker wheel is also available for development and worker hosts
 that run directly from a Python environment. [Release assets](https://github.com/OtakuNathan/pal-shell-native/releases)
 
-Install `plugin-remote-0.9.0.palpkg` using Pal's package installation flow. For
+Install `plugin-remote-0.9.1.palpkg` using Pal's package installation flow. For
 offline preparation:
 
 ```sh
-pal package install /absolute/path/to/plugin-remote-0.9.0.palpkg --runtime-root <runtime-root>
+pal package install /absolute/path/to/plugin-remote-0.9.1.palpkg --runtime-root <runtime-root>
 ```
 
 The package retains the `remote` plugin ID for upgrades from 0.4.0. Its entrypoint
@@ -270,11 +270,12 @@ remains unsupported for sudo/power. The wizard neither activates services nor
 claims E2E. Verify approved `id` when general Linux commands are enabled, or
 `apt update` under the default APT policy (approved `id` on Mac), separately.
 
-Local Linux also supports `run_shell(target=0, sudo=True, cmd="id")`, using the
-same authenticated Approve once / Reject interaction. Commands must use
-`tty=false` and omit the sudo prefix. Local execution uses system `sudo -n`;
-approval does not supply an OS password or override sudoers. If OS authorization
-is unavailable, the command reports the sudo failure without a password prompt.
+Local privilege uses the same protected worker admission and helper as
+remote privilege. Ordinary target 0 execution remains the standalone native
+engine. A configured same-machine Unix-socket worker must be selected
+explicitly for local privilege; the worker's actual target ID remains in
+all receipts. Neither a direct sudo fallback nor a password prompt exists.
+Missing authorization or worker configuration is an explicit refusal.
 
 Approval details separate the exact command/script into a shell code block and
 standard input into its own code block. The target, runtime and directory remain
@@ -317,7 +318,7 @@ active sessions and retained outputs; building/installing files does not reload 
 
 `pal_plugin/` owns the Native execution implementation, tools, session lifecycle
 adapter, Bunshin driver, remote Hub, target Slots, setup skill and manifest.
-It ships as `plugin-remote-0.9.0.palpkg`, with a standalone engine per platform
+It ships as `plugin-remote-0.9.1.palpkg`, with a standalone engine per platform
 and separate Hub RPC dependencies per supported Python ABI. The remote worker
 bundles still use protocol v3.
 
@@ -328,7 +329,7 @@ python packaging/build_palpkg.py --output dist wheelhouse/*.whl
 ```
 
 Use `--complete` when assembling a release with every supported platform and
-Python ABI. Use `pal package install dist/plugin-remote-0.9.0.palpkg --runtime-root <runtime-root>`
+Python ABI. Use `pal package install dist/plugin-remote-0.9.1.palpkg --runtime-root <runtime-root>`
 for offline preparation, or the running host's authorized package installation
 flow. Verify the installation's activation status. If it only prepared files,
 `manage_plugin(name="remote", operation="reload")` replaces the running generation

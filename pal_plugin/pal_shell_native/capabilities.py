@@ -21,7 +21,7 @@ from .guidance import REMOTE_RUN_GUIDANCE, RESIDENT_SESSION_GUIDANCE
 
 class NativeRunInput(RunInput):
     target: ExecutionTarget = Field(default=0, description=TARGET_DESCRIPTION)
-    sudo: bool = Field(default=False, description="Request one privileged command with human approval; requires tty=false. Put the command itself in cmd, without a sudo prefix. Local Linux uses noninteractive system sudo; remote Linux requires the action enabled in its signed helper policy.")
+    sudo: bool = Field(default=False, description="Request one privileged command with human approval; requires tty=false. Put the command itself in cmd, without a sudo prefix. Local privilege requires the configured same-machine authenticated worker. Linux privileged commands require the action enabled in the protected helper policy.")
 
 
 class RemoteStartInput(StrictToolModel):
@@ -190,8 +190,10 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
         except BaseException as exc:
             from .adapter import ShellRejected
             if (isinstance(exc, ShellRejected) or getattr(exc, "effect", "") == "not_started"
-                or isinstance(exc, asyncio.CancelledError) and not call.args.get("target", 0)):
-                # The local adapter reaps a cancelled submission before raising.
+                or isinstance(exc, asyncio.CancelledError) and not call.args.get("target", 0)
+                   and not call.args.get("sudo", False)):
+                # Only the direct local adapter reaps a cancelled submission before raising.
+                # Target 0 privilege uses a worker ticket and may already have committed.
                 owner.release_input_lease(lease_id)
             # Unknown remote outcomes retain their input lease until reconciliation
             # or owner shutdown; a transport failure does not prove execution ended.

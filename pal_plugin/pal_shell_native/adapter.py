@@ -121,6 +121,8 @@ class ShellRuntime:
                   wait_ms: int | None = None, timeout_ms: int | None = None,
                   shell: str = "/bin/bash", turn_id: str = "", retain_output: bool = False, load_output: bool = True,
                   _approval: str | None = None) -> dict:
+        if _approval is not None:
+            raise ShellRejected("local privileged execution must use the configured authenticated worker")
         if not load_output and not retain_output:
             raise ValueError("file handoff requires retained output")
         self._check_stdin(stdin, tty)
@@ -131,7 +133,7 @@ class ShellRuntime:
             result = await self._request(
                 "run", shell, cmd, os.path.expanduser(cwd), tty,
                 (1000 if tty else 300000) if wait_ms is None else wait_ms,
-                0 if timeout_ms is None else timeout_ms, stdin, turn=turn_id, approval=_approval,
+                0 if timeout_ms is None else timeout_ms, stdin, turn=turn_id,
             )
             if load_output:
                 result = await self.materialize(result)

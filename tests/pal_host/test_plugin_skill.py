@@ -87,8 +87,11 @@ class NativeSkillTests(unittest.TestCase):
         from unittest.mock import patch
         from pal_shell_native.plugin import NativeExtension
         verify = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'pal_plugin/hooks.py'))['verify']
-        with patch.object(PalCore, 'start_background_turn', None):
-            self.assertFalse(verify(None)['ok'])
+        from pal.core.native_host import NativeCoreControlRuntime
+        from pal.core.control_runtime import CoreControlRuntime
+        for control in (CoreControlRuntime, NativeCoreControlRuntime):
+            with self.subTest(control=control), patch.object(control, 'offer_background_observation', None):
+                self.assertFalse(verify(None)['ok'])
 
     def test_package_verification_rejects_host_without_enum_field_discovery(self):
         import runpy

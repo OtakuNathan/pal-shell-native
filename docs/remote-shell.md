@@ -198,14 +198,14 @@ file-output behavior. The model's display budget is separate from these limits.
 ## Configuration and offline installation
 
 Install matching versions of Pal and the independently built native package on
-Pal's machine, then install the companion `plugin-remote-0.9.0.palpkg` into its
+Pal's machine, then install the companion `plugin-remote-0.9.1.palpkg` into its
 runtime. Hub/Slot and the plugin manifest are maintained in the native repository,
 not shipped inside Pal or the remote worker binary. Build and install with the
 existing package manager:
 
 ```sh
 python ../pal-shell-native/packaging/build_palpkg.py --output ../pal-shell-native/dist ../pal-shell-native/wheelhouse/*.whl
-pal package install ../pal-shell-native/dist/plugin-remote-0.9.0.palpkg --runtime-root <runtime-root>
+pal package install ../pal-shell-native/dist/plugin-remote-0.9.1.palpkg --runtime-root <runtime-root>
 ```
 
 If upgrading a runtime that previously provisioned the built-in `remote`, perform
@@ -426,11 +426,18 @@ then runs `/bin/sh -c` with sanitized root environment and noninteractive stdin.
 Its existing process-group cleanup and timeout supervision still apply. Fixed APT
 forms without cwd retain their normalization and literal-package protections.
 
-Local Linux `sudo=True` uses the same authenticated approval interaction followed
-by `sudo -n -- /bin/sh -c`, with the exact approved script and directory. OS sudo
-authentication/sudoers are independent of Pal approval; an unavailable OS grant
-returns a command failure without prompting for a password. Local macOS privilege
-approval is currently unsupported. Every privileged call rejects `tty=true`.
+Local `sudo=True` now delegates to the same existing protected worker
+privilege admission as remote targets. Ordinary target 0 commands still use
+the standalone C++ engine. The optional `local_privilege_target` in the
+trusted remote configuration must name an explicitly configured positive
+target using a direct local Unix socket (not SSH forwarding). The worker's
+authenticated identity and machine identity must match the local host before
+any approval or execution preparation. The actual worker target owns the
+result and session receipts. No local configuration or helper installation
+is created automatically. An absent, mismatched, or unavailable worker
+fails closed, without direct sudo or a password prompt. The existing
+worker's administrator-owned policy and human single-use approval still
+apply; every privileged call rejects `tty=true`.
 
 Ordinary Linux child processes set `no_new_privs` before shell startup, inherited
 through nested shells, scripts and PTY commands. A textual sudo command with
