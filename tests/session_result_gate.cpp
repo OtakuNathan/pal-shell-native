@@ -8,15 +8,18 @@ using pal::shell::domain::SessionResultGate;
 int main() {
   using State = SessionResultGate::State;
   SessionResultGate ordinary;
+  CHECK(!ordinary.exit_seen() && !ordinary.settled() && !ordinary.flow_done() && !ordinary.finished());
   CHECK(!ordinary.publish());
   CHECK(!ordinary.settled_after_reap(true, true));
   CHECK(ordinary.observed_exit());
+  CHECK(ordinary.exit_seen() && !ordinary.settled());
   CHECK(!ordinary.settled_after_reap(true, false));
   CHECK(!ordinary.settled_after_reap(false, true));
   CHECK(ordinary.settled_after_reap(true, true));
   CHECK(ordinary.state() == State::ProcessSettled && !ordinary.publish());
   CHECK(ordinary.flow_completed());
   CHECK(ordinary.publish());
+  CHECK(ordinary.finished() && ordinary.settled() && ordinary.exit_seen() && ordinary.flow_done());
   CHECK(!ordinary.publish());
   SessionResultGate early_flow;
   CHECK(early_flow.flow_completed());
@@ -29,6 +32,7 @@ int main() {
   CHECK(!spawn_failure.publish());
   CHECK(spawn_failure.flow_completed());
   CHECK(spawn_failure.publish());
+  CHECK(spawn_failure.finished() && spawn_failure.settled() && spawn_failure.flow_done() && !spawn_failure.exit_seen());
   SessionResultGate failed_after_flow;
   CHECK(failed_after_flow.flow_completed());
   CHECK(failed_after_flow.settled_spawn_failure());

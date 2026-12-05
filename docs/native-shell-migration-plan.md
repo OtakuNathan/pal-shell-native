@@ -345,3 +345,31 @@ Shell Service，不能替代现有 Remote v3 或 local engine。
   Close/join、Host 管理和受保护 helper 不在公开远端方法组中。
 - CTest 23/23。当前只完成本阶段的编译/投影/离线检查；不能将这些
   声明当作已经迁移的实际服务，尚未完成 Phase 1 全部 gate。
+
+### 已验收的本地 Engine 生命周期迁移切片
+
+在实验 build profile 接入已经通过独立契约和形式化验证的本地
+`SessionResultGate`。Session 的 exit/settlement/flow/publication 不再由
+四个业务 bool 各自决定；spawn failure 的 provenance 与有进程的收尾路径
+保持不同。Legacy profile 仍为明确的编译时兼容构建。
+
+- 新 Jacquard `PhysicalJoin` 与 guarded TLC 模型将逻辑退役和 OS
+  handle close 分开；错误地在 outstanding pins 下允许 Join 的 mutant
+  得到预期反例。
+- 实际 Poll/Timer 不再持有 `shared_ptr<Session>`；它们保留 owner 与
+  unrecycled Session ID。成功注册 UV handle 才加 pin，close callback
+  才确认对应义务完成。Owner 将已退役而仍待关闭的 registry 节点
+  移到独立的退役区，最后一张 close receipt 到达才销毁。
+- FF ProcessAwaitable、Receiver 与进程 wait 线程也不再携带 Session
+  所有权；跨线程只传 owner 的稳定身份、ID 与必要的值。调用者的
+  Session 初始数据由 unique_ptr 转交 reactor。当前仍使用 owner 内部
+  的 shared registry/临时局部 pin，**并未完成 unique_ptr + Lease
+  的最终改造**；后续需重构它们及 legacy exception、startup/ingress
+  路径。没有改变进程权限、remote wire 或增加服务路由。
+- 直接 native Engine fixture 覆盖容量一连续 48 次启动/释放、后台
+  wait/watch/收尾及尚有 session 时关闭；最后检查 close ledger 清空。
+  Valgrind：1,444 alloc / 1,444 free、0 bytes at exit、0 memory errors
+  （子进程有 Valgrind 保留 fd 的 close 警告）；ASan/UBSan fixture
+  通过。TLC 和整个 CTest 26/26；worker 143 passed / 1 skipped、
+  host 267 passed / 1 skipped；pre-migration build CTest 3/3。
+  未声称全仓库 leak-free 或 macOS/ARM/Windows 验收。
