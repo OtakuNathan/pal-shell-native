@@ -324,3 +324,24 @@ Shell Service，不能替代现有 Remote v3 或 local engine。
   或允许 session 内存销毁**。生成关系与 guarded TLC safe/mutant 通过。
 - 本批 CTest 21/21；运行中的 Shell、工具/权限、v3 wire 未改变。
   新 contract 仍是离线开发接口；未替换实际 Owner。
+
+### Phase 1 第四批：旧 v3 元数据与普通方法清单
+
+- 在 staged domain 的独立测试目标固定 nlohmann_json 3.11.3；新增已解码
+  v3 observation 到同一 passive snapshot 的转换。不解析网络帧，不接
+  transport，不处理命令、实际输出访问或受保护授权。旧 v3 snapshot
+  的 opaque proof 保留在原所有者侧，不由新 converter 解释或生成。
+- v3 进程状态、事件/观察序号、两路输出计数、deadline/wake 语义、
+  null returncode 和不同类型的 output ID 明确区分。拒绝旧 epoch、
+  非整数序号、非布尔 flags 和不合法字段组合。
+- 54 组 fixture 直接调用现有 Worker._snapshot 形成旧数据形状，和
+  Python semantic_state 对拍；没有创建实际 worker、连接或执行命令。
+  加上原 LocalEvent codec roundtrip，两个适配投影共享同一纯领域类型。
+- 单一 `shell_service.def` 扩至 15 个普通方法的**声明**，含既有
+  session controls 及普通进程请求形状。所有方法生成一致的 Portal
+  import/export/typed descriptor，检查方法 ID 唯一性；不注册新的
+  执行路由。Query 的 Pending、Failure、Snapshot、Control receipt
+  独立分支。Backend 自身原有授权、能力和资源限制始终是额外条件。
+  Close/join、Host 管理和受保护 helper 不在公开远端方法组中。
+- CTest 23/23。当前只完成本阶段的编译/投影/离线检查；不能将这些
+  声明当作已经迁移的实际服务，尚未完成 Phase 1 全部 gate。

@@ -22,6 +22,50 @@ struct OutputWire {
   w::option<std::uint64_t> local{};
   w::option<std::string> remote{};
 };
+// Ordinary process intent, not an authorization grant. These are staged
+// schema declarations only; no dispatch backend or privilege field exists.
+struct SubmitWire {
+  OperationWire identity;
+  std::string command;
+  std::string cwd;
+  w::option<std::string> stdin_text{};
+  bool tty = false;
+  std::uint32_t wait_ms = 0;
+  w::option<std::uint32_t> timeout_ms{};
+};
+struct SessionControlWire {
+  OperationWire operation;
+  SessionWire session;
+};
+struct WatchWire {
+  SessionControlWire identity;
+  std::uint32_t wait_ms = 0;
+  std::uint32_t extend_ms = 0;
+};
+struct ExtendWire {
+  SessionControlWire identity;
+  std::uint32_t extend_ms = 0;
+};
+struct ResizeWire {
+  SessionControlWire identity;
+  std::uint16_t rows = 0;
+  std::uint16_t columns = 0;
+};
+struct InputWire {
+  SessionControlWire identity;
+  std::string text;
+};
+struct ReadOutputWire {
+  OutputWire identity;
+  std::uint8_t stream = 0;
+  std::uint64_t offset = 0;
+  std::uint32_t max_bytes = 0;
+};
+struct OutputChunkWire {
+  std::uint64_t offset = 0;
+  std::string bytes;
+  bool eof = false;
+};
 struct SnapshotWire {
   SessionWire identity;
   std::uint64_t sequence = 0;
@@ -54,11 +98,29 @@ struct ReceiptWire {
 // A foreground terminal result does not have to expose a live session.
 // A pending operation has no process result yet.
 enum class QueryState : std::uint8_t { pending, complete, failed };
+enum class ControlReceiptKind : std::uint8_t {
+  input_accepted,
+  released,
+  output_released,
+  acknowledged,
+  wait_cancelled,
+  cancel_requested,
+  write_acquired,
+  write_released
+};
+struct ControlReceiptWire {
+  std::uint8_t kind = 0;
+};
+struct OutputReadReplyWire {
+  w::option<OutputChunkWire> chunk{};
+  w::option<FailureWire> failure{};
+};
 struct QueryWire {
   OperationWire identity;
   std::uint8_t state = 0;
   w::option<SnapshotWire> snapshot{};
   w::option<FailureWire> failure{};
+  w::option<ControlReceiptWire> control{};
 };
 
 struct ReadSessionWire {
@@ -89,6 +151,29 @@ inline std::optional<SessionIdentity> decode_identity(SessionWire input) noexcep
   if(!epoch || input.session == 0) return std::nullopt;
   return SessionIdentity{std::move(*epoch), SessionId{input.session}};
 }
+// Pure shape/admission facts only. Passing these checks does not authorize
+// the underlying operation. Each existing backend still applies its own
+// tighter limits and its existing policy before any effect.
+inline bool valid_operation_identity(OperationWire input) noexcept {
+  return bool(WorkerEpoch::parse(std::move(input.epoch))) && bool(OperationId::parse(std::move(input.operation)));
+}
+inline bool valid_control_identity(SessionControlWire input) noexcept {
+  return input.operation.epoch == input.session.epoch && valid_operation_identity(std::move(input.operation)) &&
+         bool(decode_identity(std::move(input.session)));
+}
+inline bool valid_submission_shape(SubmitWire input) noexcept {
+  return valid_operation_identity(std::move(input.identity)) && !input.command.empty() && input.command.size() <= 262144 &&
+         input.command.find('\0') == std::string::npos && input.cwd.size() <= 65536 && input.cwd.find('\0') == std::string::npos &&
+         (!input.stdin_text.present || (!input.tty && input.stdin_text.value.size() <= 1048576)) && input.wait_ms <= 300000 &&
+         (!input.timeout_ms.present || (input.timeout_ms.value > 0 && input.timeout_ms.value <= 2147483647));
+}
+inline bool valid_watch_shape(WatchWire value) noexcept {
+  return valid_control_identity(std::move(value.identity)) && value.wait_ms > 0 && value.wait_ms <= 300000 && value.extend_ms <= 2147483647;
+}
+inline bool valid_extend_shape(ExtendWire value) noexcept {
+  return valid_control_identity(std::move(value.identity)) && value.extend_ms > 0 && value.extend_ms <= 2147483647;
+}
+inline bool valid_resize_shape(ResizeWire value) noexcept { return valid_control_identity(std::move(value.identity)) && value.rows > 0 && value.columns > 0; }
 inline std::optional<ScopedObservation> decode_snapshot(SnapshotWire input) noexcept {
   auto identity = decode_identity(std::move(input.identity));
   if(!identity || input.state > static_cast<std::uint8_t>(ProcessState::failed)) return std::nullopt;
@@ -145,11 +230,12 @@ inline bool valid_query(QueryWire input) noexcept {
   if(!epoch || !operation || input.state > static_cast<std::uint8_t>(QueryState::failed)) return false;
   switch(static_cast<QueryState>(input.state)) {
   case QueryState::pending:
-    return !input.snapshot.present && !input.failure.present;
+    return !input.snapshot.present && !input.failure.present && !input.control.present;
   case QueryState::failed:
-    return !input.snapshot.present && input.failure.present && valid_failure(std::move(input.failure.value));
+    return !input.snapshot.present && !input.control.present && input.failure.present && valid_failure(std::move(input.failure.value));
   case QueryState::complete:
-    if(!input.snapshot.present || input.failure.present) return false;
+    if(input.failure.present || input.snapshot.present == input.control.present) return false;
+    if(input.control.present) return input.control.value.kind <= static_cast<std::uint8_t>(ControlReceiptKind::write_released);
     auto value = std::move(input.snapshot.value);
     auto snapshot_epoch = WorkerEpoch::parse(value.identity.epoch);
     if(!snapshot_epoch || *snapshot_epoch != *epoch || value.state > static_cast<std::uint8_t>(ProcessState::failed)) return false;
@@ -199,10 +285,49 @@ PORTAL_WIRE_RECORD(shell_wire::EventCursorWire, 0x510a, 1, SHELL_CURSOR_FIELDS);
 #define SHELL_EVENTS_FIELDS(X, T)                                                                                                                              \
   X(T, 1, cursor, shell_w::u64) X(T, 2, observations, ShellObservationSequence) X(T, 3, failure, shell_w::maybe<shell_w::record<shell_wire::FailureWire>>)
 PORTAL_WIRE_RECORD(shell_wire::EventBatchWire, 0x510b, 1, SHELL_EVENTS_FIELDS);
+#define SHELL_SUBMIT_FIELDS(X, T)                                                                                                                              \
+  X(T, 1, identity, shell_w::record<shell_wire::OperationWire>)                                                                                                \
+  X(T, 2, command, shell_w::blob<262144>)                                                                                                                      \
+  X(T, 3, cwd, shell_w::blob<65536>) X(T, 4, stdin_text, shell_w::maybe<shell_w::blob<1048576>>) X(T, 5, tty, shell_w::boolean) X(T, 6, wait_ms, shell_w::u32) \
+      X(T, 7, timeout_ms, shell_w::maybe<shell_w::u32>)
+PORTAL_WIRE_RECORD(shell_wire::SubmitWire, 0x510d, 1, SHELL_SUBMIT_FIELDS);
+#define SHELL_SESSION_CONTROL_FIELDS(X, T)                                                                                                                     \
+  X(T, 1, operation, shell_w::record<shell_wire::OperationWire>) X(T, 2, session, shell_w::record<shell_wire::SessionWire>)
+PORTAL_WIRE_RECORD(shell_wire::SessionControlWire, 0x510e, 1, SHELL_SESSION_CONTROL_FIELDS);
+#define SHELL_WATCH_FIELDS(X, T)                                                                                                                               \
+  X(T, 1, identity, shell_w::record<shell_wire::SessionControlWire>) X(T, 2, wait_ms, shell_w::u32) X(T, 3, extend_ms, shell_w::u32)
+PORTAL_WIRE_RECORD(shell_wire::WatchWire, 0x510f, 1, SHELL_WATCH_FIELDS);
+#define SHELL_EXTEND_FIELDS(X, T) X(T, 1, identity, shell_w::record<shell_wire::SessionControlWire>) X(T, 2, extend_ms, shell_w::u32)
+PORTAL_WIRE_RECORD(shell_wire::ExtendWire, 0x5110, 1, SHELL_EXTEND_FIELDS);
+#define SHELL_RESIZE_FIELDS(X, T) X(T, 1, identity, shell_w::record<shell_wire::SessionControlWire>) X(T, 2, rows, shell_w::u16) X(T, 3, columns, shell_w::u16)
+PORTAL_WIRE_RECORD(shell_wire::ResizeWire, 0x5111, 1, SHELL_RESIZE_FIELDS);
+#define SHELL_INPUT_FIELDS(X, T) X(T, 1, identity, shell_w::record<shell_wire::SessionControlWire>) X(T, 2, text, shell_w::blob<65536>)
+PORTAL_WIRE_RECORD(shell_wire::InputWire, 0x5112, 1, SHELL_INPUT_FIELDS);
+#define SHELL_READ_OUTPUT_FIELDS(X, T)                                                                                                                         \
+  X(T, 1, identity, shell_w::record<shell_wire::OutputWire>) X(T, 2, stream, shell_w::u8) X(T, 3, offset, shell_w::u64) X(T, 4, max_bytes, shell_w::u32)
+PORTAL_WIRE_RECORD(shell_wire::ReadOutputWire, 0x5113, 1, SHELL_READ_OUTPUT_FIELDS);
+#define SHELL_CHUNK_FIELDS(X, T) X(T, 1, offset, shell_w::u64) X(T, 2, bytes, shell_w::blob<262144>) X(T, 3, eof, shell_w::boolean)
+PORTAL_WIRE_RECORD(shell_wire::OutputChunkWire, 0x5114, 1, SHELL_CHUNK_FIELDS);
+#define SHELL_CONTROL_RECEIPT_FIELDS(X, T) X(T, 1, kind, shell_w::u8)
+PORTAL_WIRE_RECORD(shell_wire::ControlReceiptWire, 0x5115, 1, SHELL_CONTROL_RECEIPT_FIELDS);
+#define SHELL_OUTPUT_READ_REPLY_FIELDS(X, T)                                                                                                                   \
+  X(T, 1, chunk, shell_w::maybe<shell_w::record<shell_wire::OutputChunkWire>>) X(T, 2, failure, shell_w::maybe<shell_w::record<shell_wire::FailureWire>>)
+PORTAL_WIRE_RECORD(shell_wire::OutputReadReplyWire, 0x5116, 1, SHELL_OUTPUT_READ_REPLY_FIELDS);
+#undef SHELL_SUBMIT_FIELDS
+#undef SHELL_SESSION_CONTROL_FIELDS
+#undef SHELL_WATCH_FIELDS
+#undef SHELL_EXTEND_FIELDS
+#undef SHELL_RESIZE_FIELDS
+#undef SHELL_INPUT_FIELDS
+#undef SHELL_READ_OUTPUT_FIELDS
+#undef SHELL_CHUNK_FIELDS
+#undef SHELL_CONTROL_RECEIPT_FIELDS
+#undef SHELL_OUTPUT_READ_REPLY_FIELDS
 #define SHELL_QUERY_FIELDS(X, T)                                                                                                                               \
   X(T, 1, identity, shell_w::record<shell_wire::OperationWire>)                                                                                                \
-  X(T, 2, state, shell_w::u8) X(T, 3, snapshot, shell_w::maybe<shell_w::record<shell_wire::SnapshotWire>>)                                                     \
-      X(T, 4, failure, shell_w::maybe<shell_w::record<shell_wire::FailureWire>>)
+  X(T, 2, state, shell_w::u8)                                                                                                                                  \
+  X(T, 3, snapshot, shell_w::maybe<shell_w::record<shell_wire::SnapshotWire>>) X(T, 4, failure, shell_w::maybe<shell_w::record<shell_wire::FailureWire>>)      \
+      X(T, 5, control, shell_w::maybe<shell_w::record<shell_wire::ControlReceiptWire>>)
 PORTAL_WIRE_RECORD(shell_wire::QueryWire, 0x510c, 1, SHELL_QUERY_FIELDS);
 #undef SHELL_QUERY_FIELDS
 #undef SHELL_READ_FIELDS

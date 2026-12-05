@@ -4,7 +4,7 @@
 namespace pal::shell::contract {
 
 using OutputIdentity = std::variant<std::monostate, LocalOutputId, OutputToken>;
-enum class SnapshotDecodeCode : std::uint8_t { invalid_status, invalid_identity, invalid_exit_status, clock_overflow };
+enum class SnapshotDecodeCode : std::uint8_t { invalid_status, invalid_identity, invalid_exit_status, clock_overflow, invalid_legacy_field, stale_epoch };
 
 struct PassiveSnapshot {
   WorkerEpoch epoch;

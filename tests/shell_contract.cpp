@@ -33,6 +33,26 @@ template <class Symbol, class Signature> struct ImportRoutes;
 #include "native/contract/shell_service.def"
 #undef SHELL_METHOD
 
+// Every declaration is replayed into both Portal projections and a unique
+// wire descriptor. These are compile-time probes, not registrations.
+#define SHELL_METHOD(Name, Id, Revision, Reply, Request)                                                                                                       \
+  static_assert(std::is_same_v<typename ExportRoutes<portal::export_groups::Name, Reply(Request)>::type, pal::shell::contract::wire_projection::Name>);        \
+  static_assert(std::is_same_v<typename ImportRoutes<portal::import_symbols::Name, Reply(Request)>::type, pal::shell::contract::wire_projection::Name>);
+#include "native/contract/shell_service.def"
+#undef SHELL_METHOD
+constexpr unsigned shell_method_ids[] = {
+#define SHELL_METHOD(Name, Id, Revision, Reply, Request) Id,
+#include "native/contract/shell_service.def"
+#undef SHELL_METHOD
+};
+constexpr bool unique_method_ids() noexcept {
+  for(unsigned i = 0; i < std::size(shell_method_ids); ++i)
+    for(unsigned j = i + 1; j < std::size(shell_method_ids); ++j)
+      if(shell_method_ids[i] == shell_method_ids[j]) return false;
+  return true;
+}
+static_assert(std::size(shell_method_ids) == 15 && unique_method_ids());
+
 int main(int argc, char** argv) {
   if(argc == 2 && std::string_view(argv[1]) == "facts") {
     for(unsigned o = 0; o < 2; ++o)
@@ -97,6 +117,33 @@ int main(int argc, char** argv) {
   CHECK(valid_query(pending));
   pending.snapshot.value.identity.epoch = "stale";
   CHECK(!valid_query(pending));
+  pending.snapshot.present = false;
+  pending.control.present = true;
+  pending.control.value.kind = static_cast<std::uint8_t>(ControlReceiptKind::input_accepted);
+  CHECK(valid_query(pending));
+  pending.control.value.kind = 255;
+  CHECK(!valid_query(pending));
+  SessionControlWire control{{"epoch", "operation"}, {"epoch", 1}};
+  CHECK(valid_control_identity(control));
+  CHECK(!valid_watch_shape({control, 0, 1}));
+  CHECK(valid_watch_shape({control, 300000, 1}));
+  CHECK(!valid_extend_shape({control, 0}));
+  CHECK(valid_resize_shape({control, 24, 80}));
+  control.session.epoch = "other";
+  CHECK(!valid_control_identity(control));
+  SubmitWire fixture;
+  fixture.identity = {"epoch", "fixture"};
+  fixture.command = "fixture-only";
+  CHECK(valid_submission_shape(fixture));
+  fixture.tty = true;
+  fixture.stdin_text.present = true;
+  CHECK(!valid_submission_shape(fixture));
+  fixture.tty = false;
+  CHECK(valid_submission_shape(fixture));
+  w::bytes encoded_fixture;
+  CHECK(w::encode_into<w::record<SubmitWire>>(fixture, encoded_fixture) == w::errc::ok);
+  auto decoded_fixture = w::decode<w::record<SubmitWire>>(w::view(encoded_fixture));
+  CHECK(decoded_fixture && valid_submission_shape(decoded_fixture.value));
   ObservationWire observation;
   CHECK(!valid_observation(observation));
   observation.snapshot.present = true;
