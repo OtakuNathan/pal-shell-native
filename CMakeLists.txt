@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(pal_shell_native VERSION 0.9.2 LANGUAGES C CXX)
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if(WIN32)
@@ -16,12 +16,12 @@ include(FetchContent)
 # Archive checksums lock the dependency contents as well as their revisions.
 # SOURCE_SUBDIR keeps header-only dependencies' own projects out of this build.
 FetchContent_Declare(ff
-  URL https://codeload.github.com/OtakuNathan/flux_foundry/tar.gz/a93d246981a49648949c489a1918f5ccb61ed15d
-  URL_HASH SHA256=466a2c15297000a1a23d01158ac248a15c79f4b5f2dbd4b4b94b954138d24dfc
+  URL https://codeload.github.com/OtakuNathan/flux_foundry/tar.gz/eedb15cf081ad10570c7ae20da86d9d848deaf67
+  URL_HASH SHA256=84e44a19595d45c8df6028cb8839463e2fe92e25f790d5790da0c3294f40a97a
   SOURCE_SUBDIR _headers_only)
 FetchContent_Declare(portal
-  URL https://codeload.github.com/OtakuNathan/portal/tar.gz/0839bd7766be853382653627dc23b531e2061a4e
-  URL_HASH SHA256=bd56bed7e4532fd41032453829ce48b09fa19b94ff3e2dfa6c69b46469022788
+  URL https://codeload.github.com/OtakuNathan/portal/tar.gz/7ae55b01a82ee6acb0fe97ef1990abd32b1d30e0
+  URL_HASH SHA256=dec444130d8b5e15cbe10e4fd614fed0d87efc8613deaa0c0aa520617329e0ab
   SOURCE_SUBDIR _headers_only)
 set(LIBUV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LIBUV_BUILD_BENCH OFF CACHE BOOL "" FORCE)
@@ -109,4 +109,59 @@ if(BUILD_TESTING)
   add_executable(session_lifecycle_test tests/session_lifecycle.cpp)
   target_include_directories(session_lifecycle_test PRIVATE .)
   add_test(NAME session_lifecycle COMMAND session_lifecycle_test)
+endif()
+
+# The staged domain is built independently from the legacy engine. Published
+# workers still use the existing ABI and do not require unreleased headers.
+option(PAL_SHELL_NATIVE_DOMAIN "Build the staged native domain and formal emitter" OFF)
+option(PAL_SHELL_LEASE_CHECKING "Retain native assertion/access checks in optimized builds" OFF)
+set(PAL_SHELL_JACQUARD_PIN "d5296bb0dff255f929968d741efe7b69e44f3f0c")
+set(PAL_SHELL_LEASE_PIN "f99738a73fdfef0fcd3684b6e63e746273283345")
+set(PAL_SHELL_JACQUARD_ROOT "" CACHE PATH "Exact local Jacquard source root")
+set(PAL_SHELL_LEASE_ROOT "" CACHE PATH "Exact local Lease source root")
+set(PAL_SHELL_TLA_JAR "" CACHE FILEPATH "Pinned TLC jar for guarded native domain checks")
+if(PAL_SHELL_NATIVE_DOMAIN)
+  if(NOT EXISTS "${PAL_SHELL_JACQUARD_ROOT}/include/jacquard/machine.hpp")
+    message(FATAL_ERROR "Supply PAL_SHELL_JACQUARD_ROOT at ${PAL_SHELL_JACQUARD_PIN}")
+  endif()
+  if(NOT EXISTS "${PAL_SHELL_LEASE_ROOT}/lease/lease.hpp")
+    message(FATAL_ERROR "Supply PAL_SHELL_LEASE_ROOT at ${PAL_SHELL_LEASE_PIN}")
+  endif()
+  add_library(pal-shell-domain INTERFACE)
+  target_include_directories(pal-shell-domain INTERFACE
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${PAL_SHELL_JACQUARD_ROOT}/include" "${PAL_SHELL_LEASE_ROOT}")
+  if(MSVC)
+    target_compile_options(pal-shell-domain INTERFACE /EHs-c-)
+  else()
+    target_compile_options(pal-shell-domain INTERFACE -fno-exceptions -Wall -Wextra -Wpedantic)
+  endif()
+  if(PAL_SHELL_LEASE_CHECKING)
+    if(MSVC)
+      target_compile_options(pal-shell-domain INTERFACE /UNDEBUG)
+    else()
+      target_compile_options(pal-shell-domain INTERFACE -UNDEBUG)
+    endif()
+  endif()
+  add_executable(shell_session_clock_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+  target_compile_definitions(shell_session_clock_emit PRIVATE SM_DEF="native/domain/session_clock.inc")
+  target_link_libraries(shell_session_clock_emit PRIVATE pal-shell-domain)
+  if(BUILD_TESTING)
+    # Keep the old throwing oracle in a separate TU. The actual new domain
+    # and its test driver remain compiled with exceptions disabled.
+    add_library(shell_session_clock_oracle OBJECT tests/session_clock_oracle.cpp)
+    target_include_directories(shell_session_clock_oracle PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}" "${PAL_SHELL_JACQUARD_ROOT}/include")
+    add_executable(shell_session_clock_test tests/session_clock.cpp $<TARGET_OBJECTS:shell_session_clock_oracle>)
+    target_link_libraries(shell_session_clock_test PRIVATE pal-shell-domain)
+    add_test(NAME shell_session_clock COMMAND shell_session_clock_test)
+    add_test(NAME shell_session_clock_relation COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_session_clock_relation.py"
+      "$<TARGET_FILE:shell_session_clock_emit>" "${CMAKE_CURRENT_SOURCE_DIR}/spec/session")
+    if(PAL_SHELL_TLA_JAR)
+      add_test(NAME shell_session_clock_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_session_clock.py"
+        "$<TARGET_FILE:shell_session_clock_emit>" "${PAL_SHELL_TLA_JAR}")
+      set_tests_properties(shell_session_clock_tlc PROPERTIES TIMEOUT 120)
+    endif()
+  endif()
 endif()

@@ -121,7 +121,7 @@ and runtime data. Never automatically retry an uncertain command on another back
 
 ## Build from source
 
-Requirements: regular CPython 3.11+, its development headers, a C++17 compiler,
+Requirements: regular CPython 3.11+, its development headers, a C++20 compiler,
 network access to download the checksum-pinned dependencies. pip's build
 isolation supplies scikit-build-core, CMake (>=3.24) and Ninja when needed. Portal
 includes the GIL lifetime fix upstream, so the build needs no local dependency
@@ -146,6 +146,10 @@ has a local `linux_*` tag; release CI builds and repairs `manylinux_2_28` wheels
 with cibuildwheel. The source archive includes the build files and patch; building
 it still requires fetching the pinned third-party archives.
 
+The in-progress native-domain development profile is described in
+[the staged migration plan](docs/native-shell-migration-plan.md).
+It is opt-in while the production engine still has legacy ownership
+boundaries. It requires exact local Jacquard and Lease source trees.
 For the 1,000-capture embedded-Python GIL lifetime regression, also install the
 Python embedding development library and run:
 

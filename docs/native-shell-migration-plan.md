@@ -1,6 +1,6 @@
 # Shell Native 第二阶段：Native 微内核迁移计划
 
-状态：施工前设计，尚未改业务代码。基线 Shell Native 0.9.1 commit 466dda61；已与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
+状态：Phase 0 的依赖升级与 Phase 1 第一项 SessionClock 已在独立 development worktree 验证；完整 Phase 1–7 未完成。基线 Shell Native 0.9.1 commit 466dda61；已与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
 
 ## 1. 现状盘点
 
@@ -88,7 +88,7 @@ Shell Host Owner (native, 独立服务边界)
 
 ### Phase 1 — Shared typed domain + generated machine
 
-候选目录（尚未创建）：native/contract、native/domain、native/spec。先写独立构建/测试模块，不接实际 spawn/network。
+已建立 native/contract、native/domain；新的 TLA spec 仍归原 spec/session。先写独立构建/测试模块，不接实际 spawn/network。
 
 - 强类型 RequestId、OperationId、SessionId、OutputId、WorkerEpoch、Generation、WatchGeneration、EventSequence、DeliveryReceipt、Failure/Extent，避免混用。
 - 一份 Shell Service 方法 inventory：提交、查询/观察、已存在 session controls、输出读取/交付/释放、join/close。特殊管理员授权 capability 保持独立适配。
@@ -205,3 +205,43 @@ python scripts/check_remote_tla.py /path/to/tla2tools.jar --output-dir <private-
 5. Phase 6/7：单一文件契约、薄 facade、完整发布验收。
 
 **先统一语义和所有权，再换 transport 与语言，最后清理兼容层。** 第一阶段不改线上；每个段落都可独立构建、验证、对拍、回退。
+
+
+## 当前施工记录
+
+分支 `experiment/native-shell-service`，基线 `710cd25`（0.9.2 的
+Facade 描述修正；业务与 0.9.1 的 native engine 相同）。本次未激活线上：
+
+- C++20，FF `eedb15cf` / Portal `7ae55b01`，仍采用下载归档 SHA256。
+- 可离线使用 CMake 的 `FETCHCONTENT_SOURCE_DIR_FF`、`_PORTAL`、
+  `_LIBUV` 指向对应 pin 的本地源码，不隐式选 sibling HEAD。Jacquard/Lease
+  对应 commit 未能从公开归档获取，故 domain profile 显式要求本地 exact root。
+- `native/contract/identity.hpp` 使用互不可转换的 value IDs；
+  SessionClock 是纯值 owner，不捕获进程、指针或 remote 权限。
+- `native/domain/session_clock.inc` 是唯一有限 topology；TLA relation
+  由 Jacquard emitter 再生、逐字节检查。Guarded TLA 模型另外验证时钟、
+  watch generation、deadline、一次性 wake；删除 generation/deadline guard
+  的负例分别得到 NoStale/NoLate witness。
+- C++ 在真实 `-fno-exceptions` 构建样本中检查错误不修改 clock、边界溢出；
+  对旧 clock 1,000 个固定种子的 48 步 trace（48,000 次转换）逐项对拍。
+  旧 throwing oracle 在单独测试 TU 中，非新业务逻辑。
+- 基础升级验收：原 worker 143 passed / 1 skipped；Pal host 267 passed /
+  1 skipped；当前 Linux x86_64 / CPython 3.13；未验证 macOS、ARM、Windows。
+  SessionClock 的生成关系与 TLC safe/mutant checks 均通过。
+
+本地显式 profile：
+
+```sh
+cmake -S . -B build/modern -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  -DPAL_SHELL_NATIVE_DOMAIN=ON -DPAL_SHELL_LEASE_CHECKING=ON \
+  -DPAL_SHELL_JACQUARD_ROOT=/exact/jacquard-d5296bb0 \
+  -DPAL_SHELL_LEASE_ROOT=/exact/lease-f99738a7 \
+  -DPAL_SHELL_TLA_JAR=/path/to/tla2tools.jar
+cmake --build build/modern --parallel 4
+ctest --test-dir build/modern --output-on-failure
+```
+
+domain profile 的 `-fno-exceptions` 是独立纯领域目标，不代表现有
+process/Portal/Python/worker 已没有 exception 或 shared_ptr 债务。
+开发分支使用 `.clang-format.compact` 对实际修改的 C++ 文件原地格式化；
+人类发布分支待验收后从 exact development commit 派生，不合回逻辑。
