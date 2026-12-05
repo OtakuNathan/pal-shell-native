@@ -2,6 +2,9 @@
 #include "native/io/output_write.hpp"
 #include "native/io/output_read.hpp"
 #include "native/io/output_create.hpp"
+#include "native/io/output_release.hpp"
+#include <utility>
+#include <cstdio>
 #include <memory>
 #include <new>
 #include <variant>
@@ -20,20 +23,38 @@ class OutputFiles {
   using Stage = ::pal::shell::io::OutputCreateStage;
   using Failure = ::pal::shell::io::OutputCreateFailure;
   std::string directory_;
-  bool owns_directory_ = false;
+  bool owns_directory_ = false, owns_stdout_ = false, owns_stderr_ = false;
+  using ReleaseStage = ::pal::shell::io::OutputReleaseStage;
+  using ReleaseResult = ::pal::shell::io::OutputReleaseResult;
+  ReleaseResult close_failure_;
   OutputFiles() = default;
 
-  void cleanup() noexcept {
-    // A failed O_EXCL is not authority to unlink the existing file.
-    if(out >= 0) {
-      ::close(out);
-      ::unlink(stdout_path.c_str());
+  ReleaseResult cleanup() noexcept {
+    // Close ownership is consumed exactly once. Never retry a numeric fd
+    // after a failed close: its reuse/closure may be uncertain.
+    auto close_one = [this](int fd, ReleaseStage stage) noexcept {
+      if(fd >= 0 && ::close(fd) != 0 && !close_failure_)
+        close_failure_ = ::pal::shell::io::OutputReleaseFailure{stage, std::error_code(errno, std::generic_category())};
+    };
+    close_one(std::exchange(out, -1), ReleaseStage::stdout_close);
+    close_one(std::exchange(err, -1), ReleaseStage::stderr_close);
+    // A failed O_EXCL is not authority to unlink an existing entry.
+    if(owns_stdout_) {
+      if(::unlink(stdout_path.c_str()) != 0 && errno != ENOENT)
+        return ::pal::shell::io::OutputReleaseFailure{ReleaseStage::stdout_unlink, std::error_code(errno, std::generic_category())};
+      owns_stdout_ = false;
     }
-    if(err >= 0) {
-      ::close(err);
-      ::unlink(stderr_path.c_str());
+    if(owns_stderr_) {
+      if(::unlink(stderr_path.c_str()) != 0 && errno != ENOENT)
+        return ::pal::shell::io::OutputReleaseFailure{ReleaseStage::stderr_unlink, std::error_code(errno, std::generic_category())};
+      owns_stderr_ = false;
     }
-    if(owns_directory_) ::rmdir(directory_.c_str());
+    if(owns_directory_) {
+      if(::rmdir(directory_.c_str()) != 0 && errno != ENOENT)
+        return ::pal::shell::io::OutputReleaseFailure{ReleaseStage::directory, std::error_code(errno, std::generic_category())};
+      owns_directory_ = false;
+    }
+    return close_failure_;
   }
 
 public:
@@ -53,11 +74,17 @@ public:
     owner->stderr_path = owner->directory_ + "/stderr";
     owner->out = open(owner->stdout_path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     if(owner->out < 0) return ::pal::shell::io::output_errno(Stage::stdout_file, errno);
+    owner->owns_stdout_ = true;
     owner->err = open(owner->stderr_path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     if(owner->err < 0) return ::pal::shell::io::output_errno(Stage::stderr_file, errno);
+    owner->owns_stderr_ = true;
     return owner;
   }
-  ~OutputFiles() { cleanup(); }
+  [[nodiscard]] ReleaseResult release() noexcept { return cleanup(); }
+  ~OutputFiles() {
+    if(auto failure = cleanup())
+      std::fprintf(stderr, "shell output cleanup unconfirmed: stage=%u code=%d\n", static_cast<unsigned>(failure->stage), failure->error.value());
+  }
   OutputFiles(const OutputFiles&) = delete;
   OutputFiles& operator=(const OutputFiles&) = delete;
   static std::uint64_t size(int fd) {

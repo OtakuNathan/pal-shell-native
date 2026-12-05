@@ -63,3 +63,16 @@ The C++ memory-order obligation (producer release link, coalesced
 acq_rel exchange, consumer acquire link) is explicit; the finite model
 does not prove the language memory model, allocator behavior, or fairness.
 The writer lifecycle remains the generated `ShellReplyWriter` machine.
+
+## Owned local output release
+
+`ShellOwnedOutputRelease` is the backend resource-retirement machine,
+distinct from the host delivery/cleanup retry policy in `ShellOutputCleanup`.
+A release attempt makes the output unavailable for new observations, but the
+owner retains the exact identity until the acquired pathname/descriptor
+cleanup is confirmed. A failed or partially successful attempt cannot
+advance to Released. The guarded TLC model checks the confirmation
+obligation and its unsafe mutant; actual pathname operations, capacity
+eviction, and retry are tested using private files and a local fault fixture.
+It does not prove OS cleanup at process shutdown or atomic identity against
+external pathname replacement.

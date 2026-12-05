@@ -620,3 +620,59 @@ Shell Service，不能替代现有 Remote v3 或 local engine。
   267 passed / 1 skipped、legacy 3/3；create/join ASan/UBSan 2/2，
   Release Valgrind acquisition fixture 117 alloc / 117 free、
   0 bytes at exit、0 errors。未上线。
+
+### 2026-12-05 Release 对拍（55678af）
+
+用户询问新版速度后，对冻结的 pre-migration baseline artifact 与
+Release generated profile（关闭 Lease debugging）按同一
+`benchmarks/native_phase0.py --rounds 150` 交替运行三轮，取各轮
+统计中位数。结果如下（直接 native Python ABI，非整个 Pal 或 sidecar）：
+
+| 指标 | baseline | Release generated |
+|---|---:|---:|
+| startup ms | 0.255 | 0.244 |
+| foreground p50 ms | 4.641 | 4.614 |
+| foreground p95 ms | 5.554 | 5.523 |
+| background handoff p50 ms | 1.336 | 1.361 |
+| background read p50 ms | 14.714 | 14.637 |
+| concurrent 8 p50 ms | 5.291 | 5.483 |
+| own CPU seconds | 0.2288 | 0.2307 |
+| peak RSS KiB | 15072 | 14904 |
+
+同一 Ryzen 5 7640HS 上目前没有可确认的整体性能突破。前述
+passive Reply mailbox microbench 有局部 ~30% improvement，不能
+外推到 OS process spawn/reap 主导的 end-to-end workload。
+用户决定不引入进程池，继续保留独立进程隔离。
+原始 JSON 在 ignored `build/benchmarks/current-*.json`。
+
+### Local owned output release：真实 cleanup receipt
+
+- 新 `ShellOwnedOutputRelease` generated state machine 明确 Retained /
+  Releasing / Released；与 host delivery coverage 的 OutputCleanup
+  不混为一谈。实际 release/容量 eviction 先进入 Releasing，
+  仅在清理回执完整时 Confirm 并退役 Session。TLC 正例、缺少
+  receipt 的 mutant、generated relation 均验证。
+- OutputFiles 区分已取得 pathname 与 fd ownership；正常 release
+  逐项关闭/删除，只对已取得的路径操作。ENOENT/已确认 absence
+  是合法幂等回执；部分 unlink 失败保留剩余 owner 与原 output ID，
+  后续仅重试未确认的路径。出现 close error 不盲目重试可能已
+  reuse 的整数 fd，也不伪造确认。Shutdown destructor 仍是
+  best-effort，未确认时输出 stage/code 而非声称全部成功。
+- explicit release 或 delivered-result capacity eviction 失败不
+  丢弃 identity，也不把已关闭 FD 当作可读快照；正常 observation
+  在 Releasing 明确拒绝，原 release/release_output 可继续按同一
+  identity 重试。容量不足且旧 cleanup 未确认时如实拒绝新请求，
+  不为腾出 slot 默默丢失未解决 owner。
+- Linux fixture 在私有输出路径注入 stderr unlink EACCES：
+  stdout 已清、stderr 仍存在，重复 release 仍失败；恢复后准确
+  回执并幂等再释放。另在 delivered result capacity=1 时注入
+  同一故障，验证不覆盖 owner、不能读取已关闭 FD、原 ID 可重试
+  以及确认后恢复原容量。仅用 benign local output，
+  不改工具面/授权/远端路由。Windows 未实测。
+- 补充 close fault fixture：模拟 fd 实际已关闭但返回 EIO，随后
+  同一数值 fd 由 unrelated descriptor 复用；重试仍报告原 close
+  不确定性，不关闭新 fd。最终 fixture 连续 30 次通过。
+  本机 CTest 42/42、worker 144 passed / 1 skipped、host
+  267 passed / 1 skipped、legacy 3/3；ASan/UBSan 2/2，最终
+  Release Valgrind 161 alloc / 161 free、0 bytes at exit、0 errors。
+  未上线。

@@ -3,6 +3,7 @@
 #include "native/domain/engine_clock.hpp"
 #include "native/domain/engine_result_gate.hpp"
 #include "native/domain/engine_handle_join.hpp"
+#include "native/domain/engine_owned_output_release.hpp"
 #include "native/domain/output_capture.hpp"
 #include "native/contract/identity.hpp"
 #ifdef PAL_SHELL_GENERATED_CLOCK
@@ -91,6 +92,7 @@ struct Engine::Impl {
     bool tty = false, exposed = false, delivered = false;
     EngineResultGate result;
     EngineHandleJoin lifetime;
+    EngineOwnedOutputRelease output_release;
     bool result_delivered = false;
     bool allow_privilege = false;
     EngineClock lifecycle;
@@ -421,10 +423,11 @@ struct Engine::Impl {
     require_lifecycle_transition(std::this_thread::get_id() == reactor_identity);
 #endif
   }
-  SessionScope lookup(SessionIdentity id) {
+  SessionScope lookup(SessionIdentity id, bool cleanup_retry = false) {
     require_owner_lane();
     auto found = sessions.find(id);
     if(found == sessions.end() || !found->second->exposed) throw std::runtime_error("invalid_session: unknown or retired runtime/session");
+    if(!cleanup_retry && found->second.read()->output_release.started()) throw std::runtime_error("invalid_session: output cleanup pending");
     return SessionScope{this, id, &found->second};
   }
   id_t now() {
@@ -448,6 +451,13 @@ struct Engine::Impl {
     require_lifecycle_transition(retired != retired_sessions.end());
     require_lifecycle_transition(retired->second->lifetime.unpin());
     if(retired->second->lifetime.joined()) retired_sessions.erase(retired);
+  }
+  ::pal::shell::io::OutputReleaseResult release_files(SessionView session) noexcept {
+    require_lifecycle_transition(session->result.finished());
+    require_lifecycle_transition(session->output_release.attempt());
+    auto receipt = session->files ? session->files->release() : ::pal::shell::io::OutputReleaseResult{};
+    if(!receipt) require_lifecycle_transition(session->output_release.confirm(true));
+    return receipt;
   }
   void retire_session(SessionIdentity id) noexcept {
     require_owner_lane();
@@ -828,8 +838,18 @@ struct Engine::Impl {
     // Every live process reserves a result slot before spawning. Otherwise
     // concurrent completions could overrun the retained-result capacity.
     while(sessions.size() >= completed_capacity) {
-      auto item = std::find_if(completed.begin(), completed.end(), [this](SessionIdentity id) { return sessions.at(id).read()->result_delivered; });
-      if(item == completed.end()) throw std::runtime_error("result_capacity: wait for running sessions or acknowledge/release completed results");
+      auto item = completed.begin();
+      ::pal::shell::io::OutputReleaseResult cleanup_failure;
+      for(; item != completed.end(); ++item) {
+        auto candidate = live_session(*item);
+        if(!candidate->result_delivered) continue;
+        cleanup_failure = release_files(candidate.view());
+        if(!cleanup_failure) break;
+      }
+      if(item == completed.end()) {
+        if(cleanup_failure) throw std::runtime_error("result_capacity: " + cleanup_failure->diagnostic());
+        throw std::runtime_error("result_capacity: wait for running sessions or acknowledge/release completed results");
+      }
       retire_session(*item);
       completed.erase(item);
     }
@@ -1040,8 +1060,12 @@ void Engine::terminate(id_t request, id_t id) {
 }
 void Engine::release(id_t request, id_t id) {
   impl_->post(request, [=, this] {
-    auto session = impl_->lookup(SessionIdentity{id});
+    auto session = impl_->lookup(SessionIdentity{id}, true);
     if(!session->result.finished()) throw std::runtime_error("session still running; terminate first");
+    if(auto failure = impl_->release_files(session.view())) {
+      impl_->fail(request, failure->diagnostic());
+      return;
+    }
     impl_->retire_session(SessionIdentity{id});
     auto& done = impl_->completed;
     done.erase(std::remove(done.begin(), done.end(), SessionIdentity{id}), done.end());
@@ -1061,7 +1085,12 @@ void Engine::release_output(id_t request, id_t id) {
     auto found = impl_->sessions.find(session_id);
     // Handoff acknowledgement can be retried after the first reply is lost.
     if(found != impl_->sessions.end()) {
-      if(!found->second.read()->result.finished()) throw std::runtime_error("output is still being written");
+      auto session = impl_->live_session(session_id);
+      if(!session->result.finished()) throw std::runtime_error("output is still being written");
+      if(auto failure = impl_->release_files(session.view())) {
+        impl_->fail(request, failure->diagnostic());
+        return;
+      }
       impl_->retire_session(session_id);
     }
     auto& done = impl_->completed;

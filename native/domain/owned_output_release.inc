@@ -1,0 +1,12 @@
+BEGIN_MACHINE(ShellOwnedOutputRelease)
+ STATE(Retained)
+ STATE(Releasing)
+ STATE(Released)
+ EVENT(Attempt)
+ EVENT(Confirm)
+ INIT(Retained)
+ TERMINAL(Released)
+ ON(Retained, Attempt, Releasing)
+ ON(Releasing, Attempt, Releasing)
+ ON(Releasing, Confirm, Released)
+END_MACHINE
