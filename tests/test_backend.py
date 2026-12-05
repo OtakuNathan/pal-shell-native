@@ -76,6 +76,22 @@ class BackendTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'stdin_pty_conflict'):
             self.runtime.run_with_stdin(next(self.ids), '/bin/sh', 'true', '', True, 5000, 0, 4096, '')
 
+    def test_clock_rejections_preserve_original_observation(self):
+        running = self.run_shell('sleep .2', wait=0)
+        self.assertEqual(running['status'], 'running')
+        sid = running['session_id']
+        rejected = self.call('extend', sid, 100)
+        self.assertEqual(rejected['status'], 'rejected')
+        self.assertEqual(rejected['error'], 'no_deadline: session has no finite deadline')
+        rejected = self.call('watch', sid, 100, 50)
+        self.assertEqual(rejected['status'], 'rejected')
+        self.assertEqual(rejected['error'], 'no_deadline: session has no finite deadline')
+        terminal = self.call('read', sid, 5000)
+        self.assertEqual(terminal['status'], 'exited')
+        self.assertEqual(terminal['watch_generation'], running['watch_generation'])
+        self.assertIsNone(terminal['wake_remaining_ms'])
+        self.call('release_output', terminal['output_id'])
+
     def test_combined_capture_budget_preserves_exact_retained_prefixes(self):
         event = self.call('run_limited', '/bin/sh', 'printf abc; printf def >&2',
                           '', False, 5000, 0, 4096, 6)

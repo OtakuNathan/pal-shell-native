@@ -780,7 +780,9 @@ struct Engine::Impl {
       if(child.output >= 0) s->output = poll(s, std::exchange(child.output, -1), false);
       if(child.error >= 0) s->errors = poll(s, std::exchange(child.error, -1), true);
       timer(s, TimerKind::wait, s->wait_ms, s->initial_request, true);
-      s->lifecycle.start(now(), s->timeout_ms);
+      // Process setup still has its existing rollback/exception boundary.
+      auto clock_start = s->lifecycle.start(now(), s->timeout_ms);
+      if(!clock_start.applied()) throw std::runtime_error(std::string(clock_start.diagnostic()));
       if(s->timeout_ms) timer(s, TimerKind::deadline, s->timeout_ms);
       s->waiter = std::thread([this, id = s->id, pid = s->pid] {
         const int error = observe_exit(pid);
@@ -808,7 +810,7 @@ struct Engine::Impl {
   }
   void request_stop(SessionView s) noexcept {
     if(s->result.settled()) return;
-    s->lifecycle.stop();
+    require_lifecycle_transition(s->lifecycle.stop().applied());
     cancel_timer(s, TimerKind::watch);
     s->stop_cause = ::pal::shell::domain::first_stop_cause(s->stop_cause, StopCause::cancelled);
     signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGTERM);
@@ -840,7 +842,7 @@ struct Engine::Impl {
     if(!s->result.ready()) return;
     require_lifecycle_transition(s->result.publish());
     s->finished_at = ::pal::shell::contract::MonotonicTime{now()};
-    s->lifecycle.stop();
+    require_lifecycle_transition(s->lifecycle.stop().applied());
     advance_observation(s);
     if(!s->lifecycle.view().watching) s->result_delivered = true;
     bool initial_delivered = s->exposed;
@@ -1026,7 +1028,11 @@ void Engine::watch(id_t request, id_t id, int wait_ms, int extend_by_ms) {
   impl_->post(request, [=, this] {
     auto s = impl_->lookup(SessionIdentity{id});
     if(s->result.exit_seen()) throw std::runtime_error("session_not_running: process has exited");
-    s->lifecycle.watch(impl_->now(), wait_ms, extend_by_ms);
+    auto clock_result = s->lifecycle.watch(impl_->now(), wait_ms, extend_by_ms);
+    if(!clock_result.applied()) {
+      impl_->fail(request, std::string(clock_result.diagnostic()));
+      return;
+    }
     impl_->cancel_timer(s.view(), Impl::TimerKind::watch);
     if(extend_by_ms) impl_->reset_deadline(s.view());
     impl_->timer(s.view(), Impl::TimerKind::watch, wait_ms);
@@ -1038,7 +1044,11 @@ void Engine::extend(id_t request, id_t id, int extend_by_ms) {
   impl_->post(request, [=, this] {
     auto s = impl_->lookup(SessionIdentity{id});
     if(s->result.exit_seen()) throw std::runtime_error("session_not_running: process has exited");
-    s->lifecycle.extend(impl_->now(), extend_by_ms);
+    auto clock_result = s->lifecycle.extend(impl_->now(), extend_by_ms);
+    if(!clock_result.applied()) {
+      impl_->fail(request, std::string(clock_result.diagnostic()));
+      return;
+    }
     impl_->reset_deadline(s.view());
     impl_->emit(impl_->snapshot(s.view(), RequestIdentity{request}));
   });
@@ -1046,7 +1056,11 @@ void Engine::extend(id_t request, id_t id, int extend_by_ms) {
 void Engine::unwatch(id_t request, id_t id) {
   impl_->post(request, [=, this] {
     auto s = impl_->lookup(SessionIdentity{id});
-    s->lifecycle.unwatch();
+    auto clock_result = s->lifecycle.unwatch();
+    if(!clock_result.applied()) {
+      impl_->fail(request, std::string(clock_result.diagnostic()));
+      return;
+    }
     impl_->cancel_timer(s.view(), Impl::TimerKind::watch);
     if(s->result.finished()) s->result_delivered = true;
     impl_->emit(impl_->snapshot(s.view(), RequestIdentity{request}));

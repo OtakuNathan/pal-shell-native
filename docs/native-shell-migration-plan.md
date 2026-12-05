@@ -772,3 +772,27 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   267 passed / 1 skipped、legacy 3/3；projector/join ASan/UBSan
   2/2，Release projector Valgrind 5 alloc / 5 free、0 bytes
   at exit / 0 errors。未上线。
+
+### 实际 Engine clock typed outcome
+
+- 原 generated clock reducer 已无异常，但 EngineClock bridge 曾将
+  每个 ClockCode 立即转成异常。现 bridge 返回 owning-by-value
+  `EngineClockOutcome`，现代 profile 仅保存 typed code，
+  diagnostic 在失败时由固定表投影；生成版本的整个 bridge 可在
+  `-fno-exceptions` 下编译。
+- 实际 owner 对 watch/extend/unwatch 的正常拒绝直接发送既有
+  failure receipt，不再依赖 throw/catch；失败不修改原 clock 或
+  取消/重装 timers。stop 是既有 Jacquard invariant，检查结果。
+  start 的已提交进程 setup rollback 仍为显式旧 exception boundary，
+  不宣称整个 process/Engine 已无异常。Legacy profile 保持原
+  SessionLifecycle 与原 diagnostic 的适配。
+- Pure actual bridge fixture 验证 invalid wait、no-deadline、
+  expired and rejected transition 不更新原 clock；既有 Jacquard
+  relation、TLC 和时钟 trace parity 不变。实际 native backend
+  用 benign local session 检查无 deadline 的 extend/watch
+  拒绝文案与原 watch generation/wake 未受影响。未增加命令、
+  权限、wire 或远端编排。
+- 本机 CTest 48/48、worker 150 passed / 1 skipped、host
+  267 passed / 1 skipped、legacy 3/3；ASan/UBSan actual bridge/join
+  2/2，Release native join Valgrind 1,242 alloc / 1,242 free、
+  0 bytes at exit / 0 errors。未上线。
