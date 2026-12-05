@@ -6,6 +6,8 @@
 #include "native/domain/engine_owned_output_release.hpp"
 #include "native/domain/output_capture.hpp"
 #include "native/domain/process_observation.hpp"
+#include "native/domain/session_lookup.hpp"
+#include "native/domain/local_state_rejection.hpp"
 #include "native/contract/identity.hpp"
 #ifdef PAL_SHELL_GENERATED_CLOCK
 #include "native/domain/engine_ingress.hpp"
@@ -62,6 +64,7 @@ using RequestIdentity = ::pal::shell::contract::RequestId;
 using OutputIdentity = ::pal::shell::contract::LocalOutputId;
 using StopCause = ::pal::shell::domain::StopCause;
 using ControlStatus = ::pal::shell::contract::ControlStatus;
+using LocalStateRejection = ::pal::shell::domain::LocalStateRejection;
 using ::pal::shell::contract::control_status_name;
 
 struct Engine::Impl {
@@ -385,6 +388,7 @@ struct Engine::Impl {
     return false;
   }
 #endif
+  void reject(RequestIdentity request, LocalStateRejection failure) { fail(request.value(), std::string(::pal::shell::domain::rejection_diagnostic(failure))); }
   template <class F> void post(id_t request, F work) {
 #ifdef PAL_SHELL_GENERATED_CLOCK
     switch(ingress.acquire_post()) {
@@ -429,12 +433,43 @@ struct Engine::Impl {
     require_lifecycle_transition(std::this_thread::get_id() == reactor_identity);
 #endif
   }
-  SessionScope lookup(SessionIdentity id, bool cleanup_retry = false) {
+  using LookupIntent = ::pal::shell::domain::SessionLookupIntent;
+  using LookupFailure = ::pal::shell::domain::SessionLookupFailure;
+  class SessionLookup final {
+    std::variant<SessionScope, LookupFailure> result_;
+
+  public:
+    explicit SessionLookup(SessionScope scope) noexcept : result_(std::move(scope)) {}
+    explicit SessionLookup(LookupFailure failure) noexcept : result_(failure) {}
+    [[nodiscard]] explicit operator bool() const noexcept { return std::holds_alternative<SessionScope>(result_); }
+    [[nodiscard]] LookupFailure failure() const noexcept {
+      auto* failure = std::get_if<LookupFailure>(&result_);
+      require_lifecycle_transition(failure != nullptr);
+      return *failure;
+    }
+    [[nodiscard]] SessionView view() noexcept {
+      auto* scope = std::get_if<SessionScope>(&result_);
+      require_lifecycle_transition(scope != nullptr);
+      return scope->view();
+    }
+    auto operator->() noexcept { return view().operator->(); }
+  };
+  [[nodiscard]] SessionLookup lookup(SessionIdentity id, LookupIntent intent) noexcept {
     require_owner_lane();
     auto found = sessions.find(id);
-    if(found == sessions.end() || !found->second->exposed) throw std::runtime_error("invalid_session: unknown or retired runtime/session");
-    if(!cleanup_retry && found->second.read()->output_release.started()) throw std::runtime_error("invalid_session: output cleanup pending");
-    return SessionScope{this, id, &found->second};
+    if(found == sessions.end()) return SessionLookup{LookupFailure::unknown_or_retired};
+    std::optional<LookupFailure> failure;
+    {
+      auto read = found->second.read();
+      failure = ::pal::shell::domain::lookup_failure({true, read->exposed, read->output_release.started(), intent});
+    }
+    if(failure) return SessionLookup{*failure};
+    return SessionLookup{SessionScope{this, id, &found->second}};
+  }
+  [[nodiscard]] SessionLookup lookup_or_reject(RequestIdentity request, SessionIdentity id, LookupIntent intent = LookupIntent::observation) {
+    auto result = lookup(id, intent);
+    if(!result) fail(request.value(), std::string(::pal::shell::domain::lookup_diagnostic(result.failure())));
+    return result;
   }
   id_t now() {
     uv_update_time(&loop);
@@ -876,8 +911,9 @@ struct Engine::Impl {
         if(!cleanup_failure) break;
       }
       if(item == completed.end()) {
-        if(cleanup_failure) throw std::runtime_error("result_capacity: " + cleanup_failure->diagnostic());
-        throw std::runtime_error("result_capacity: wait for running sessions or acknowledge/release completed results");
+        if(cleanup_failure) fail(s->initial_request.value(), "result_capacity: " + cleanup_failure->diagnostic());
+        else reject(s->initial_request, LocalStateRejection::result_capacity);
+        return;
       }
       retire_session(*item);
       completed.erase(item);
@@ -1018,7 +1054,8 @@ void Engine::launch(id_t request, std::string shell, std::string command, std::s
 void Engine::read(id_t request, id_t id, int wait_ms) {
   if(wait_ms < 0) throw std::invalid_argument("negative wait budget");
   impl_->post(request, [=, this] {
-    auto session = impl_->lookup(SessionIdentity{id});
+    auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
+    if(!session) return;
     if(session->result.finished()) impl_->emit(impl_->snapshot(session.view(), RequestIdentity{request}));
     else impl_->timer(session.view(), Impl::TimerKind::wait, wait_ms, RequestIdentity{request});
   });
@@ -1026,8 +1063,9 @@ void Engine::read(id_t request, id_t id, int wait_ms) {
 void Engine::watch(id_t request, id_t id, int wait_ms, int extend_by_ms) {
   if(wait_ms <= 0 || wait_ms > 300000 || extend_by_ms < 0) throw std::invalid_argument("invalid watch budget");
   impl_->post(request, [=, this] {
-    auto s = impl_->lookup(SessionIdentity{id});
-    if(s->result.exit_seen()) throw std::runtime_error("session_not_running: process has exited");
+    auto s = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
+    if(!s) return;
+    if(s->result.exit_seen()) return impl_->reject(RequestIdentity{request}, LocalStateRejection::process_exited);
     auto clock_result = s->lifecycle.watch(impl_->now(), wait_ms, extend_by_ms);
     if(!clock_result.applied()) {
       impl_->fail(request, std::string(clock_result.diagnostic()));
@@ -1042,8 +1080,9 @@ void Engine::watch(id_t request, id_t id, int wait_ms, int extend_by_ms) {
 void Engine::extend(id_t request, id_t id, int extend_by_ms) {
   if(extend_by_ms <= 0) throw std::invalid_argument("positive extension required");
   impl_->post(request, [=, this] {
-    auto s = impl_->lookup(SessionIdentity{id});
-    if(s->result.exit_seen()) throw std::runtime_error("session_not_running: process has exited");
+    auto s = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
+    if(!s) return;
+    if(s->result.exit_seen()) return impl_->reject(RequestIdentity{request}, LocalStateRejection::process_exited);
     auto clock_result = s->lifecycle.extend(impl_->now(), extend_by_ms);
     if(!clock_result.applied()) {
       impl_->fail(request, std::string(clock_result.diagnostic()));
@@ -1055,7 +1094,8 @@ void Engine::extend(id_t request, id_t id, int extend_by_ms) {
 }
 void Engine::unwatch(id_t request, id_t id) {
   impl_->post(request, [=, this] {
-    auto s = impl_->lookup(SessionIdentity{id});
+    auto s = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
+    if(!s) return;
     auto clock_result = s->lifecycle.unwatch();
     if(!clock_result.applied()) {
       impl_->fail(request, std::string(clock_result.diagnostic()));
@@ -1068,10 +1108,11 @@ void Engine::unwatch(id_t request, id_t id) {
 }
 void Engine::write(id_t request, id_t id, std::string input) {
   impl_->post(request, [this, request, id, input = std::move(input)] {
-    auto session = impl_->lookup(SessionIdentity{id});
+    auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
+    if(!session) return;
     if(!session->tty || !session->output || session->result.exit_seen() || session->stop_cause != StopCause::none)
-      throw std::runtime_error("stdin_closed: no writable PTY");
-    if(session->input.size() + input.size() > 65536) throw std::runtime_error("input buffer full");
+      return impl_->reject(RequestIdentity{request}, LocalStateRejection::stdin_closed);
+    if(session->input.size() + input.size() > 65536) return impl_->reject(RequestIdentity{request}, LocalStateRejection::input_buffer_full);
     session->input += input;
     impl_->arm(session->output);
     auto event = impl_->snapshot(session.view(), RequestIdentity{request});
@@ -1082,28 +1123,31 @@ void Engine::write(id_t request, id_t id, std::string input) {
 void Engine::resize(id_t request, id_t id, int rows, int columns) {
   if(rows < 1 || columns < 1 || rows > 65535 || columns > 65535) throw std::invalid_argument("invalid terminal size");
   impl_->post(request, [=, this] {
-    auto session = impl_->lookup(SessionIdentity{id});
-    if(!session->tty || !session->output || session->result.exit_seen()) throw std::runtime_error("no live PTY");
+    auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
+    if(!session) return;
+    if(!session->tty || !session->output || session->result.exit_seen()) return impl_->reject(RequestIdentity{request}, LocalStateRejection::no_live_pty);
 #ifdef _WIN32
-    throw std::runtime_error("pty_unsupported: Windows prototype has no ConPTY");
+    return impl_->reject(RequestIdentity{request}, LocalStateRejection::pty_unsupported);
 #else
         winsize size{}; size.ws_row = rows; size.ws_col = columns;
-        if (ioctl(session->output->fd, TIOCSWINSZ, &size)) throw std::runtime_error("resize failed");
+        if (ioctl(session->output->fd, TIOCSWINSZ, &size)) return impl_->reject(RequestIdentity{request}, LocalStateRejection::resize_failed);
 #endif
     impl_->emit(impl_->snapshot(session.view(), RequestIdentity{request}));
   });
 }
 void Engine::terminate(id_t request, id_t id) {
   impl_->post(request, [=, this] {
-    auto session = impl_->lookup(SessionIdentity{id});
+    auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
+    if(!session) return;
     if(!session->result.finished()) session->controller->cancel(true);
     impl_->emit(impl_->snapshot(session.view(), RequestIdentity{request}));
   });
 }
 void Engine::release(id_t request, id_t id) {
   impl_->post(request, [=, this] {
-    auto session = impl_->lookup(SessionIdentity{id}, true);
-    if(!session->result.finished()) throw std::runtime_error("session still running; terminate first");
+    auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id}, Impl::LookupIntent::cleanup_retry);
+    if(!session) return;
+    if(!session->result.finished()) return impl_->reject(RequestIdentity{request}, LocalStateRejection::session_running);
     if(auto failure = impl_->release_files(session.view())) {
       impl_->fail(request, failure->diagnostic());
       return;
@@ -1128,7 +1172,7 @@ void Engine::release_output(id_t request, id_t id) {
     // Handoff acknowledgement can be retried after the first reply is lost.
     if(found != impl_->sessions.end()) {
       auto session = impl_->live_session(session_id);
-      if(!session->result.finished()) throw std::runtime_error("output is still being written");
+      if(!session->result.finished()) return impl_->reject(RequestIdentity{request}, LocalStateRejection::output_writing);
       if(auto failure = impl_->release_files(session.view())) {
         impl_->fail(request, failure->diagnostic());
         return;
@@ -1145,7 +1189,8 @@ void Engine::release_output(id_t request, id_t id) {
 }
 void Engine::acknowledge(id_t request, id_t id, bool terminal) {
   impl_->post(request, [=, this] {
-    auto session = impl_->lookup(SessionIdentity{id});
+    auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
+    if(!session) return;
     session->delivered = true;
     if(terminal && session->result.finished()) session->result_delivered = true;
     Event event;
@@ -1192,7 +1237,7 @@ void Engine::acquire_write(id_t request) {
 }
 void Engine::release_write(id_t request, id_t lease) {
   impl_->post(request, [=, this] {
-    if(!impl_->write_leases.erase(lease)) throw std::runtime_error("invalid write lease");
+    if(!impl_->write_leases.erase(lease)) return impl_->reject(RequestIdentity{request}, LocalStateRejection::invalid_write_lease);
     Event event;
     event.request = request;
     event.status = control_status_name(ControlStatus::write_released);

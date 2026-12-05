@@ -76,6 +76,26 @@ class BackendTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'stdin_pty_conflict'):
             self.runtime.run_with_stdin(next(self.ids), '/bin/sh', 'true', '', True, 5000, 0, 4096, '')
 
+    def test_existing_rejections_do_not_change_session(self):
+        running = self.run_shell('sleep .2', wait=0)
+        sid = running['session_id']
+        self.assertEqual(running['status'], 'running')
+        cases = (
+            ('release', (sid,), 'session still running; terminate first'),
+            ('release_output', (running['output_id'],), 'output is still being written'),
+            ('write', (sid, 'fixture'), 'stdin_closed: no writable PTY'),
+            ('resize', (sid, 24, 80), 'no live PTY'),
+            ('release_write', (99999999,), 'invalid write lease'),
+        )
+        for method, args, expected in cases:
+            refusal = self.call(method, *args)
+            self.assertEqual((refusal['status'], refusal['error']), ('rejected', expected))
+        terminal = self.call('read', sid, 5000)
+        self.assertEqual(terminal['status'], 'exited')
+        self.call('release_output', terminal['output_id'])
+        retired = self.call('read', sid, 0)
+        self.assertEqual(retired['error'], 'invalid_session: unknown or retired runtime/session')
+
     def test_clock_rejections_preserve_original_observation(self):
         running = self.run_shell('sleep .2', wait=0)
         self.assertEqual(running['status'], 'running')

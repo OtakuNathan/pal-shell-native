@@ -796,3 +796,27 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   267 passed / 1 skipped、legacy 3/3；ASan/UBSan actual bridge/join
   2/2，Release native join Valgrind 1,242 alloc / 1,242 free、
   0 bytes at exit / 0 errors。未上线。
+
+### Local Session acquisition与普通拒绝
+
+- 实际 owner 的 `lookup` 返回 move-only SessionScope 或
+  SessionLookupFailure；调用者只在成功后取得 scoped Lease/access。
+  LookupIntent 区分普通观察与既有 cleanup retry，不因失败拿到
+  新 owner 或扩大权限。RO borrow 在 pin 之前归还；跨线程仍只传
+  typed ID。未知/未暴露/已退役和 cleanup pending 不抛异常，
+  按原 diagnostic 返回明确拒绝。没有改变任何 admission guard。
+- 原普通本地状态拒绝（process exited、PTY unavailable、
+  running output、无效 compatibility write token、result capacity）
+  改用 closed LocalStateRejection 表并直接 emit 原 failure receipt。
+  已有条件与原文案保持；容量清理失败仍保留真实 diagnostic，
+  不启动新任务、不改变原 owner。Synchronous ABI validation、
+  libuv/process/allocator setup 的 exception debt 仍在。
+- Pure lookup truth table 验证 16 种 facts/intent 组合；原 Engine
+  ingress 与 output cleanup fixture 覆盖真实未知/退役/cleanup
+  pending/retry 边界。新增 backend benign fixture 验证 disallowed
+  controls 只返回原拒绝、不改变进程结果，退役 ID 仍拒绝。
+  无新增执行、权限、远端路由或工具面。
+- 本机 CTest 49/49、worker 151 passed / 1 skipped、host
+  267 passed / 1 skipped、legacy 3/3；lookup/ingress/cleanup
+  ASan/UBSan 3/3，Release ingress Valgrind 6,301 alloc /
+  6,301 free、0 bytes at exit、0 errors。未上线。
