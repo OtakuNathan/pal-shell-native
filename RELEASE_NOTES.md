@@ -1,3 +1,14 @@
+## 0.9.2 — Stable model-facing shell contract
+
+- The privileged-command field and guidance describe only user-visible
+  behavior: single approved execution, non-PTY, target authorization,
+  explicit result. Backend topology and helper implementation remain
+  internal, with failures reported by the execution receipt.
+- No change to the 0.9.1 worker, authorization, routing or shell semantics.
+  This is an intentional provider tool description change; activate at
+  a safe Compact/continuity boundary rather than reusing incompatible
+  opaque reasoning from the previous frozen surface.
+
 ## 0.9.1 — Native resident compatibility and shared privilege path
 
 - The package acceptance hook checks current resident control/observation

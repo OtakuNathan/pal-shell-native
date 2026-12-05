@@ -2,6 +2,13 @@
 from pal.execution.tool_facade import NextToolHint, ToolGuidance
 
 
+# Model-facing capability contract. Keep mechanism, worker topology and
+# authorization configuration out of the frozen provider tool description.
+PRIVILEGED_COMMAND_DESCRIPTION = (
+    "Request one privileged command with human approval; requires tty=false. "
+    "Put the command itself in cmd, without a sudo prefix. Approval does not guarantee execution success."
+)
+
 SHELL_RESULT_GUIDANCE = (
     "kind=complete means a shell result was returned, not that the command succeeded. "
     "effect=applied means execution or control took effect; it does not confirm task success. "
@@ -106,10 +113,9 @@ REMOTE_RUN_GUIDANCE = RUN_GUIDANCE.model_copy(update={
         "SSH success alone is neither remote enrollment nor permission to install a worker or edit target configuration. "
     ) + RUN_GUIDANCE.use_when + (
         " Use sudo=true and tty=false for one privileged command, with cmd containing the command itself without a sudo prefix. "
-        "Every privileged command requires approval from the originating authenticated user. Local privilege requires the configured same-machine authenticated worker; missing configuration is a refusal. Linux supports fixed APT actions by default; "
-        "general commands (including pacman) require shell_command enabled in both the worker and protected helper policy. "
-        "Ordinary Linux execution blocks setuid/file-capability elevation, including sudo inside scripts or PTYs; it never retries with privilege. "
-        "Inspect list_targets for configured management support."
+        "Each privileged request requires approval from the originating authenticated user and must be allowed by the target. "
+        "Approval does not guarantee execution success. Ordinary execution never automatically retries with privilege. "
+        "Inspect the returned status and list_targets for availability."
     ),
     "do_not_use_when": RUN_GUIDANCE.do_not_use_when + (
         " read_file, edit_file and write_file accept the same target IDs and exact aliases. Use the target shell "

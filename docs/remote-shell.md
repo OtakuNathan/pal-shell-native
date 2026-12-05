@@ -198,14 +198,14 @@ file-output behavior. The model's display budget is separate from these limits.
 ## Configuration and offline installation
 
 Install matching versions of Pal and the independently built native package on
-Pal's machine, then install the companion `plugin-remote-0.9.1.palpkg` into its
+Pal's machine, then install the companion `plugin-remote-0.9.2.palpkg` into its
 runtime. Hub/Slot and the plugin manifest are maintained in the native repository,
 not shipped inside Pal or the remote worker binary. Build and install with the
 existing package manager:
 
 ```sh
 python ../pal-shell-native/packaging/build_palpkg.py --output ../pal-shell-native/dist ../pal-shell-native/wheelhouse/*.whl
-pal package install ../pal-shell-native/dist/plugin-remote-0.9.1.palpkg --runtime-root <runtime-root>
+pal package install ../pal-shell-native/dist/plugin-remote-0.9.2.palpkg --runtime-root <runtime-root>
 ```
 
 If upgrading a runtime that previously provisioned the built-in `remote`, perform

@@ -16,12 +16,12 @@ from pal.shared import RuntimeStatus, capability_action, capability_node
 from .output_contract import PendingOutput, output_result
 from .skills import NativePluginProvider
 from .tools import RunInput, SessionInput, session_argument_schema
-from .guidance import REMOTE_RUN_GUIDANCE, RESIDENT_SESSION_GUIDANCE
+from .guidance import PRIVILEGED_COMMAND_DESCRIPTION, REMOTE_RUN_GUIDANCE, RESIDENT_SESSION_GUIDANCE
 
 
 class NativeRunInput(RunInput):
     target: ExecutionTarget = Field(default=0, description=TARGET_DESCRIPTION)
-    sudo: bool = Field(default=False, description="Request one privileged command with human approval; requires tty=false. Put the command itself in cmd, without a sudo prefix. Local privilege requires the configured same-machine authenticated worker. Linux privileged commands require the action enabled in the protected helper policy.")
+    sudo: bool = Field(default=False, description=PRIVILEGED_COMMAND_DESCRIPTION)
 
 
 class RemoteStartInput(StrictToolModel):
@@ -36,7 +36,7 @@ class RemotePowerInput(StrictToolModel):
 
 
 class TargetRunInput(RunInput):
-    sudo: bool = Field(default=False, description="Request one privileged command with human approval; requires tty=false. Put the command itself in cmd, without a sudo prefix. Remote Linux requires the action enabled in its signed helper policy.")
+    sudo: bool = Field(default=False, description=PRIVILEGED_COMMAND_DESCRIPTION)
 
 
 class ListRemoteInput(StrictToolModel):

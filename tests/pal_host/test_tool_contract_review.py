@@ -144,3 +144,22 @@ def test_start_timeout_retains_both_complete_outputs(slot, tmp_path, monkeypatch
     assert str(tmp_path / 'stderr.log') in str(error.value)
     assert (tmp_path / 'stdout.log').read_text() == 'stdout cause\n'
     assert (tmp_path / 'stderr.log').read_text() == 'stderr cause\n'
+
+
+def test_privilege_facade_is_implementation_independent():
+    from pal_shell_native.capabilities import NativeRunInput, TargetRunInput
+    from pal_shell_native.guidance import PRIVILEGED_COMMAND_DESCRIPTION, REMOTE_RUN_GUIDANCE
+
+    expected = (
+        "Request one privileged command with human approval; requires tty=false. "
+        "Put the command itself in cmd, without a sudo prefix. Approval does not guarantee execution success."
+    )
+    assert PRIVILEGED_COMMAND_DESCRIPTION == expected
+    for schema in (NativeRunInput, TargetRunInput):
+        assert schema.model_json_schema()['properties']['sudo']['description'] == expected
+    guidance = REMOTE_RUN_GUIDANCE.use_when
+    assert "approval from the originating authenticated user" in guidance
+    assert "never automatically retries with privilege" in guidance
+    for implementation in ("signed helper", "protected helper", "same-machine authenticated worker",
+                           "noninteractive system sudo", "shell_command enabled", "setuid"):
+        assert implementation not in guidance

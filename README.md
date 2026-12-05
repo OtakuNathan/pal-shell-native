@@ -92,11 +92,11 @@ package checksum. Download the separate worker bundle when setting up a remote
 machine. The worker wheel is also available for development and worker hosts
 that run directly from a Python environment. [Release assets](https://github.com/OtakuNathan/pal-shell-native/releases)
 
-Install `plugin-remote-0.9.1.palpkg` using Pal's package installation flow. For
+Install `plugin-remote-0.9.2.palpkg` using Pal's package installation flow. For
 offline preparation:
 
 ```sh
-pal package install /absolute/path/to/plugin-remote-0.9.1.palpkg --runtime-root <runtime-root>
+pal package install /absolute/path/to/plugin-remote-0.9.2.palpkg --runtime-root <runtime-root>
 ```
 
 The package retains the `remote` plugin ID for upgrades from 0.4.0. Its entrypoint
@@ -320,7 +320,7 @@ active sessions and retained outputs; building/installing files does not reload 
 
 `pal_plugin/` owns the Native execution implementation, tools, session lifecycle
 adapter, Bunshin driver, remote Hub, target Slots, setup skill and manifest.
-It ships as `plugin-remote-0.9.1.palpkg`, with a standalone engine per platform
+It ships as `plugin-remote-0.9.2.palpkg`, with a standalone engine per platform
 and separate Hub RPC dependencies per supported Python ABI. The remote worker
 bundles still use protocol v3.
 
@@ -331,7 +331,7 @@ python packaging/build_palpkg.py --output dist wheelhouse/*.whl
 ```
 
 Use `--complete` when assembling a release with every supported platform and
-Python ABI. Use `pal package install dist/plugin-remote-0.9.1.palpkg --runtime-root <runtime-root>`
+Python ABI. Use `pal package install dist/plugin-remote-0.9.2.palpkg --runtime-root <runtime-root>`
 for offline preparation, or the running host's authorized package installation
 flow. Verify the installation's activation status. If it only prepared files,
 `manage_plugin(name="remote", operation="reload")` replaces the running generation

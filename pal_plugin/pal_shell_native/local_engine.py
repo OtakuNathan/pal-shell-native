@@ -20,7 +20,7 @@ from pal_shell_contracts.package_layout import packaged_engine, platform_key
 
 from . import local_wire
 
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 _RANGE = 1 << 20
 _FIRST = 1 << 47
 _END = 1 << 48

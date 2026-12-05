@@ -37,7 +37,7 @@ Inspect actual support and use the Windows prototype instructions in docs/remote
 
 On Pal's side verify the execution:extensions port and remote plugin discovery.
 Use `install_package` (or pal package install for offline preparation) with
-plugin-remote-0.9.1.palpkg. It contains the local engine and Hub RPC client.
+plugin-remote-0.9.2.palpkg. It contains the local engine and Hub RPC client.
 Check activation status and use an idle plugin reload if installation only
 prepared files. If the runtime still contains the retired managed
 plugins/_builtin/remote manifest, the first migration requires an offline CLI
