@@ -145,6 +145,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
     # driver separately proves the same reducer builds with exceptions off.
     target_include_directories(pal-shell-engine PRIVATE "${PAL_SHELL_JACQUARD_ROOT}/include" "${PAL_SHELL_LEASE_ROOT}")
     target_compile_definitions(pal-shell-engine PRIVATE PAL_SHELL_GENERATED_CLOCK=1)
+    if(TARGET pal-shell-local-worker)
+      target_include_directories(pal-shell-local-worker PRIVATE "${ff_SOURCE_DIR}" "${PAL_SHELL_JACQUARD_ROOT}/include")
+      target_compile_definitions(pal-shell-local-worker PRIVATE PAL_SHELL_GENERATED_CLOCK=1)
+    endif()
   endif()
   add_library(pal-shell-domain INTERFACE)
   target_include_directories(pal-shell-domain INTERFACE
@@ -192,6 +196,16 @@ if(PAL_SHELL_NATIVE_DOMAIN)
         add_test(NAME shell_engine_startup COMMAND shell_engine_startup_test)
         set_tests_properties(shell_engine_startup PROPERTIES TIMEOUT 30)
       endif()
+    endif()
+    add_executable(shell_reply_writer_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_reply_writer_emit PRIVATE SM_DEF="native/domain/reply_writer.inc")
+    target_link_libraries(shell_reply_writer_emit PRIVATE pal-shell-domain)
+    if(NOT WIN32)
+      add_executable(shell_local_reply_writer_test tests/local_reply_writer.cpp)
+      target_include_directories(shell_local_reply_writer_test PRIVATE . "${ff_SOURCE_DIR}" "${PAL_SHELL_JACQUARD_ROOT}/include")
+      target_link_libraries(shell_local_reply_writer_test PRIVATE uv_a Threads::Threads)
+      add_test(NAME shell_local_reply_writer COMMAND shell_local_reply_writer_test)
+      set_tests_properties(shell_local_reply_writer PROPERTIES TIMEOUT 30)
     endif()
     add_executable(shell_engine_ingress_test tests/engine_ingress.cpp)
     target_link_libraries(shell_engine_ingress_test PRIVATE pal-shell-domain Threads::Threads)
@@ -275,6 +289,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       add_test(NAME shell_session_result_gate_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_session_result_gate_emit>" "${PAL_SHELL_TLA_JAR}" ShellSessionResultGate OnlyJoinedFacts)
+      add_test(NAME shell_reply_writer_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_reply_writer_emit>" "${PAL_SHELL_TLA_JAR}" ShellReplyWriter NoEarlyJoin)
+      set_tests_properties(shell_reply_writer_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_engine_ingress_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_engine_ingress_emit>" "${PAL_SHELL_TLA_JAR}" ShellEngineIngress NoEarlyDrain)

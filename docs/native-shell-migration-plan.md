@@ -460,3 +460,33 @@ Shell Service，不能替代现有 Remote v3 或 local engine。
   ASan/UBSan 4/4；TSan pure/actual ingress 2/2，actual fixture
   另重复 20 次通过；Release Valgrind actual fixture 0 lost、
   0 bytes at exit、0 errors。均为 Linux 实测；其他平台未验收。
+
+### Local Reply writer：FF wake + libuv writable owner
+
+- 在 generated profile 的实际私有 local worker 中，reply frame 的
+  写入由单独 owner lane 上的 FF uv executor + libuv poll 管理，
+  不再运行原 blocking send/CV writer。FF wake coalescing 只投递一个
+  pending notification；只有 owner 持有 active frame/offset，遇到
+  EAGAIN 让出 lane，收到 writable 后继续原 offset。
+- 保留 1 MiB wire frame 上限、8 MiB queued bytes（不含已取出的 active
+  frame）、原 FIFO 出队和失败断开行为，未额外引入 frame-count cap。
+  两个 build profile 使用同一 frame assembler，wire 没有改变。
+  libuv 初始化现有 socket 会设为 nonblocking，因此私有 reader
+  在 EAGAIN 时 poll/read，原同步 read 边界、帧检查和业务 routing
+  不变。没有新增网络连接、方法、权限或重试。
+- 新 Jacquard `ShellReplyWriter` 生成 Open / Stopping / HandleClosed /
+  Joined topology。stop 只有一个 winner，关闭 admission 并 shutdown
+  原 socket，FF 接受 close work 并 drain 先前 wake；实际 UV close
+  callback 确认后 host 才能完成 join。初始化失败也先 drain 已创建
+  的 executor handle。TLC generated relation + guarded budget /
+  receipt 模型通过，缺失 receipt 的 mutant 被预期拒绝。
+- 生产者之间目前仍有一个短 deque publication mutex；仅用于字节
+  reservation/移动 frame，不持锁做 OS IO。它是下一步需清理的明确
+  债务，不宣称本阶段全部无锁。Legacy profile 保留明确旧 writer。
+- Socketpair fixture 不提交命令、不连接远端，覆盖 partial send、
+  EAGAIN 后续写、精确 queued byte cap、压力 disconnect、
+  多 producer 逐帧一致性/顺序、重复 stop、peer failure 和 init failure。
+- 本机最终 CTest 32/32，worker 143 passed / 1 skipped，host 267 passed /
+  1 skipped，legacy CTest 3/3。Passive writer fixture ASan/UBSan
+  重复 20 次通过、TSan 重复 20 次通过；Release Valgrind 317 alloc /
+  317 free，退出时 0 bytes，0 errors。仍仅 Linux 实测。

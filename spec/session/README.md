@@ -38,3 +38,13 @@ authorization, FF queue-progress, or physical OS handle proof. The actual FF
 queue capacity, callback reentrancy, producer/close races, and drain receipts are
 covered by the native runtime fixture; the physical handle ledger remains
 `ShellPhysicalJoin`.
+
+## Local reply writer
+
+`ShellReplyWriter` is generated from `native/domain/reply_writer.inc`.
+Its guarded extension bounds the number of pending bytes (not the active,
+partially sent frame) and distinguishes logical stop, OS poll close receipt,
+and owner join. The unsafe receipt mutant must violate `NoEarlyJoin`.
+Readiness, partial nonblocking sends, FIFO/per-producer order, queue pressure,
+and peer teardown are verified separately by the socketpair fixture. This
+model is not a proof of the peer receiving or admitting an operation.
