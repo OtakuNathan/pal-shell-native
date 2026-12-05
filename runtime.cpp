@@ -5,6 +5,7 @@
 #include "native/domain/engine_handle_join.hpp"
 #include "native/contract/identity.hpp"
 #ifdef PAL_SHELL_GENERATED_CLOCK
+#include "native/domain/engine_ingress.hpp"
 #include <lease/lease.hpp>
 #endif
 #include <cstdio>
@@ -28,7 +29,9 @@
 #include <filesystem>
 #endif
 #include <map>
+#ifndef PAL_SHELL_GENERATED_CLOCK
 #include <mutex>
+#endif
 #include <set>
 #include <signal.h>
 #include <stdexcept>
@@ -233,8 +236,14 @@ struct Engine::Impl {
 #ifndef NDEBUG
   std::thread::id reactor_identity;
 #endif
+#ifdef PAL_SHELL_GENERATED_CLOCK
+  using Ingress = ::pal::shell::domain::EngineIngress;
+  Ingress ingress;
+#else
   std::mutex ingress;
-  bool closed = false, stopping = false;
+  bool closed = false;
+#endif
+  bool stopping = false;
   // External requests cannot consume the slots needed by process completions,
   // FF continuations (at most 32 live sessions), and shutdown.
   static constexpr unsigned ingress_capacity = 256;
@@ -344,19 +353,57 @@ struct Engine::Impl {
     event.error = error;
     emit(std::move(event));
   }
+#ifdef PAL_SHELL_GENERATED_CLOCK
+  struct PublishScope final {
+    Ingress* gate;
+    explicit PublishScope(Ingress* admitted) noexcept : gate(admitted) {}
+    PublishScope(const PublishScope&) = delete;
+    PublishScope& operator=(const PublishScope&) = delete;
+    ~PublishScope() noexcept { require_lifecycle_transition(gate->published()); }
+  };
+  bool reserve_request() noexcept {
+    auto count = queued.load(std::memory_order_relaxed);
+    while(count < ingress_capacity) {
+      if(queued.compare_exchange_weak(count, count + 1, std::memory_order_relaxed)) return true;
+    }
+    return false;
+  }
+#endif
   template <class F> void post(id_t request, F work) {
+#ifdef PAL_SHELL_GENERATED_CLOCK
+    switch(ingress.acquire_post()) {
+    case Ingress::PostResult::accepted:
+      break;
+    case Ingress::PostResult::closed:
+      throw std::runtime_error("shell runtime is closed");
+    case Ingress::PostResult::unbound:
+      throw std::runtime_error("bind a callback before submitting work");
+    case Ingress::PostResult::capacity:
+      throw std::runtime_error("shell request queue capacity exceeded");
+    }
+    PublishScope publication{&ingress};
+#else
     std::lock_guard<std::mutex> lock(ingress);
     if(closed) throw std::runtime_error("shell runtime is closed");
     if(!notifier) throw std::runtime_error("bind a callback before submitting work");
     if(queued.load(std::memory_order_relaxed) >= ingress_capacity) throw std::runtime_error("shell request queue capacity exceeded");
+#endif
     ff::task_wrapper_sbo task([this, request, work = std::move(work)]() mutable noexcept {
       queued.fetch_sub(1, std::memory_order_relaxed);
       try {
         work();
       } catch(const std::exception& e) { fail(request, e.what()); }
     });
+#ifdef PAL_SHELL_GENERATED_CLOCK
+    if(!reserve_request()) throw std::runtime_error("shell request queue capacity exceeded");
+    // The public request boundary is always asynchronous. An owner callback
+    // may submit another event without recursive notifier delivery.
+    const bool dispatched = executor->try_dispatch_batch(&task, 1) == 1;
+#else
     queued.fetch_add(1, std::memory_order_relaxed);
-    if(!executor->try_dispatch(std::move(task))) {
+    const bool dispatched = executor->try_dispatch(std::move(task));
+#endif
+    if(!dispatched) {
       queued.fetch_sub(1, std::memory_order_relaxed);
       throw std::runtime_error("shell executor admission closed");
     }
@@ -797,25 +844,37 @@ struct Engine::Impl {
     for(const auto& item : sessions) ids.values[ids.count++] = item.first;
     return ids;
   }
+  void schedule_shutdown() noexcept {
+    executor->dispatch(ff::task_wrapper_sbo([this]() noexcept {
+      stopping = true;
+      for(auto id : live_ids()) {
+        auto found = sessions.find(id);
+        if(found != sessions.end()) {
+          auto session = live_session(id);
+          if(!session->result.finished()) session->controller->cancel(true);
+        }
+      }
+      maybe_shutdown();
+    }));
+  }
   void shutdown() {
+#ifdef PAL_SHELL_GENERATED_CLOCK
+    if(!ingress.close()) return;
+    require_lifecycle_transition(ingress.wait_and_drain());
+    schedule_shutdown();
+#else
     {
       std::lock_guard<std::mutex> lock(ingress);
       if(closed) return;
       closed = true;
-      executor->dispatch(ff::task_wrapper_sbo([this]() noexcept {
-        stopping = true;
-        for(auto id : live_ids()) {
-          auto found = sessions.find(id);
-          if(found != sessions.end()) {
-            auto session = live_session(id);
-            if(!session->result.finished()) session->controller->cancel(true);
-          }
-        }
-        maybe_shutdown();
-      }));
+      schedule_shutdown();
     }
+#endif
     reactor.join();
     notifier = {};
+#ifdef PAL_SHELL_GENERATED_CLOCK
+    require_lifecycle_transition(ingress.joined());
+#endif
   }
 };
 
@@ -824,9 +883,16 @@ thread_local Engine::Impl* Engine::Impl::delivering = nullptr;
 Engine::Engine(unsigned capacity, id_t first, id_t end, std::string directory) : impl_(std::make_unique<Impl>(capacity, first, end, std::move(directory))) {}
 Engine::~Engine() = default;
 void Engine::bind(std::function<void(const Event&)> notifier) {
+#ifdef PAL_SHELL_GENERATED_CLOCK
+  if(!impl_->ingress.begin_bind()) throw std::runtime_error("callback already bound or runtime closed");
+  const bool ready = static_cast<bool>(notifier);
+  impl_->notifier = std::move(notifier);
+  Impl::require_lifecycle_transition(impl_->ingress.finish_bind(ready));
+#else
   std::lock_guard<std::mutex> lock(impl_->ingress);
   if(impl_->closed || impl_->notifier) throw std::runtime_error("callback already bound or runtime closed");
   impl_->notifier = std::move(notifier);
+#endif
 }
 void Engine::run(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms, int inline_limit) {
   run_limited(request, std::move(shell), std::move(command), std::move(cwd), tty, wait_ms, timeout_ms, inline_limit, 0);

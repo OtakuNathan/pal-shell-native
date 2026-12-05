@@ -427,3 +427,36 @@ Shell Service，不能替代现有 Remote v3 或 local engine。
 - 此批只处理 cold startup；原 ingress mutex、local Reply writer、
   运行期异常以及业务 FF graph 仍需后续独立处理。没有更改命令、
   权限、工具 schema、remote protocol 或线上进程。
+
+### Engine 热路径 ingress：generated publication gate + FF
+
+- staged generated profile 不再在 Engine 的 bind/post/close 上使用
+  mutex。绑定、打开、关闭、等待 bind 完成、drain、join 的 topology
+  由 `ShellEngineIngress` Jacquard 生成。固定 Jacquard pin 尚未提供
+  atomic runtime；实际 gate 将生成的 deterministic relation 和
+  outstanding publisher count 一起 CAS，不维护第二份 topology。
+- 一次已进入发布边界的调用必须先完成 FF handoff（或明确失败），
+  再归还 scope receipt。host close 先禁止新发布，等 publisher
+  归零，再排入同一 FF queue 的 shutdown；物理 join 仍由原
+  Session/UV ledger 负责。同步 close 是唯一 wait 边界，owner loop
+  与普通 publisher 不等待它；调用者仍负责 Engine 对象自身的外部
+  生命周期（不能与正在调用成员函数的线程同时销毁对象）。
+- 外部请求继续有 256 个 queued slots 上限，计数 CAS 保留原容量；
+  FF continuation / close 的额外空间不转化为外部请求容量。
+  普通 ingress 用 FF batch enqueue 的单元素路径，保证不在 notifier
+  内递归 inline delivery。原有 unbound/closed/capacity 文案保持。
+- TLC 生成关系、guarded safe、NoEarlyDrain mutant 通过。pure gate
+  fixture 覆盖 bind/close overlap、8 个并行 publisher 的 drain
+  barrier；实际 Engine fixture 只查询不存在的本地 session，
+  覆盖 callback reentrancy、8 个 producer 共 400 次提交（256 接受，
+  144 明确拒绝）、close drain 以及每轮 16 次发布/close race。
+  实际 race fixture 连续 50 次通过；所有已接收请求恰好返回一次
+  原错误回执，未增加执行方法或权限。
+- Legacy profile 保留原显式编译时 mutex adapter。尚未声称所有
+  target/transport 或全部基础库无锁。并未修改 local wire/protocol、
+  remote service、工具 schema、受保护授权或上线代码。
+- 最终本机 CTest 30/30（正式模型含预期 mutant），worker 143 passed /
+  1 skipped，host 267 passed / 1 skipped，legacy CTest 3/3。
+  ASan/UBSan 4/4；TSan pure/actual ingress 2/2，actual fixture
+  另重复 20 次通过；Release Valgrind actual fixture 0 lost、
+  0 bytes at exit、0 errors。均为 Linux 实测；其他平台未验收。

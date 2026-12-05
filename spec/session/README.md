@@ -24,3 +24,17 @@ those require the corresponding native and host regressions.
 
 The checked TLC jar is version 2.19 (08 August 2024, revision 5a47802), SHA256
 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`.
+
+## Local Engine ingress publication lifetime
+
+`ShellEngineIngress` is generated from `native/domain/engine_ingress.inc`.
+The checked implementation reduces this exact deterministic relation and
+publisher count together in one atomic compare-exchange. The guarded model
+bounds outstanding publishers, requires a registered callback before admission,
+separates an overlapping bind from ordinary close, and proves that Drain/Join
+cannot precede publication receipts. The `RequireDrain=FALSE` mutant must violate
+`NoEarlyDrain`. This is a publication lifetime model, not an operation
+authorization, FF queue-progress, or physical OS handle proof. The actual FF
+queue capacity, callback reentrancy, producer/close races, and drain receipts are
+covered by the native runtime fixture; the physical handle ledger remains
+`ShellPhysicalJoin`.

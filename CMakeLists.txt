@@ -193,6 +193,20 @@ if(PAL_SHELL_NATIVE_DOMAIN)
         set_tests_properties(shell_engine_startup PROPERTIES TIMEOUT 30)
       endif()
     endif()
+    add_executable(shell_engine_ingress_test tests/engine_ingress.cpp)
+    target_link_libraries(shell_engine_ingress_test PRIVATE pal-shell-domain Threads::Threads)
+    add_test(NAME shell_engine_ingress COMMAND shell_engine_ingress_test)
+    set_tests_properties(shell_engine_ingress PROPERTIES TIMEOUT 30)
+    if(PAL_SHELL_GENERATED_CLOCK)
+      add_executable(shell_engine_ingress_runtime_test tests/engine_ingress_runtime.cpp)
+      target_include_directories(shell_engine_ingress_runtime_test PRIVATE .)
+      target_link_libraries(shell_engine_ingress_runtime_test PRIVATE pal-shell-engine)
+      add_test(NAME shell_engine_ingress_runtime COMMAND shell_engine_ingress_runtime_test)
+      set_tests_properties(shell_engine_ingress_runtime PROPERTIES TIMEOUT 30)
+    endif()
+    add_executable(shell_engine_ingress_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_engine_ingress_emit PRIVATE SM_DEF="native/domain/engine_ingress.inc")
+    target_link_libraries(shell_engine_ingress_emit PRIVATE pal-shell-domain)
     add_executable(shell_physical_join_test tests/physical_join.cpp)
     target_link_libraries(shell_physical_join_test PRIVATE pal-shell-domain)
     add_test(NAME shell_physical_join COMMAND shell_physical_join_test)
@@ -261,6 +275,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       add_test(NAME shell_session_result_gate_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_session_result_gate_emit>" "${PAL_SHELL_TLA_JAR}" ShellSessionResultGate OnlyJoinedFacts)
+      add_test(NAME shell_engine_ingress_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_engine_ingress_emit>" "${PAL_SHELL_TLA_JAR}" ShellEngineIngress NoEarlyDrain)
+      set_tests_properties(shell_engine_ingress_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_physical_join_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_physical_join_emit>" "${PAL_SHELL_TLA_JAR}" ShellPhysicalJoin NoEarlyJoin)
