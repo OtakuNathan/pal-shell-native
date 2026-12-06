@@ -499,6 +499,11 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       target_link_options(shell_file_text_test PRIVATE -Wl,--wrap=uv_queue_work -Wl,--wrap=_ZnwmRKSt9nothrow_t -Wl,--wrap=_ZnamRKSt9nothrow_t)
       add_test(NAME shell_file_text COMMAND shell_file_text_test)
       set_tests_properties(shell_file_text PROPERTIES TIMEOUT 30)
+      add_executable(shell_file_cancellation_test tests/file_cancellation.cpp)
+      target_link_libraries(shell_file_cancellation_test PRIVATE pal-shell-file-logical)
+      target_link_options(shell_file_cancellation_test PRIVATE -Wl,--wrap=uv_queue_work -Wl,--wrap=uv_cancel -Wl,--wrap=posix_memalign)
+      add_test(NAME shell_file_cancellation COMMAND shell_file_cancellation_test)
+      set_tests_properties(shell_file_cancellation PROPERTIES TIMEOUT 30)
       add_executable(shell_file_io_test tests/file_io.cpp)
       target_link_libraries(shell_file_io_test PRIVATE pal-shell-file-logical)
       target_link_options(shell_file_io_test PRIVATE -Wl,--wrap=uv_queue_work -Wl,--wrap=uv_fs_fstat
@@ -915,6 +920,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
         "${SHELL_FILE_NATIVE}/tests/file_read_models.py" "${PAL_SHELL_TLA_JAR}" "${SHELL_FILE_NATIVE}/spec"
         "$<TARGET_FILE:shell_file_read_emit>")
       set_tests_properties(shell_file_read_models PROPERTIES TIMEOUT 180)
+      add_test(NAME shell_file_cancel_models COMMAND "${Python3_EXECUTABLE}"
+        "${SHELL_FILE_NATIVE}/tests/file_cancel_models.py" "${PAL_SHELL_TLA_JAR}" "${SHELL_FILE_NATIVE}/spec"
+        "$<TARGET_FILE:shell_file_commit_emit>")
+      set_tests_properties(shell_file_cancel_models PROPERTIES TIMEOUT 180)
       add_test(NAME shell_file_logical_lane_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_file_logical_lane_emit>" "${PAL_SHELL_TLA_JAR}" ShellFileLogicalLane JoinedQuiescent)

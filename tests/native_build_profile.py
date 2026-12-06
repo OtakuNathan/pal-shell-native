@@ -13,6 +13,7 @@ try:
         assert native.FILE_IO_VERSION == 1, native.__file__
         assert native.FILE_READ_VERSION == 1, native.__file__
         assert native.FILE_TEXT_VERSION == 1, native.__file__
+        assert native.FILE_CANCEL_VERSION == 1, native.__file__
         owner = native.FileAuthority(1)
         assert owner.status() == 0
         from pathlib import Path

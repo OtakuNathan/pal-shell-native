@@ -74,6 +74,20 @@ class FileWorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.worker.handle('file_blob_release', {'blob': ref['blob']})
         return oid, result
 
+    async def test_file_cancel_targets_original_scope_and_retains_completed_receipt(self):
+        path = self.root / 'source'
+        path.write_text('content')
+        await self.sync(['read'])
+        oid, original = await self.execute('read', {'file_path': str(path)}, 'read')
+        reply = await self.worker.handle('file_cancel', {'operation_id': oid, 'scope': 'test'})
+        self.assertEqual(reply, {'requested': False})
+        self.assertEqual(await self.query(oid), original)
+        with self.assertRaises(RemoteError) as caught:
+            await self.worker.handle('file_cancel', {'operation_id': oid, 'scope': 'wrong'})
+        self.assertEqual(caught.exception.code, 'file_authority')
+        with self.assertRaises(RemoteError):
+            await self.worker.handle('file_cancel', {'operation_id': 'unknown', 'scope': 'test'})
+
     async def test_ack_visibility_revocation_and_exact_newlines(self):
         path = self.root / 'source.txt'
         path.write_bytes(b'\xef\xbb\xbfhello\r\nworld\r\n')

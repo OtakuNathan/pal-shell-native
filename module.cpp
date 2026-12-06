@@ -365,6 +365,10 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     Py_DECREF(result);
     return nullptr;
   }
+  if(PyModule_AddIntConstant(result, "FILE_CANCEL_VERSION", file_logical_version) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
   if(PyModule_AddIntConstant(result, "FILE_TEXT_VERSION", file_logical_version) < 0) {
     Py_DECREF(result);
     return nullptr;

@@ -188,11 +188,14 @@ public:
   file_logical::Receipt<::pal::native_v1::execution::file_io::Result> file_registry_io(::pal::native_v1::execution::file_io::Request request) noexcept {
     return file_backend_call<::pal::native_v1::execution::file_io::Operation>(std::move(request));
   }
+  ::pal::native_v1::execution::file_cancellation::Control file_registry_controller() const noexcept {
+    return ::pal::native_v1::execution::file_scope::Boundary::controller(this);
+  }
   template <class Operation> file_logical::Receipt<typename Operation::Result> file_backend_call(typename Operation::Request request) noexcept {
     namespace backend = ::pal::native_v1::execution::file_backend;
     using R = file_logical::Receipt<typename Operation::Result>;
-    return file_scope_call<R>([this, request = std::move(request)](auto sink) mutable noexcept {
-      backend::start<Operation>(&loop_, std::move(request), backend::Receiver<Operation, decltype(sink)>{std::move(sink)});
+    return file_scope_call<R>([this, request = std::move(request), control = file_registry_controller()](auto sink) mutable noexcept {
+      backend::start<Operation>(&loop_, std::move(request), backend::Receiver<Operation, decltype(sink)>{std::move(sink)}, control);
     });
   }
   file_logical::Receipt<::pal::native_v1::execution::file_text::Result> file_registry_text(::pal::native_v1::execution::file_text::Request request) noexcept {
@@ -202,7 +205,7 @@ public:
   file_registry_read_view(::pal::native_v1::execution::file_read::Request request) noexcept {
     namespace read = ::pal::native_v1::execution::file_read;
     using R = file_logical::Receipt<read::Result>;
-    return file_scope_call<R>([this, request = std::move(request)](auto sink) mutable noexcept {
+    return file_scope_call<R>([this, request = std::move(request), control = file_registry_controller()](auto sink) mutable noexcept {
       auto check = [this](read::Request const& request) {
         return stores_
             ->read([&](file_logical::StorePool const& pool) {
@@ -224,11 +227,11 @@ public:
           return pool.apply<file_logical::Status>(result.source.request.store, [&](file_logical::Store& store) { return read::publish(store, result); });
         });
       };
-      read::start(&loop_, std::move(request), std::move(check), std::move(authorize), std::move(publish), std::move(sink));
+      read::start(&loop_, std::move(request), std::move(check), std::move(authorize), std::move(publish), std::move(sink), control);
     });
   }
   template <class R, class Start> R file_scope_call(Start start) noexcept {
-    if(!file_scope_ || !file_scope_->inside()) return {Code::invalid};
+    if(!file_registry_controller()) return {Code::invalid};
     auto receipt = replies_.try_reserve();
     if(!receipt) return {Code::full};
     try {
@@ -262,7 +265,7 @@ public:
   template <class R, class F> R call(F function) noexcept {
     if(init_ != Code::ok) return {init_};
     if(on_owner()) return {Code::invalid};
-    const bool pinned = !(file_scope_ && file_scope_->inside());
+    const bool pinned = !file_registry_controller();
     if(pinned && !callers_.try_acquire()) return {Code::closed};
     struct Scope {
       FileLogicalLane* owner;

@@ -2370,3 +2370,55 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   support_cancel：必须保持 physical join 与 full-call pin，并保留
   已发生写入的 applied/durability 事实。FF 取消先到、物理完成晚到、
   写入已生效及 owner close 的组合需要实际故障验收。
+
+
+### FF 取消接入：已接纳的文件 operation
+
+- 配套 Pal `02adb8f0`，共同 read/I/O/text/CAS 适配器使用 scope 持有的
+  FF flow_controller，Registry 将该句柄绑定到运行中的 operation ID。
+  取消请求、soft/hard 标记和仲裁属于 FF；没有新建 executor 或业务
+  取消状态表。现有 uv_executor 仍负责 owner lane；awaitable 的后端
+  hook 调用 uv_cancel，FF retained lifetime / resume 机制保留。
+- FF 默认 eager cancel 会先完成 continuation。此适配器采用延迟完成的
+  delegate，真实 after-work 才发布结果；factory 的 access_delegate
+  类型显式对应该 delegate，避免转换回 eager base。最后一步直接
+  end 收取拥有式结果，防止后续 cancel-sensitive 节点丢掉已生效写入。
+  取消观察/计划清掉内容与 proof；CAS 保留 applied、directory_synced、
+  work_started、原 I/O stage/error 和 FF cancellation kind。已生效
+  写入仍为 APPLIED / DO_NOT_RETRY，未开始和已接纳未知副作用分别返回。
+- 用 FF 公布的 control-block size/alignment 先预留内存，再构造 FF
+  handle，避免其通用 lite_ptr 在 exception-enabled image 中遇到分配
+  拒绝时抛异常。拒绝发生在 callback 接纳前，随后 scope 仍可成功。
+  Controller lookup 只读调用线程的 scope frame，不访问正在关闭的
+  optional Boundary。跨回调只携带 FF handle、拥有式值与已有 Lease。
+- Worker `file_cancel` 按原 scope/operation 定位，错误 scope 拒绝；
+  requested 只确认请求发出，原 operation 继续发布真实收据。现代
+  Worker 要求 FILE_CANCEL_VERSION=1，Pal 声明对应能力；本批 receipt
+  layouts 要求成对 native/Python artifact。全局 ABI/发布矩阵留待最终
+  发布验收，不接受把旧 layout 当新版解析或静默回退。
+- focused native fixture 覆盖控制器分配拒绝、soft/hard pre-cancel、
+  text/render/read/mkdir、已 applied/synced CAS、错 ID、重复请求及
+  扣住 callback 时 caller/close 仍等待。15项 codec 检查保留物理状态。
+  Jacquard-generated CAS topology 对拍及新 physical-join/effect guards
+  通过；两个独立 mutant 产生预期反例。checked / ASan / UBSan 通过，
+  关闭 default suppressions 的 Valgrind 为0 errors，三类 lost 均0，
+  200 bytes / 2 blocks Lease registry reachable。实际 -fno-exceptions
+  gate/registry/I/O/read/text 5个 driver 通过，不扩称整个 linked Runtime。
+- 在相同 detached source/artifact 上跑 focused 验收：真实 resident
+  binding 被 POSIX lock 扣住时收到 FF 取消，释放后仍交付 APPLIED、
+  directory_synced、work_started 和原 success stage，且不产生 manifest；
+  I/O + 禁止 reference 算法的 mutation 检查通过。双 DSO import order
+  实际 read/text 两项通过。源码稳定快照防止其他并行 Pal 迁移改变
+  验收版本。本轮此前的完整 CTest120/120、Worker228 passed / 2 skips
+  是历史检查；以下新验收节奏下不再逐批重复这些全量。
+- 取消目前针对已接纳的运行操作。等待 compatibility scope 的请求、
+  Python asyncio task cancellation、不可中断 backend 调用以及完整
+  native mutation 编排仍需收口；requested 不是立即停止或回滚承诺。
+  Phase 4/5/6 未完成，没有激活、push 或发布。
+
+### 后续验收节奏（用户明确要求）
+
+- 后续只运行与改动对应的 focused 编译、契约/生命周期检查；整个
+  Phase 6 接通后再统一全量。不再每个小增量反复跑完整 CTest、Worker、
+  Host 或 Pal 全量。仍保留必要的故障/取消/physical join 检查与源码
+  generated-relation 对拍；按完整业务链推进，减少临时兼容桥接。

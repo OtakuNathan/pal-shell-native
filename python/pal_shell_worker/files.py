@@ -24,7 +24,8 @@ class WorkerFiles:
         self.logical_owner = None
         if (getattr(native, 'FILE_LOGICAL_VERSION', 0) == 1 and getattr(native, 'FILE_REGISTRY_VERSION', 0) == 2
                 and getattr(native, 'FILE_COMMIT_VERSION', 0) == 1 and getattr(native, 'FILE_IO_VERSION', 0) == 1
-                and getattr(native, 'FILE_READ_VERSION', 0) == 1 and getattr(native, 'FILE_TEXT_VERSION', 0) == 1):
+                and getattr(native, 'FILE_READ_VERSION', 0) == 1 and getattr(native, 'FILE_TEXT_VERSION', 0) == 1
+                and getattr(native, 'FILE_CANCEL_VERSION', 0) == 1):
             owner = native.FileAuthority(32)
             try:
                 self.registry = FileRegistry(native_registry=NativeFileRegistry(owner,
@@ -110,6 +111,17 @@ class WorkerFiles:
             op.args.pop('args', None)
 
     async def handle(self, method, args):
+        if method == 'file_cancel':
+            oid = text(args.get('operation_id'), 'operation_id', limit=128)
+            scope = text(args.get('scope'), 'scope', limit=512)
+            op = self.worker.operations.get(oid)
+            if op is None or op.method != 'file_execute':
+                raise RemoteError('invalid_file_operation', 'No matching file operation')
+            if op.args.get('scope') != scope:
+                raise RemoteError('file_authority', 'File cancellation scope mismatch')
+            # Acknowledges the FF cancellation request, not physical completion.
+            # The original execution task retains and publishes its receipt.
+            return {'requested': False if op.state == 'complete' else self.registry.cancel(scope, oid)}
         if method == 'file_result_release':
             oid = text(args.get('operation_id'), 'operation_id', limit=128)
             op = self.worker.operations.get(oid)
