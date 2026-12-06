@@ -54,6 +54,9 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         self.shell = Shell()
         self.owner._shell = self.shell
         self.obs = self.owner.observations
+        from pal_shell_native.host_recovery import HostRecovery
+        await self.obs.recovery.close()
+        self.obs.recovery = HostRecovery(delay_unit=1)
         self.owner.sessions[7] = dict(committed=True, watching=True, watch_generation=0,
             origin_turn='t', budget=None, cmd='test', latest_status='running', output_offsets={})
         self.memory = MemoryService()
@@ -269,6 +272,23 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.obs.acking)
         self.assertNotIn(7, self.owner.sessions)
 
+    async def test_failed_ack_task_preparation_keeps_session_and_allows_a_real_ack(self):
+        event = Completion(7, 't', self.raw(status='exited'))
+        create = asyncio.create_task
+        def refused(coroutine):
+            if coroutine.cr_code.co_name == '_invoke':
+                raise MemoryError('injected ACK task preparation failure')
+            return create(coroutine)
+        with patch('asyncio.create_task', side_effect=refused), self.assertRaises(MemoryError):
+            self.obs.acknowledge(event)
+        await asyncio.sleep(0)
+        self.assertIn(7, self.owner.sessions)
+        self.assertFalse(self.obs.acking)
+        self.assertEqual(self.shell.acks, 0)
+        await self.obs.acknowledge(event)
+        self.assertEqual(self.shell.acks, 1)
+        self.assertNotIn(7, self.owner.sessions)
+
     async def test_instant_read_stagnation_ignores_clock_but_preserves_new_output(self):
         from pal.shared.tool_protocol import new_tool_call, ToolExecutionResult
         call = new_tool_call(name='read_shell_session', args={'session_id': 7, 'wait_ms': 0})
@@ -467,8 +487,7 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
             raise OSError('output file unavailable')
         self.shell.materialize = unavailable
         event = self.publish(status='exited', returncode=0, stdout_total=4)
-        with patch('pal_shell_native.recovery.RETRY_DELAYS', (0, 0)):
-            await self.prepared()
+        await self.prepared()
         self.project()
         before = self.memory.active_l1_turn('t')
         self.assertIn('output_error', before.messages[-1].text)
@@ -504,8 +523,7 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
             raise OSError('output unavailable')
         self.shell.materialize = unavailable
         self.publish(stdout_total=4)
-        with patch('pal_shell_native.recovery.RETRY_DELAYS', (0, 0)):
-            await self.prepared()
+        await self.prepared()
         self.project()
         self.assertFalse(self.owner.completion_blocked)
         self.shell.materialize = original

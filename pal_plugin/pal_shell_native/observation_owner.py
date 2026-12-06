@@ -63,6 +63,10 @@ class ObservationOwner:
         self.acking = {}
         self.ack_events = {}
         self.ack_wakeups = {}
+        self.recovery = None
+        if resident:
+            from .host_recovery import HostRecovery
+            self.recovery = HostRecovery()
         self.covered = self.ledger.covered if self.ledger is not None else {}
         self.waiters = set()
         self.closed = False
@@ -179,10 +183,11 @@ class ObservationOwner:
                 from .snapshot_delivery import materialize_delivery
                 session = self.owner.sessions.get(event.session_id, {})
                 runtime = getattr(self.owner, 'runtime', None)
+                recover = self.recovery.run if self.recovery is not None else retry_read
                 if runtime is None:
-                    value = await retry_read(lambda: self.owner.shell.materialize(event.result), stage="event_output", identity=identity)
+                    value = await recover(lambda: self.owner.shell.materialize(event.result), stage="event_output", identity=identity)
                 else:
-                    value = await retry_read(lambda: materialize_delivery(self.owner, event.result,
+                    value = await recover(lambda: materialize_delivery(self.owner, event.result,
                         runtime=runtime, turn_id=session.get('origin_turn') or identity, call_id=identity,
                         budget=session.get('budget'), offsets=session.get('output_offsets', {})), stage="event_output", identity=identity)
             except asyncio.CancelledError:
@@ -347,6 +352,8 @@ class ObservationOwner:
         """Own cleanup after durable delivery, including explicitly abandoned output."""
         if self.closed or self.owner.closed:
             return None
+        if self.recovery is not None:
+            return self._native_acknowledge(event)
         key = self.ack_key(event)
         previous = self.acking.get(key)
         terminal = event.result['status'] in TERMINAL
@@ -392,6 +399,44 @@ class ObservationOwner:
         self.ack_events[key] = self.identity(event)
         self.ack_wakeups[key] = wakeup
         return self.acking[key]
+
+    def _native_acknowledge(self, event):
+        key = self.ack_key(event)
+        terminal = event.result['status'] in TERMINAL
+        if terminal and key not in self.acking and event.session_id not in self.owner.sessions and not any(
+            self.ack_key(Completion(p.result['session_id'], p.turn_id, p.result)) == key
+            for p in self.owner.pending.values()
+        ):
+            return None
+
+        async def operation():
+            await self.owner.shell.acknowledge_completion(event)
+
+        def finished(outcome, error):
+            try:
+                if outcome == 0 and not self.closed:
+                    self.ledger.acknowledge(event)
+                elif outcome in (1, 2, 4):
+                    LOGGER.warning('shell recovery exhausted stage=ack identity=%s error=%s', self.identity(event),
+                        type(error).__name__ if error else 'NativeRecoveryUnavailable')
+            finally:
+                if terminal and not self.closed:
+                    discard = getattr(self.owner.shell, 'forget_output', None)
+                    if discard is not None:
+                        try:
+                            discard(event.result)
+                        except Exception:
+                            LOGGER.exception('shell local cleanup failed identity=%s', self.identity(event))
+                    self.owner.forget_session(event.session_id)
+                    for call_id, pending in tuple(self.owner.pending.items()):
+                        if self.ack_key(Completion(pending.result['session_id'], pending.turn_id, pending.result)) == key:
+                            self.owner.pending.pop(call_id, None)
+                if self.acking.get(key) is task:
+                    self.acking.pop(key, None)
+
+        task = self.recovery.start(json.dumps(key, separators=(',', ':')), self.identity(event), terminal, operation, finished)
+        self.acking[key] = task
+        return task
 
     def project(self, runtime, memory, continuation, *, context_view=None):
         """Capture ready execution facts without I/O or a scan of L1 history."""
@@ -524,6 +569,8 @@ class ObservationOwner:
 
     def retry_acknowledgements(self):
         # Reconnection only shortens an existing delay; it never creates new work.
+        if self.recovery is not None:
+            self.recovery.wake()
         for wakeup in self.ack_wakeups.values():
             wakeup.set()
 
@@ -545,13 +592,16 @@ class ObservationOwner:
 
     async def close(self):
         self.closed = True
-        tasks = [task for store in (self.refreshing, self.preparing, self.acking) for task in store.values()
+        stores = (self.refreshing, self.preparing, self.acking) if self.recovery is None else (self.refreshing, self.preparing)
+        tasks = [task for store in stores for task in store.values()
                  if task is not asyncio.current_task()]
         for task in tasks:
             task.cancel()
         for waiter in tuple(self.waiters):
             waiter.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if self.recovery is not None:
+            await self.recovery.close()
         self.pending.clear()
         if getattr(self.owner, 'runtime', None):
             for value in self.prepared.values():

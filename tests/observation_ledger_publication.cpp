@@ -1,4 +1,5 @@
 #include "native/bindings/observation_ledger_reply.hpp"
+#include "native/bindings/host_recovery.hpp"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +24,24 @@ extern "C" PyObject* __wrap_Py_BuildValue(char const* format, ...) {
   } while(false)
 int main() {
   Py_Initialize();
+  {
+    portal::pal_shell::HostRecovery owner(1);
+    portal::py_backend::export_context_t context;
+    using Converter = portal::py_backend::converter<portal::pal_shell::RecoveryReply>;
+    auto reply = owner.start("output:one", "event:1", true);
+    fail_reply = true;
+    CHECK(Converter::to(context, reply) == nullptr && PyErr_ExceptionMatches(PyExc_MemoryError));
+    PyErr_Clear();
+    CHECK(owner.pending() == 0 && owner.inspect(reply.ticket).code == 2);
+    auto next = owner.start("output:one", "event:2", true);
+    auto duplicate = owner.start("output:one", "event:3", true);
+    CHECK(next.ticket != reply.ticket && duplicate.ticket == next.ticket);
+    fail_reply = true;
+    CHECK(Converter::to(context, duplicate) == nullptr && PyErr_ExceptionMatches(PyExc_MemoryError));
+    PyErr_Clear();
+    CHECK(owner.pending() == 1 && owner.inspect(next.ticket).code == 0);
+    CHECK(owner.abandon(next.ticket) == 0 && owner.pending() == 0);
+  }
   {
     auto owner = std::make_unique<portal::pal_shell::ObservationLedger>(true);
     portal::py_backend::export_context_t context;

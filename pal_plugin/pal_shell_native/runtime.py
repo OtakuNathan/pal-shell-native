@@ -178,7 +178,8 @@ class NativeShellOwner:
                 if retained + incoming > REMOTE_PENDING_BYTES:
                     raise RemoteFailure("output_capacity", "Local output retention capacity is exhausted", effect="applied")
             from .snapshot_delivery import materialize_delivery
-            pending.raw = raw if raw is not None else output_result(await retry_read(
+            recover = self.observations.recovery.run if self.observations.recovery is not None else retry_read
+            pending.raw = raw if raw is not None else output_result(await recover(
                 lambda: materialize_delivery(self, result, runtime=call.meta.get('execution_runtime', getattr(self, 'runtime', None)),
                     turn_id=pending.turn_id, call_id=tool_call.call_id, budget=call.meta.get('budget')),
                 stage="output", identity=tool_call.call_id))

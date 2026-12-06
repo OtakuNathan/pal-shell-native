@@ -2870,3 +2870,58 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   file path canonicalization, Windows notification and final paired acceptance
   remain open. The explicit role reference profile remains separate. No full
   suite, activation, push or release was performed; Phase 4/5/6 are incomplete.
+
+### FF-owned host recovery for resident ACK and output materialization
+
+- Resident ACK deduplication, predecessor ordering, five-attempt recovery,
+  backoff, reconnect wakeups and cancellation now run through an FF blueprint
+  using the existing `uv_executor` and a cancellable awaitable. The same service
+  drives recovery of tool/event output materialization. Python retains owning
+  callback arguments/results and the host await interface; it no longer runs
+  the retry loop for those resident paths. The explicit role reference profile
+  retains its existing implementation. Commands are never recovery callbacks.
+- The service embeds libuv on the existing host callback thread: native turns
+  use `UV_RUN_NOWAIT`, and the boundary arms the next native timer deadline.
+  There is no extra owner thread, periodic polling, mutex, condition variable
+  or application future. Mutable inventory and per-invocation state use real
+  Lease owners. Callback endpoints own FF retain/release references; their
+  mandatory completion ABI route stays pinned through final completion.
+- FF cancellation requests cancellation of an accepted host callback exactly
+  once and waits for its feedback and physical uv timer close. A completed
+  predecessor remains retained until its host completion callback retires it;
+  neither a duplicate callback nor reconnect creates a new retry budget. New
+  stamps are compensated if Portal receipt or host callback publication fails.
+  Python tasks are prepared before native claim acknowledgement, including
+  cancellation before either coroutine starts. The paired capability is
+  `HOST_RECOVERY_VERSION=1`; missing/older artifacts are rejected.
+- `host-recovery-final-focused.log`: 39 focused cases pass (7 recovery/Portal,
+  28 observation-owner, 3 production and 1 remote transient recovery case).
+  `host-recovery-task-failure-focused.log`: three additional task-preparation
+  failure cases pass without starting or orphaning host work; failed ACK task
+  preparation retains its session and permits a later real ACK. Two selected
+  Bunshin role controls/watch cases also pass (`host-recovery-role-focused.log`).
+  The pre-submit cancellation check also passes without relying on shutdown
+  (`host-recovery-presubmit-cancel-focused.log`). Observation-only
+  fixtures use the service's explicit 1 ms test clock; production and remote
+  acceptance retain the real default backoff. Existing builtin-type warnings
+  remain. Default and explicit legacy-oracle host module builds both pass.
+- Three focused CTests pass: native exception-disabled/Lease-checked recovery,
+  actual Portal publication compensation, and guarded TLC. Jacquard generates
+  `ShellHostRecovery.tla/.cfg` directly from `host_recovery.inc`; the guard model
+  extends that relation with bounded attempts and host-return evidence. The
+  premature-join mutant yields its expected counterexample. This abstraction
+  does not prove arbitrary identities, FF scheduling or dishonest host feedback.
+  The actual bridge's cancellation/drain tests exercise its feedback protocol.
+  The C++ fixture also fills all 256 retained slots and verifies capacity
+  refusal/recovery, stale attempt rejection and retirement ordering.
+- ASan/UBSan pass. Unsuppressed native Memcheck reports zero errors, zero
+  definite/indirect/possible loss, and 4,424 reachable bytes in two Lease root
+  registry/bucket allocations (`host-recovery-valgrind.log`). Portal and uv
+  bootstrap retain existing exception boundaries; the separate business driver
+  is exception-disabled. This is not whole-resident memory acceptance.
+- Still open: native selection/scheduling of refresh/preparation/readiness
+  waiters, pending-output/host-resource ownership and retained-output admission,
+  remaining router/transport work, caller-side path canonicalization, Windows
+  file notification and final combined performance/memory/paired acceptance.
+  No full suite, activation, push or release was performed; Phase 4/5/6 remain
+  incomplete.
