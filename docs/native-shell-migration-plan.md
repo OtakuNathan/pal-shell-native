@@ -2179,3 +2179,53 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   linked service exception-free；Windows locking/durability 未由这些
   POSIX 测试验收。未生产激活、remote push 或跨平台发布，CI Pal ref
   等配套 commit 发布后更新；Phase 4/5/6 仍未结束。
+
+### File 观察与父目录创建迁入共享 FF backend
+
+- 配套 Pal `8e446137` 导出同源 read/stat/mkdir backend、拥有式 byte
+  buffer、Portal codecs、Jacquard relation 和 guarded TLC。CAS 与新 I/O
+  共用一个 FF via/awaitable 适配层，任务保留稳定 State 和唯一 Lease
+  writer，真实 after-work callback 后才发布结果。默认 Worker 新要求
+  `FILE_IO_VERSION=1`；安装 profile 实际检查原生读取、元数据和 mkdir。
+- 核对并接通了 Pal 本地入口：FileCapabilityMixin 在 NativeLogicalState
+  下进入 NativeFileOperations；Worker registry 使用同一适配器。
+  read/edit/write/state 的 observations 和 CAS 在实际调用 scope 内
+  启用，返回/异常后恢复 ContextVars。Python 只存临时同步返回值，
+  不缓存原生观察、不保存 waiter/grant；缺能力明确失败。原受保护
+  host commit port 保持优先，既有路径解析和权限边界未扩大。
+- 读取使用 checked nothrow buffer growth。read、扩容和 close 故障
+  丢弃部分字节，不授予半份快照；UTF-8 失败只保留错误 chunk 来重建
+  原 UnicodeDecodeError。metadata 来自打开的 descriptor；特殊文件
+  在实际 read 前拒绝，POSIX 未配对 FIFO 不阻塞。父目录创建故障
+  保留“尝试过创建”的 UNKNOWN effect，不将可能的父目录副作用归零。
+- 纯 backend 以真实 `-fno-exceptions` 构建运行。实际 FF fixture 覆盖
+  State/首个 buffer/growth allocation、queue refusal、metadata、读完
+  一块后失败、close 失败、取消先于 work 的 libuv callback contract，
+  以及扣住 physical completion 时 owner 可查询、caller/close 继续等。
+  每次拒绝后再成功读取，验证 receipt credit 回收。safe generated/
+  guarded TLC 通过，提前 join 和错误后发布部分数据各有 mutant；
+  read 模型不证明任意 mkdir、文件系统或 crash recovery。
+- 完整 CTest113/113、Worker227 passed / 2 skipped、Host277 passed /
+  1 skipped（最终159.31s，含双 DSO import order 和 packaged native
+  host round）通过。Pal checked 实际模块 file/logical/local-host/app
+  专项183项、native snapshot integration20项、strict mypy106文件、
+  architecture/typing129项通过。真实 local capability 和 registry
+  rounds 在禁止 Python Path.open 后仍完成 read/edit/create。
+  Native gate 与 I/O backend 的 exception-disabled drivers 均通过。
+- checked native fixtures、ASan/UBSan I/O/backend/CAS3项通过；未加
+  suppression 的 Valgrind 对 I/O 与重构后的 CAS 均0 errors，
+  definite/indirect/possible lost 均0，各200 bytes / 2 blocks Lease
+  process registry reachable。独立 native component 的真实 profile
+  与14项 file suites通过，显式 oracle6项通过，source hashes/format/
+  diff 检查通过。同期无关 Rust pilot 文件未纳入提交。
+- 本地 hot-cache 全 registry 读取，10次 warmup 后100次采样，单行
+  1 KiB/64 KiB/1 MiB 的 reference median 为96/191/1631 us，native
+  为241/453/2928 us；当前多次同步 ABI/owner/backend 往返有明显成本，
+  不声称提速。完整 Runtime DSO 的 ELF text 为1,242,564 bytes，含其余
+  Runtime 组件，不能归为 file backend 的独立指令体积。
+- 继续推进 read/edit/write 算法与查询聚合，收掉线程池和同步 ABI
+  caller 等待、Host file boundary、其他 Future/手写 FFI ownership。
+  当前非阻塞范围是 FF owner，Python 兼容 caller 仍会等待。整个
+  linked service 尚未 exception-disabled，Windows 仍待实际验收。
+  未激活、remote push 或发布，CI Pal ref 仍等配套 commit 发布后更新；
+  Phase 4/5/6 尚未结束。

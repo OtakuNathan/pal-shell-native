@@ -3,6 +3,7 @@
 #include "file_registry.hpp"
 #include "file_registry_scope.hpp"
 #include "file_commit_awaitable.hpp"
+#include "file_io_awaitable.hpp"
 #include "detail/blocking_replies.hpp"
 #include "native/io/owner_thread.hpp"
 #include "native/domain/file_logical_lane.hpp"
@@ -180,8 +181,14 @@ public:
   }
   file_logical::Receipt<::pal::native_v1::execution::file_commit::Result>
   file_registry_commit(::pal::native_v1::execution::file_commit::Request request) noexcept {
-    namespace commit = ::pal::native_v1::execution::file_commit;
-    using R = file_logical::Receipt<commit::Result>;
+    return file_backend_call<::pal::native_v1::execution::file_commit::Operation>(std::move(request));
+  }
+  file_logical::Receipt<::pal::native_v1::execution::file_io::Result> file_registry_io(::pal::native_v1::execution::file_io::Request request) noexcept {
+    return file_backend_call<::pal::native_v1::execution::file_io::Operation>(std::move(request));
+  }
+  template <class Operation> file_logical::Receipt<typename Operation::Result> file_backend_call(typename Operation::Request request) noexcept {
+    namespace backend = ::pal::native_v1::execution::file_backend;
+    using R = file_logical::Receipt<typename Operation::Result>;
     if(!file_scope_ || !file_scope_->inside()) return {Code::invalid};
     auto receipt = replies_.try_reserve();
     if(!receipt) return {Code::full};
@@ -192,7 +199,7 @@ public:
           return;
         }
         auto sink = [this, ticket](R result) noexcept { replies_.complete(ticket, std::move(result)); };
-        commit::start(&loop_, std::move(request), commit::Receiver<decltype(sink)>{std::move(sink)});
+        backend::start<Operation>(&loop_, std::move(request), backend::Receiver<Operation, decltype(sink)>{std::move(sink)});
       });
       if(executor_->try_dispatch_batch(&task, 1) != 1) {
         replies_.refuse(*receipt);
