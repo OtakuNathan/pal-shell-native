@@ -7,6 +7,7 @@ from enum import IntEnum
 import hashlib
 import hmac
 import itertools
+import json
 import os
 from pathlib import Path
 import secrets
@@ -86,9 +87,6 @@ class Operation:
     _generation: int = field(repr=False)
     method: str
     args: dict
-    state: str = 'pending'
-    result: dict | None = None
-    error: dict | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
     nonce: str = ''
     expires_at: float = 0
@@ -99,6 +97,36 @@ class Operation:
     @property
     def fingerprint(self):
         return self._index.fingerprint(self.operation_id, self._generation)
+
+    @property
+    def state(self):
+        return self._index.state(self.operation_id, self._generation)
+
+    @property
+    def result(self):
+        return json.loads(self._index.payload(self.operation_id, self._generation, False))
+
+    @result.setter
+    def result(self, value):
+        if not self._index.replace_result(self.operation_id, self._generation, canonical(value).decode()):
+            raise RuntimeError('stale or incomplete operation result')
+
+    @property
+    def error(self):
+        return json.loads(self._index.payload(self.operation_id, self._generation, True))
+
+    def prepare(self):
+        if not self._index.prepare(self.operation_id, self._generation):
+            raise RuntimeError('invalid operation approval transition')
+
+    def commit(self):
+        if not self._index.commit(self.operation_id, self._generation):
+            raise RuntimeError('invalid operation commit transition')
+
+    def settle(self, result, error):
+        if not self._index.settle(self.operation_id, self._generation,
+                                  canonical(result).decode(), canonical(error).decode(), error is not None):
+            raise RuntimeError('stale operation settlement')
 
     def snapshot(self):
         return {'operation_id': self.operation_id, 'state': self.state,
@@ -135,6 +163,7 @@ class Worker:
         self.runtime = native.Runtime(32)
         if (native.API_VERSION != 2 or not hasattr(self.runtime, "watch")
                 or not hasattr(native, "OutputReservations") or not hasattr(native, "OperationIndex")
+                or getattr(native, "WORKER_JOURNAL_VERSION", 0) != 1
                 or getattr(native, 'PRIVILEGE_GATE_VERSION', 0) != 1):
             self.runtime.close()
             raise RemoteError("native_incompatible", "Worker requires the matching native extension with privilege admission")
@@ -374,6 +403,8 @@ class Worker:
         fingerprint = digest([method, args])
         # Native index owns admission and the retained fingerprint. Python
         # records below hold only the still-unmigrated result/approval payload.
+        if not self.operation_index.set_limit(self.config.operation_limit):
+            raise RemoteError('invalid_request', 'Invalid operation journal capacity')
         admission = self.operation_index.admit(operation_id, fingerprint)
         if admission == OperationAdmission.REPLAY:
             return self.operations[operation_id], False
@@ -405,8 +436,7 @@ class Worker:
         op.args.pop('stdin', None)
         if error or (result or {}).get('status') in TERMINAL | {'accepted'}:
             op.auth_available = False
-        op.state = 'failed' if error else 'complete'
-        op.result, op.error = result, error.payload() if error else None
+        op.settle(result, error.payload() if error else None)
         op.done.set()
         self.changed.set()
 

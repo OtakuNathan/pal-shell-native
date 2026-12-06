@@ -734,11 +734,11 @@ passive Reply mailbox microbench 有局部 ~30% improvement，不能
 | 0 baseline | 固定依赖、C++20、Linux regression 与同机 Release 对拍 | 完整跨平台/端到端资源统计 |
 | 1 typed domain | 契约、generated relations、守卫 TLC；local 实际 owner 有若干已集成 reducer | 统一 service production dispatch 与完整协议/owner 对拍 |
 | 2 Engine | local unique Session owner/Lease、FF ingress、nonblocking reply writer、byte mailbox、typed file IO/retirement | 全 Engine exception-disabled build、完整 FF graph、macOS/Windows/ARM 验收 |
-| 3 Worker | 离线旧 v3 observation parity、现有独立 worker 回归 | Common Native Worker Service 未替代 Python owner；远端执行与授权边界未变更 |
+| 3 Worker | 实际 native reservation、operation identity/generation、generated journal state 与 result/error owner；v3/worker 回归 | task/receipt、query waiter、events、transport 与授权适配仍在 Python；尚非完整 standalone native worker |
 | 4 Hub/Slot/Router | 已有 detached contracts/guards | 现有生产 Hub/Slot/Router 和 RPC 生命周期仍未完成迁移 |
 | 5 Observation/Output | 实际 local file capture/read/release，passive metadata contracts | Python ObservationOwner/NativeShellOwner 仍拥有 host receipts/claims/delivery |
 | 6 File | 既有共享 File Core 和旧回归仍在 | 尚未建立并切换 Pal/worker 单一 Native File authority |
-| 7 release | 实验提交、本机回归及 scoped sanitizer/Valgrind | 最终 package、完整平台/旧新版矩阵、线上激活均未完成 |
+| 7 release | 实验提交、本机回归及 scoped sanitizer/Valgrind | 最终 package、完整平台/旧新版矩阵、线上激活均未完成；Jacquard pinned archive 许可待上游澄清 |
 
 不将 detached state/codec fixture 当作实际生产所有权迁移。现有
 远端命令执行、权限、授权和自动调度路径保持现状；防御性校验、
@@ -1281,3 +1281,39 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   reservation fixture 各 2/2 通过。Worker 全集 165 passed / 2 skipped；
   未重跑本轮未改动的完整 host/TLC/Engine race 集合。Portal 类型命名
   的 __module__ warning 仍在，新增 OperationIndex 同样受影响。
+
+### Generated Worker journal state and native result ownership
+
+- OperationIndex 现在拥有 generated WorkerOperation 状态及 serialized
+  result/error。Python Operation 不再保存这些字段，property 从 native
+  owner 解码副本；修改返回 snapshot 不会改动 journal。输入 args、授权
+  metadata、asyncio waiter 目前仍未迁移，查询/执行仍经过 Python 适配。
+- 单一 worker_operation.inc 生成 C++ transition table 与 TLA relation。
+  保留现有 Worker 的重复结算，包括 shutdown accepted 后改报 failed，
+  不把 journal complete 误当作子进程 terminal。File receipt retirement
+  仅可在 Complete 上替换 result；settlement 与 result buffers 在同一
+  owner 调用内提交，取得字符串所有权之后不分配或调用外部代码。
+- prepare/commit/settle/replace/forget 全部先校验 exact generation。
+  Forget 仅在 Pending/ApprovalRequired 有 generated edge；已完成记录
+  不能因 output release 或其他 cleanup 被 index 丢弃。Pending 本身
+  不证明尚未执行，调用者仍必须履行 forget_unsubmitted 的前置条件。
+- 新 guarded TLC 检查 current-generation invariant、TypeOK、generated
+  relation drift，并要求移除 generation guard 的 mutant 产生反例。
+  另有 2,000 步 legacy settlement 对拍及 stale/重复转换、结果副本、
+  JSON 编码失败不改变已保存结果等实际绑定测试。
+- Jacquard 同一 pinned revision 作为普通 Worker 构建依赖，archive
+  SHA256 07e1f151e255bf2d4dfac54639fe6f1ab1f7b7c9c35e9013ec1842efcd768ea2；
+  fresh downloaded headers 与原本地 pin include 树一致。新增
+  WORKER_JOURNAL_VERSION=1，旧 binding 显式拒绝，没有 Python 状态回退。
+- 安装 smoke 实际发现 pinned Jacquard 无 LICENSE 文件或许可声明。
+  已纠正 THIRD_PARTY.md 旧 MIT 标注；安装真实 README 作为 source notice，
+  不把它当作许可授权。此项仍是发布前待澄清问题，不宣告 release 可用。
+- 完整 host 首跑 270 passed / 1 failed / 1 skipped：暴露上一批 index
+  未支持运行中修改 operation_limit。现已补 native set_limit，缩容保留
+  旧记录、允许 replay/conflict、仅限制新记录；修复后 remote file host
+  全部 14 passed，另增缩/扩容回归。未把首跑结果报告为全绿。
+- 最终 Worker 全集 168 passed / 2 skipped。modern 与 legacy 构建通过，
+  operation index fixture 与 generated/guarded/mutant TLC 通过；默认
+  legacy 路径本地安装后 journal 7 tests 通过。wheel test-command 加入
+  journal 与 reservation 回归。独立 journal Valgrind 0 errors、0 bytes
+  at exit；不据此宣告全 Worker sanitizer 验收。未执行线上激活。

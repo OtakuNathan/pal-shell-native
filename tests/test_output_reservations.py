@@ -56,3 +56,7 @@ class ReservationsTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 owner.add(operation)
             self.assertEqual(owner.count(), 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

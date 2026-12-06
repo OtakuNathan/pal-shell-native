@@ -40,7 +40,13 @@ set(LIBUV_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(libuv
   URL https://codeload.github.com/libuv/libuv/tar.gz/refs/tags/v1.50.0
   URL_HASH SHA256=b1ec56444ee3f1e10c8bd3eed16ba47016ed0b94fe42137435aaf2e0bd574579)
-FetchContent_MakeAvailable(ff portal libuv)
+FetchContent_Declare(jacquard
+  URL https://codeload.github.com/OtakuNathan/Jacquard/tar.gz/d5296bb0dff255f929968d741efe7b69e44f3f0c
+  URL_HASH SHA256=07e1f151e255bf2d4dfac54639fe6f1ab1f7b7c9c35e9013ec1842efcd768ea2
+  SOURCE_SUBDIR _headers_only)
+FetchContent_MakeAvailable(ff portal libuv jacquard)
+add_library(pal-shell-worker-state INTERFACE)
+target_include_directories(pal-shell-worker-state INTERFACE . "${jacquard_SOURCE_DIR}/include")
 add_library(pal-shell-engine STATIC runtime.cpp runtime_compat.cpp ${PROCESS_SOURCE})
 target_include_directories(pal-shell-engine PRIVATE . "${ff_SOURCE_DIR}" "${portal_SOURCE_DIR}")
 target_link_libraries(pal-shell-engine PUBLIC uv_a Threads::Threads ${CMAKE_DL_LIBS})
@@ -53,7 +59,7 @@ if(MSVC)
   target_link_libraries(pal-shell-engine PUBLIC bcrypt)
 endif()
 Python3_add_library(_pal_shell_runtime MODULE WITH_SOABI module.cpp)
-target_link_libraries(_pal_shell_runtime PRIVATE pal-shell-engine)
+target_link_libraries(_pal_shell_runtime PRIVATE pal-shell-engine pal-shell-worker-state)
 if(NOT WIN32)
   set(LOCAL_WIRE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/local_wire_generated.h")
   add_custom_command(OUTPUT "${LOCAL_WIRE_HEADER}"
@@ -106,6 +112,10 @@ foreach(dep IN ITEMS ff portal libuv)
   install(FILES "${${dep}_SOURCE_DIR}/LICENSE" DESTINATION pal_shell_native_licenses
     RENAME "${dep}-LICENSE" COMPONENT native)
 endforeach()
+# The pinned Jacquard archive has no LICENSE file. Preserve its actual source
+# documentation; THIRD_PARTY.md records this limitation without inventing terms.
+install(FILES "${jacquard_SOURCE_DIR}/README.md" DESTINATION pal_shell_native_licenses
+  RENAME "jacquard-README.md" COMPONENT native)
 install(FILES THIRD_PARTY.md DESTINATION pal_shell_native_licenses COMPONENT native)
 if(BUILD_TESTING)
   enable_testing()
@@ -127,8 +137,11 @@ install(TARGETS pal-shell-privileged RUNTIME DESTINATION libexec COMPONENT nativ
 endif()
 
 if(BUILD_TESTING)
+  add_executable(shell_worker_operation_emit "${jacquard_SOURCE_DIR}/tools/emit_tla.cpp")
+  target_compile_definitions(shell_worker_operation_emit PRIVATE SM_DEF="native/domain/worker_operation.inc")
+  target_link_libraries(shell_worker_operation_emit PRIVATE pal-shell-worker-state)
   add_executable(shell_operation_index_test tests/operation_index.cpp)
-  target_include_directories(shell_operation_index_test PRIVATE .)
+  target_link_libraries(shell_operation_index_test PRIVATE pal-shell-worker-state)
   if(NOT MSVC)
     target_compile_options(shell_operation_index_test PRIVATE -fno-exceptions)
   endif()
@@ -490,6 +503,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_session_clock_relation.py"
       "$<TARGET_FILE:shell_session_clock_emit>" "${CMAKE_CURRENT_SOURCE_DIR}/spec/session")
     if(PAL_SHELL_TLA_JAR)
+      add_test(NAME shell_worker_operation_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_worker_operation_emit>" "${PAL_SHELL_TLA_JAR}" ShellWorkerOperation OnlyCurrent)
+      set_tests_properties(shell_worker_operation_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_session_clock_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_session_clock.py"
         "$<TARGET_FILE:shell_session_clock_emit>" "${PAL_SHELL_TLA_JAR}")

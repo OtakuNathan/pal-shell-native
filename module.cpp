@@ -12,6 +12,7 @@ public:
   explicit OperationIndex(id_t limit) : owner_(limit) {
     if(!owner_.valid()) throw std::invalid_argument("invalid operation journal capacity");
   }
+  bool set_limit(id_t limit) { return owner_.set_limit(limit); }
   id_t count() const { return owner_.count(); }
   int admit(std::string operation, std::string fingerprint) {
     return static_cast<int>(owner_.admit(std::move(operation), std::move(fingerprint)));
@@ -21,6 +22,24 @@ public:
     auto value = owner_.fingerprint(operation, generation);
     if(!value) throw std::invalid_argument("operation identity is not recorded");
     return std::string(*value);
+  }
+  std::string state(std::string operation, id_t generation) const {
+    auto value = owner_.state(operation, generation);
+    if(!value) throw std::invalid_argument("stale operation identity");
+    return std::string(*value);
+  }
+  std::string payload(std::string operation, id_t generation, bool error) const {
+    auto value = owner_.payload(operation, generation, error);
+    if(!value) throw std::invalid_argument("stale operation identity");
+    return std::string(*value);
+  }
+  bool prepare(std::string operation, id_t generation) { return owner_.prepare(operation, generation); }
+  bool commit(std::string operation, id_t generation) { return owner_.commit(operation, generation); }
+  bool settle(std::string operation, id_t generation, std::string result, std::string error, bool failed) {
+    return owner_.settle(operation, generation, std::move(result), std::move(error), failed);
+  }
+  bool replace_result(std::string operation, id_t generation, std::string result) {
+    return owner_.replace_result(operation, generation, std::move(result));
   }
   bool forget_unsubmitted(std::string operation, id_t generation) { return owner_.forget_unsubmitted(operation, generation); }
 };
@@ -164,6 +183,10 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
   PyObject* result = PyModule_Create(&module_definition);
   if(!result) return nullptr;
   if(PyModule_AddIntConstant(result, "API_VERSION", 2) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  if(PyModule_AddIntConstant(result, "WORKER_JOURNAL_VERSION", 1) < 0) {
     Py_DECREF(result);
     return nullptr;
   }

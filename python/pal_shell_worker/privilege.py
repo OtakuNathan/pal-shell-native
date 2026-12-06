@@ -163,7 +163,7 @@ async def handle_privileged(worker, method, args):
             raise RemoteError('stdin_unsupported', 'Update the worker and protected helper to support stdin')
         op, fresh = worker._record(args.get('operation_id'), 'privileged', params)
         if fresh:
-            op.state = 'approval_required'
+            op.prepare()
             op.nonce, op.expires_at = secrets.token_hex(32), time.time() + 600
             if sys.platform.startswith('linux') or params.get('stdin') is not None:
                 from .management import MAX_ENVELOPE_BYTES
@@ -193,7 +193,7 @@ async def handle_privileged(worker, method, args):
         raise RemoteError('output_capacity', 'Release retained output before approving execution')
     op.approval_signature = signature
     op.auth_available = True
-    op.state = 'pending'
+    op.commit()
     # Reserve at admission, not in the asynchronously scheduled executor.
     if op.args['action'] == 'sudo':
         worker.reservations.add(op.operation_id)

@@ -96,6 +96,9 @@ END_CLASS
 
 BEGIN_CLASS(pal_shell, OperationIndex)
     DECL_CONSTRUCTOR(pal_shell::id_t)
+    BEGIN_MEMBER_CALLABLE_GROUP(set_limit)
+        DECL_MEMBER_FUNCTION(bool, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(count)
         DECL_MEMBER_FUNCTION(pal_shell::id_t)
     END_MEMBER_CALLABLE_GROUP
@@ -107,6 +110,24 @@ BEGIN_CLASS(pal_shell, OperationIndex)
     END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(fingerprint)
         DECL_MEMBER_FUNCTION(std::string, std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(state)
+        DECL_MEMBER_FUNCTION(std::string, std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(payload)
+        DECL_MEMBER_FUNCTION(std::string, std::string, pal_shell::id_t, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(prepare)
+        DECL_MEMBER_FUNCTION(bool, std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(commit)
+        DECL_MEMBER_FUNCTION(bool, std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(settle)
+        DECL_MEMBER_FUNCTION(bool, std::string, pal_shell::id_t, std::string, std::string, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(replace_result)
+        DECL_MEMBER_FUNCTION(bool, std::string, pal_shell::id_t, std::string)
     END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(forget_unsubmitted)
         DECL_MEMBER_FUNCTION(bool, std::string, pal_shell::id_t)
