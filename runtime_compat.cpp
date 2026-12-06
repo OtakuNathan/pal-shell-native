@@ -2,7 +2,6 @@
 #include <stdexcept>
 #include <utility>
 #include <new>
-#include <uv.h>
 namespace portal::pal_shell {
 namespace {
 void check_admission(EngineAdmission outcome) {
@@ -65,11 +64,11 @@ void Engine::launch(id_t request, std::string shell, std::string command, std::s
 Engine::Engine(unsigned capacity, id_t first, id_t end, std::string directory) : Engine(Uninitialized{}) {
   if(auto failure = initialize(capacity, first, end, std::move(directory))) {
     switch(failure->stage) {
-    case EngineInitStage::invalid_capacity: throw std::invalid_argument("completed capacity must be 1..32");
+    case EngineInitStage::invalid_capacity: throw std::invalid_argument(failure->diagnostic());
     case EngineInitStage::allocation: throw std::bad_alloc();
-    case EngineInitStage::loop: throw std::runtime_error("uv_loop_init failed");
+    case EngineInitStage::loop: throw std::runtime_error(failure->diagnostic());
     case EngineInitStage::thread:
-    case EngineInitStage::executor: throw std::runtime_error(uv_strerror(failure->code));
+    case EngineInitStage::executor: throw std::runtime_error(failure->diagnostic());
     }
   }
 }

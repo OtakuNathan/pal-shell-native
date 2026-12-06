@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "native/contract/local_command_adapter.hpp"
 #include "local_wire_generated.h"
 #include "native/contract/local_event_projection.hpp"
 #ifdef PAL_SHELL_GENERATED_CLOCK
@@ -141,42 +142,6 @@ private:
 };
 #endif
 
-class Controller {
-public:
-  explicit Controller(Engine& engine) : engine_(engine) {}
-  std::string submit(LocalCommand c) {
-    const auto& op = c.operation;
-    const auto q = c.request;
-    const auto s = c.session;
-    if(!q || q <= last_request_) return "invalid or repeated native request id";
-    last_request_ = q;
-    try {
-      if(op == "run") {
-        if(c.authorized) return "local privileged execution must use the configured authenticated worker";
-        if(c.has_stdin) engine_.run_with_stdin(q, c.shell, c.text, c.cwd, c.tty, c.wait, c.timeout, 0, c.stdin);
-        else engine_.run(q, c.shell, c.text, c.cwd, c.tty, c.wait, c.timeout, 0);
-      } else if(op == "read") engine_.read(q, s, c.wait);
-      else if(op == "watch") engine_.watch(q, s, c.wait, c.timeout);
-      else if(op == "extend") engine_.extend(q, s, c.timeout);
-      else if(op == "unwatch") engine_.unwatch(q, s);
-      else if(op == "write") engine_.write(q, s, c.text);
-      else if(op == "resize") engine_.resize(q, s, c.rows, c.columns);
-      else if(op == "terminate") engine_.terminate(q, s);
-      else if(op == "release") engine_.release(q, s);
-      else if(op == "release_output") engine_.release_output(q, s);
-      else if(op == "acknowledge") engine_.acknowledge(q, s, c.terminal);
-      else if(op == "cancel_request") engine_.cancel_request(q, s);
-      else if(op == "acquire_write") engine_.acquire_write(q);
-      else if(op == "release_write") engine_.release_write(q, s);
-      else return "unknown local engine operation";
-      return {};
-    } catch(const std::exception& error) { return std::string(error.what()).substr(0, 8192); }
-  }
-
-private:
-  Engine& engine_;
-  EngineID last_request_ = 0;
-};
 }
 
 int main(int argc, char** argv) {
@@ -193,9 +158,14 @@ int main(int argc, char** argv) {
     if(fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) throw std::runtime_error("cannot protect control socket");
     std::signal(SIGPIPE, SIG_IGN);
     Replies replies(fd);
-    Engine engine(capacity, first, end, output);
-    Controller controller(engine);
-    engine.bind([&](const Event& event) {
+    auto created = Engine::create(capacity, first, end, output);
+    if(auto failure = std::get_if<portal::pal_shell::EngineInitFailure>(&created)) {
+      std::cerr << "pal-shell-local-worker: " << failure->diagnostic() << '\n';
+      return 1;
+    }
+    auto& engine = *std::get<std::unique_ptr<Engine>>(created);
+    pal::shell::contract::LocalCommandAdapter controller(engine);
+    const auto bound = engine.try_bind([&](const Event& event) {
       try {
         w::bytes body;
         auto projected = pal::shell::contract::project_local_event(event);
@@ -204,9 +174,14 @@ int main(int argc, char** argv) {
         else replies.send(0, std::move(body));
       } catch(...) { replies.stop(); }
     });
+    if(bound != portal::pal_shell::EngineBindOutcome::bound) return 1;
     rpc::router router;
     router.define<LocalRpcHello>([&] { return LocalHello{static_cast<EngineID>(::getpid()), epoch, PAL_SHELL_VERSION}; });
-    router.define<LocalRpcSubmit>([&](LocalCommand command) { return controller.submit(std::move(command)); });
+    router.define<LocalRpcSubmit>([&](LocalCommand command) {
+      // Remaining STL/codec allocation boundary; business refusal is typed.
+      try { return controller.submit(std::move(command)); }
+      catch(const std::exception& error) { return std::string(error.what()).substr(0, 8192); }
+    });
     std::uint64_t last = 0;
     for(;;) {
       std::uint8_t header[4];
@@ -225,8 +200,7 @@ int main(int argc, char** argv) {
       replies.send(id, std::move(response));
     }
     replies.stop();
-    engine.close();
-    return 0;
+    return engine.try_close() == portal::pal_shell::EngineCloseOutcome::closed ? 0 : 1;
   } catch(const std::exception& error) {
     std::cerr << "pal-shell-local-worker: " << error.what() << '\n';
     return 1;

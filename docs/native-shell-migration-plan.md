@@ -1187,3 +1187,21 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   Valgrind error summary 为 0；该检查不代表整个 Engine 内存验证完成。
 - 此项仍为 Phase 2 增量：runtime 内部容器/业务分配、callback ABI、
   Windows 异常路径和后续 Python 服务 owner 迁移仍未全部完成。
+
+### Local worker consumes typed Engine APIs
+
+- 实际 local worker 使用 Engine::create/try_bind/try_close，以及
+  LocalCommandAdapter 的 try_launch/try_*；不再将业务 admission 拒绝
+  先转换成异常再转换回 wire 文案。适配器继续消费单调 request identity，
+  保留本地 privileged run 拒绝、stdin 分支与原 wire 字符串回复。
+- EngineInitFailure 提供统一诊断，兼容构造器仍保留原异常类型。
+  STL/codec 分配的外层异常隔离仍在，不能据此宣告 worker noexception。
+- 新适配器 fixture 以 -fno-exceptions 编译并调用实际 Engine，验证
+  unbound、重复/非法 request、未知操作、非法参数、特权拒绝、真实 stdin
+  子进程退出和关闭后拒绝。modern 与 legacy 各自相关 fixture 通过。
+- nm 检查 modern local-worker 中没有旧 Engine run/read/bind/close 及
+  unsigned-capacity constructor 符号；CPython 兼容 API 继续独立保留。
+- 本轮最终完整 host（显式 modern local worker 路径、Pal native core）
+  271 passed / 1 skipped，156.77s；Worker 158 passed / 2 skipped。
+  未运行线上激活。两 profile 构建通过；相关 CTest modern 4/4、legacy
+  3/3 通过，本轮未重新运行无变更的全部 TLC/Engine 竞态测试。

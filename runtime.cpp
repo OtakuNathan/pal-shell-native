@@ -1391,3 +1391,14 @@ EngineCloseOutcome Engine::try_close() {
 }
 int Engine::callback_errors() const { return impl_->notification_errors.load(); }
 }
+
+const char* pal::shell::contract::EngineInitFailure::diagnostic() const noexcept {
+  switch(stage) {
+  case EngineInitStage::invalid_capacity: return "completed capacity must be 1..32";
+  case EngineInitStage::allocation: return "std::bad_alloc";
+  case EngineInitStage::loop: return "uv_loop_init failed";
+  case EngineInitStage::thread:
+  case EngineInitStage::executor: return uv_strerror(code);
+  }
+  std::terminate();
+}
