@@ -2615,3 +2615,19 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   unchanged in this increment; its previous guarded TLC evidence has the same
   declared bounds. Pal `7801607d` records the cancellation-priority fix; the
   final retained-receipt change is identified by the exported `SOURCE.json`. No full suite, production activation, push or release.
+
+### File result retention failure keeps the original physical outcome
+
+- The native Worker now settles a result-blob allocation/budget failure through
+  the existing small operation-error channel. It queries the exact scope and
+  original operation's already retained native receipt; confirmed APPLIED is
+  preserved, and known admission refusal remains NOT_STARTED. The full file
+  result is explicitly unavailable. No file operation or helper is retried,
+  no replacement operation ID is created, and no delivery grant is fabricated.
+  The explicit legacy oracle retains its previous failure behavior.
+- `build/default-native/file-async-blob-capacity.log`: 2 focused cases pass for
+  a physically applied write with no result-blob capacity and simultaneous
+  native-work/result-budget exhaustion before admission. Both original journal
+  entries settle, and the applied operation's duplicate query remains stable.
+  These follow the 17-case native Worker pass recorded above; no full suite was
+  repeated for this failure-path change.

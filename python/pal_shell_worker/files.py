@@ -106,6 +106,44 @@ class WorkerFiles:
             raise RemoteError('invalid_file_blob', 'File transfer size or digest mismatch')
         return json.loads(data)
 
+    def _finish_result(self, op, result):
+        try:
+            reference = self._store(result)
+        except Exception as exc:
+            if not self.native_async:
+                raise
+            # A full blob budget cannot erase the original native receipt.
+            # Use the operation journal's small error channel, without another
+            # filesystem attempt or a replacement operation identity.
+            effect = (result.get('effect_receipt') or {}).get('outcome')
+            facts = None
+            if self.native_async:
+                try:
+                    code, retained = self.logical_owner.file_registry_effect((op.args['scope'], op.operation_id))
+                except Exception as receipt_error:
+                    facts = {'receipt_query_error': str(receipt_error)[:256]}
+                else:
+                    if code == 0 and retained is not None:
+                        stage, uv, system, applied, synced, cancelled, started, failure, owner_code, digest, total = retained
+                        facts = dict(stage=stage, uv_error=uv, system_error=system, applied=applied,
+                            directory_synced=synced, cancellation=cancelled, work_started=started,
+                            native_failure=failure, owner_code=owner_code, digest=digest, total_lines=total)
+                        if applied:
+                            effect = 'applied'
+                        elif not effect:
+                            effect = 'unknown' if started else 'not_started'
+            if not effect:
+                effect = ('not_started' if op.args['action'] == 'read' else 'applied'
+                    if result.get('status') == 'ok' and op.args['action'] in ('write', 'edit') else 'unknown')
+            message = 'File result could not be retained. Reconcile this original operation and read the current file before further writes.'
+            message += '\nRetention error: ' + str(exc)[:256]
+            if facts is not None:
+                message += '\nNative receipt: ' + json.dumps(facts, separators=(',', ':'))
+            self.worker._finish(op, error=RemoteError('file_result_unavailable', message,
+                effect=effect, operation_id=op.operation_id))
+        else:
+            self.worker._finish(op, reference)
+
     async def execute(self, op, pending=None):
         try:
             args = op.args
@@ -115,7 +153,7 @@ class WorkerFiles:
                 # The explicitly selected compatibility/oracle profile.
                 result = await asyncio.to_thread(self.registry.execute, args['scope'], args['revision'],
                     op.operation_id, args['action'], args['args'])
-            self.worker._finish(op, self._store(result))
+            self._finish_result(op, result)
         except FileRegistryError as exc:
             self.worker._finish(op, error=RemoteError('file_authority', str(exc)))
         except Exception:
@@ -212,7 +250,7 @@ class WorkerFiles:
                         pending = self.registry.submit(value['scope'], value['revision'], oid,
                             value['action'], value['args'])
                     except ToolExecutionError as exc:
-                        self.worker._finish(op, self._store(_execution_error(exc)))
+                        self._finish_result(op, _execution_error(exc))
                         return op.snapshot()
                     except FileRegistryError as exc:
                         self.worker._finish(op, error=RemoteError('file_authority', str(exc)))

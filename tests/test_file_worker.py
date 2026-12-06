@@ -469,6 +469,52 @@ class FileWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['effect_receipt']['outcome'], 'not_started', result)
         self.assertFalse(path.exists())
 
+    async def test_native_result_blob_capacity_preserves_applied_in_original_journal(self):
+        if not self.worker.files.native_async:
+            self.skipTest('Native asynchronous file ingress required')
+        await self.sync()
+        path = self.root / 'no-result-capacity.txt'
+        ref = await self.upload({'scope': 'test', 'revision': self.revision, 'action': 'write',
+            'args': {'file_path': str(path), 'content': 'applied without a blob'}})
+        limit = self.worker.config.retained_limit
+        object.__setattr__(self.worker.config, 'retained_limit', 1)
+        oid = 'applied-result-capacity'
+        try:
+            request = {'operation_id': oid, 'payload': ref}
+            await self.worker.handle('file_execute', request)
+            response = await self.worker.handle('query', {'operation_id': oid, 'wait_ms': 5000})
+            self.assertEqual(response['state'], 'failed', response)
+            self.assertEqual(response['error']['code'], 'file_result_unavailable')
+            self.assertEqual(response['error']['effect'], 'applied')
+            self.assertEqual(response['error']['operation_id'], oid)
+            self.assertEqual(path.read_text(), 'applied without a blob')
+            await self.worker.handle('file_execute', request)
+            self.assertEqual(await self.worker.handle('query', {'operation_id': oid}), response)
+        finally:
+            object.__setattr__(self.worker.config, 'retained_limit', limit)
+
+    async def test_native_admission_without_blob_capacity_still_settles_not_started(self):
+        if not self.worker.files.native_async:
+            self.skipTest('Native asynchronous file ingress required')
+        await self.sync()
+        held = [self.worker.files.registry.submit('test', self.revision, f'credit-{i}', 'write', {}) for i in range(32)]
+        limit = self.worker.config.retained_limit
+        try:
+            path = self.root / 'no-admission-capacity.txt'
+            ref = await self.upload({'scope': 'test', 'revision': self.revision, 'action': 'write',
+                'args': {'file_path': str(path), 'content': 'not admitted'}})
+            object.__setattr__(self.worker.config, 'retained_limit', 1)
+            oid = 'not-started-no-blob'
+            await self.worker.handle('file_execute', {'operation_id': oid, 'payload': ref})
+            response = await self.worker.handle('query', {'operation_id': oid, 'wait_ms': 5000})
+            self.assertEqual(response['state'], 'failed', response)
+            self.assertEqual(response['error']['effect'], 'not_started', response)
+            self.assertFalse(path.exists())
+        finally:
+            object.__setattr__(self.worker.config, 'retained_limit', limit)
+            for pending in held:
+                pending._socket.close()
+
     async def test_native_file_chain_uses_no_python_thread_offload(self):
         if not self.worker.files.native_async:
             self.skipTest('Native asynchronous file ingress required')
