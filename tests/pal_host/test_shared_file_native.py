@@ -23,6 +23,7 @@ for name in names:
     importlib.import_module(name)
 import _pal_native_resident as resident
 import _pal_shell_runtime as shell
+import asyncio
 from pal.foundation.native_lifecycle_gate import native_lifecycle_gate
 from pal.execution.native_logical_state import native_logical_state
 from pal_shell_worker._file_core.native_logical_state import NativeLogicalState
@@ -48,6 +49,14 @@ try:
     assert pal_read.status == shell_read.status == 'ok'
     assert pal_read.text == shell_read.text
     assert pal_read.context_delivery == shell_read.context_delivery
+    assert resident.EXECUTION_FILE_ASYNC_ENABLED == shell.FILE_ASYNC_VERSION == 2
+    async def concurrent_reads():
+        return await asyncio.gather(*(state.ainvoke_file_tool('read', {'file_path': str(path)},
+            session='scope', defer=True) for state in (one, two)))
+    pal_async, shell_async = asyncio.run(concurrent_reads())
+    assert pal_async.status == shell_async.status == 'ok'
+    assert pal_async.text == shell_async.text
+    assert pal_async.context_delivery == shell_async.context_delivery
     text_request = (0, str(path), 'before\\r\\n'.encode(), 'after 世界\\r\\n'.encode(), False, (), ())
     pal_plan, shell_plan = one.file_text_plan(text_request), two.file_text_plan(text_request)
     assert pal_plan == shell_plan and pal_plan[0] == 0

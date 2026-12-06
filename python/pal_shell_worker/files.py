@@ -28,10 +28,10 @@ class WorkerFiles:
                 and getattr(native, 'FILE_COMMIT_VERSION', 0) == 1 and getattr(native, 'FILE_IO_VERSION', 0) == 1
                 and getattr(native, 'FILE_READ_VERSION', 0) == 1 and getattr(native, 'FILE_TEXT_VERSION', 0) == 1
                 and getattr(native, 'FILE_CANCEL_VERSION', 0) == 1
-                and (os.name == 'nt' or getattr(native, 'FILE_ASYNC_VERSION', 0) == 1)):
+                and (os.name == 'nt' or getattr(native, 'FILE_ASYNC_VERSION', 0) == 2)):
             owner = native.FileAuthority(32)
             try:
-                if getattr(native, 'FILE_ASYNC_VERSION', 0) == 1:
+                if getattr(native, 'FILE_ASYNC_VERSION', 0) == 2:
                     for name in ('file_registry_submit', 'file_registry_take', 'file_registry_feedback'):
                         if not callable(getattr(owner, name, None)):
                             raise RemoteError('native_incompatible', f'Native file ingress capability missing: {name}')
@@ -46,7 +46,7 @@ class WorkerFiles:
             self.registry = FileRegistry(capacity=worker.config.operation_limit)
         else:
             raise RemoteError('native_incompatible', 'Worker requires matching native shared file authority')
-        self.native_async = self.logical_owner is not None and getattr(native, 'FILE_ASYNC_VERSION', 0) == 1
+        self.native_async = self.logical_owner is not None and getattr(native, 'FILE_ASYNC_VERSION', 0) == 2
 
     async def close(self):
         # Native drain waits for accepted operations, metadata and physical

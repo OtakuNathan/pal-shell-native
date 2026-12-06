@@ -141,9 +141,8 @@ private:
     running_.store(true, std::memory_order_release);
     ready_.count_down();
     uv_run(&loop_, UV_RUN_DEFAULT);
-#ifndef _WIN32
-    file_execution_.reset();
-#endif
+    // Late Portal calls still inspect the closed transport admission gates.
+    // Retire its stable inventory with the facade, after the owner has joined.
     file_scope_.reset();
     registry_.reset();
     file_helpers_.reset();
@@ -460,7 +459,12 @@ public:
     return replies_.template take<R>(*receipt);
   }
   file_logical::Status logical_retire(file_logical::StoreNumber id) noexcept {
-    return call<file_logical::Status>([id](file_logical::StorePool& pool) { return pool.retire(id); });
+    return call<file_logical::Status>([this, id](file_logical::StorePool& pool) {
+#ifndef _WIN32
+      if(file_execution_->uses_store(id)) return file_logical::Status{Code::full, false};
+#endif
+      return pool.retire(id);
+    });
   }
   template <class R, class F> R logical_call(file_logical::StoreNumber id, F function) noexcept {
     return call<R>([id, function = std::move(function)](file_logical::StorePool& pool) mutable { return pool.apply<R>(id, std::move(function)); });

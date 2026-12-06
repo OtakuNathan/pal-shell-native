@@ -373,7 +373,7 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     return nullptr;
   }
 #if defined(PAL_SHELL_FILE_LOGICAL) && !defined(_WIN32)
-  constexpr int file_async_version = 1;
+  constexpr int file_async_version = 2;
 #else
   constexpr int file_async_version = 0;
 #endif

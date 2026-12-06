@@ -1,6 +1,6 @@
 # Shell Native 第二阶段：Native 微内核迁移计划
 
-状态：独立 development worktree 已完成多批 Engine、Worker journal/output、Host route/gate、Slot admission、native RPC lifetime、共享原生 file grant、registry scope 和 CAS 提交迁移，最新证据见文末施工记录。Phase 4/5 仍有 Python ownership，Phase 6 的剩余文件算法和 Host 边界尚未收口；完整 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，当时与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
+状态：独立 development worktree 已完成多批 Engine、Worker journal/output、Host route/gate、Slot admission、native RPC lifetime、共享原生 file grant、registry scope 和 CAS 提交迁移，最新证据见文末施工记录。Pal 与 Worker 的实际异步文件入口现已接入同一原生实现；Phase 4/5 仍有 Python ownership，Phase 6 的平台、Host 边界和最终验收尚未收口；完整 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，当时与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
 
 当前默认构建已启用 generated Engine owner/clock、Lease 和 FF 本地输入/输出；旧 Engine 只作为显式 `PAL_SHELL_LEGACY_ORACLE=ON` oracle。默认构建切换不代表剩余 Python 协调和 Phase 4/5/6 已验收。
 
@@ -2631,3 +2631,62 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   entries settle, and the applied operation's duplicate query remains stable.
   These follow the 17-case native Worker pass recorded above; no full suite was
   repeated for this failure-path change.
+
+### Pal local tools share the asynchronous native file owner
+
+- Pal `fff03dbc` connects `FileCapabilityMixin`'s real async handlers and
+  `FileReadTool`/`FileWriteTool`/`FileEditTool.ainvoke` to the shared FF service.
+  The existing Gate uv executor owns the dispatcher; its existing logical
+  store pool now has a real owner-local Lease. Local requests use their actual
+  StoreNumber, session and visibility projections. They do not copy grants
+  into another registry. Same-store/session requests wait for the preceding
+  metadata acknowledgement; independent stores can progress. Logical retirement
+  refuses while queued/physical/helper work still uses that store.
+- The shared retained-slot protocol adds a read-only physical-receipt query
+  by the original stamped ticket. Presentation failure, payload conversion
+  failure and failed completion acknowledgement preserve confirmed APPLIED
+  and durability without replaying a write or fabricating an L1 grant. The
+  paired capability is now `FILE_ASYNC_VERSION=2` in Shell and
+  `EXECUTION_FILE_ASYNC_ENABLED=2` in Pal; the POSIX Worker requires version 2.
+  Ordinary registry/wire contracts are unchanged. Protected callbacks remain
+  on their caller thread and use the same native helper intent and FF control.
+- Gate close uses the existing FF close gates and joins physical work and
+  notification callbacks. Temporary reply pins protect late take/feedback
+  calls. The closed transport inventory remains alive until its facade is
+  destroyed, so an after-close Portal call does not inspect destroyed storage.
+  Shell uses the same lifetime rule and direct-store retirement guard.
+- Real Portal evidence uses the detached Pal source at `fff03dbc` and matching
+  resident/model assemblies. Pal `build/file-async-local-final.log`: 8 focused
+  cases pass, including the actual async capability entrypoint with synchronous
+  file orchestration and `asyncio.to_thread` forbidden, L1-before-overwrite,
+  immutable snapshot reads/pins, a real protected helper partial edit, four
+  retained-receipt failure paths, and cancelled physical work that returns its
+  actual APPLIED receipt. Two existing helper cancellation/completion cases
+  also pass in `file-async-local-helper-focused.log`.
+- Shell `build/default-native/file-async-local-worker-focused.log`: 19 file
+  Worker cases pass against version 2. `file-async-local-cpp-focused.log`:
+  2 C++ file execution/lane cases pass. `file-async-local-dso.log`: both DSO
+  import orders pass with actual concurrent async reads in both authorities;
+  the first invocation without the resident on PYTHONPATH skipped and is not
+  counted as evidence. Existing Portal builtin-type deprecation warnings remain.
+  Authoritative export conformance and mypy on 7 changed Pal modules pass.
+- Pal's actual Gate driver builds with exceptions disabled and passes the
+  new direct-store, FIFO, independent-store, queued-cancel, helper, retained
+  receipt, retirement and forced-join cases, alongside existing lifecycle
+  cases. ASan/UBSan pass in `file-async-local-gate-sanitized.log`. Unsuppressed
+  Memcheck in `file-async-local-gate-valgrind.log`: 0 errors, 0 definite /
+  indirect / possible loss; 2,152 bytes in two Lease bookkeeping allocations
+  still reachable, 0 suppressed. This is standalone evidence; the whole linked
+  runtime still has compatibility exception boundaries and no whole-process
+  leak-freedom claim is made.
+- Jacquard generated relations are unchanged. The guarded model extends that
+  generated relation with a bounded read-only query preserving existing physical
+  facts. `build/file-async-local-models.log`: four generated models and the
+  guarded model pass; early-free and lost-effect mutants fail as expected.
+  Bounds are one task, up to two helper continuations and one query. Repeated
+  queries, store scheduling/fairness and arbitrary runtime payload guards are
+  covered only where exercised by runtime fixtures, not claimed as TLC proofs.
+- Still open: remaining Phase 4/5 host ownership, caller-side path
+  canonicalization, the Windows async notification port, real-process
+  memory/performance attribution and final combined acceptance. No full suite,
+  production activation, push or release was performed in this increment.
