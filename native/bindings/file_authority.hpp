@@ -9,6 +9,7 @@ namespace file_registry = ::pal::native_v1::execution::file_registry;
 namespace file_commit = ::pal::native_v1::execution::file_commit;
 namespace file_io = ::pal::native_v1::execution::file_io;
 namespace file_read = ::pal::native_v1::execution::file_read;
+namespace file_text = ::pal::native_v1::execution::file_text;
 struct FileLogicalWithoutGil {
   PyThreadState* state = PyEval_SaveThread();
   FileLogicalWithoutGil() = default;

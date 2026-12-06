@@ -48,10 +48,15 @@ try:
     assert pal_read.status == shell_read.status == 'ok'
     assert pal_read.text == shell_read.text
     assert pal_read.context_delivery == shell_read.context_delivery
+    text_request = (0, str(path), 'before\\r\\n'.encode(), 'after 世界\\r\\n'.encode(), False, (), ())
+    pal_plan, shell_plan = one.file_text_plan(text_request), two.file_text_plan(text_request)
+    assert pal_plan == shell_plan and pal_plan[0] == 0
+    assert pal_plan[1][2] == 'after 世界\\r\\n'.encode()
     one.close()
     gate.close()
     assert two.begin_input(execution_lifetime_id='scope', input_id='shell-next').current_user_turn == 2
     assert read(two).text == shell_read.text
+    assert two.file_text_plan(text_request) == shell_plan
 finally:
     one.close()
     two.close()

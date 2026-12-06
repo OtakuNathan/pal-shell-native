@@ -5,6 +5,7 @@
 #include "file_commit_awaitable.hpp"
 #include "file_io_awaitable.hpp"
 #include "file_read_service.hpp"
+#include "file_text_awaitable.hpp"
 #include "detail/blocking_replies.hpp"
 #include "native/io/owner_thread.hpp"
 #include "native/domain/file_logical_lane.hpp"
@@ -193,6 +194,9 @@ public:
     return file_scope_call<R>([this, request = std::move(request)](auto sink) mutable noexcept {
       backend::start<Operation>(&loop_, std::move(request), backend::Receiver<Operation, decltype(sink)>{std::move(sink)});
     });
+  }
+  file_logical::Receipt<::pal::native_v1::execution::file_text::Result> file_registry_text(::pal::native_v1::execution::file_text::Request request) noexcept {
+    return file_backend_call<::pal::native_v1::execution::file_text::Operation>(std::move(request));
   }
   file_logical::Receipt<::pal::native_v1::execution::file_read::Result>
   file_registry_read_view(::pal::native_v1::execution::file_read::Request request) noexcept {

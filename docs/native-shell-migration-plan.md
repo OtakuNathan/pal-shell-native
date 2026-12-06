@@ -2285,3 +2285,70 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   file 边界、其他 Python Future/手写 FFI ownership 仍需迁移。混合
   STL/Lease exception 边界、Windows 和完整发布验收仍在清单；Phase
   4/5/6 尚未完成。本批没有激活、remote push 或发布。
+
+
+### 共享原生 mutation text plan：edit/write 算法迁移
+
+- 配套 Pal `e4f1064e` 为唯一实现，导出 exact-match/overlap planner、
+  Unicode 行映射、变更后继承范围、摘要及 unified diff。默认 Worker
+  要求 `FILE_TEXT_VERSION=1`；Pal NativeFileOperations 同样要求该能力。
+  现代路径不调用 Python 的匹配、冲突、range transform、diff/hash/count
+  算法；显式 reference backend 保留原实现。输入校验和报告 DTO 格式化
+  仍在 Python，预像校验的协调与哈希仍有下一批工作。
+- 原生 planner 的工作内存和输出扩容都用显式 nothrow allocation；
+  Request/State/Result 拥有跨边界数据，实际 Lease writer 只在共享 FF
+  via/awaitable job 中访问 State。纯 CPU 任务复用已有 Jacquard
+  FileIoPhase physical-job relation，没有另写状态转移。真实 after-work
+  callback 后才能交付计划；错误清掉所有部分 content、patch、edit
+  indices 与 proof ranges。计划本身不写文件、不授予 read authority。
+- 计划在既有 exact-preimage CAS / protected host commit helper 之前完成，
+  create 在父目录副作用之前准备计划。成功提交后使用已计算的 digest
+  和 line count 更新快照；delivery ACK 仍决定授权。Python 保留原提交
+  dispatch、错误/unknown 与 DTO 协调，尚未聚合成完整 native mutation
+  transaction；本批不冒称已移除同步 caller 或线程池适配。
+- 26项新增专项包含275组 seeded diff 和120组 seeded 编辑/授权对拍，
+  覆盖 popular-line suppression、最长匹配平局、CRLF/Unicode、部分
+  交付、重叠/自重叠、失败重试位置与部分批量成功。随机测试抓到全部
+  冲突拒绝路径缺少索引排序，已修正。禁止 Python reference 算法后，
+  真实 native edit/write 仍成功；计划拒绝时不会创建文件或父目录。
+- 纯 backend 以真实 `-fno-exceptions` 构建通过。FF fixture 穷举24个
+  array allocation refusal 点，另测 State allocation、queue refusal、
+  cancel-before-work 及扣住物理回调时 owner 可查询、close 等待；每次
+  拒绝后都可继续成功请求。checked fixture、ASan/UBSan2项通过；最终
+  standalone Valgrind0 errors，definite/indirect/possible lost 均0，
+  200 bytes / 2 blocks Lease registry reachable，没有 suppression。
+  共用的 generated/TLC physical-job safe 与 mutant 检查也通过；该模型
+  不证明任意 diff 或文件系统算法的正确性。
+- 完整 CTest118/118、Worker227 passed / 2 skipped、Pal checked 实际
+  模块专项268项通过。Host277 passed / 1 skipped（161.75s），两种
+  DSO import order 都实际执行 native text plan，关闭 Pal owner 后
+  Shell owner 仍可继续。strict mypy108文件、architecture/typing129项
+  通过；独立安装 profile、9项 Worker file/transfer 和14项 Host file
+  suites通过，显式 oracle6项通过。
+- Pal 同时推进其他模型能力，早期 Host package case 遇到源码/扩展
+  声明错位。为避免验收漂移，建立 detached `e4f1064e` 只读源码快照，
+  独立构建 checked resident 及4个实际 model images，使用同一快照的
+  Python 源码复验上述268/277项；保留原能力检查。业务源码仍只维护
+  canonical compact 分支，验证快照不另行修改。导出也同步了此前已
+  提交的 reference lock count 常量循环依赖修复。
+- 真实私有 packaged resident 另以 `PYTHONMALLOC=malloc`、关闭 default
+  suppressions 运行 Valgrind：完整 startup/tool/shutdown 返回完成标记，
+  没有非法读写/未初始化访问；definite lost 4,281,435 bytes / 69,545
+  blocks，possible lost 2,001,992 bytes / 16,164 blocks，indirect0，
+  suppressed0。独立 import-only（不创建 runtime/FF owner，加载相同
+  native images 与 Python imports/Jieba）也报告 definite2,836,910 /
+  possible2,286,014 bytes；部分 Portal class registration 分配栈在纯
+  导入时可复现。两次 workload 不同，不能直接相减或把全部残留归给
+  第三方；其余归因仍是验收债务。日志位于 build/modern 下的
+  file-text-private-valgrind-unsuppressed.log 与 file-text-import-valgrind.log。
+  不把 standalone fixture 的零丢失扩大成整个宿主进程无泄漏。
+- 本地 hot-cache 单行 whole-registry write，10次 warmup 后100次采样，
+  每次成功后 ACK 再写，包含 fsync；1 KiB/64 KiB/1,000,000 bytes 的
+  reference p50 为235/513/4505 us，native 为351/1287/15221 us，p95
+  分别247/531/4916 与391/2316/17133 us。仍有往返和摘要扫描成本，
+  不声称提速。完整 Runtime DSO ELF text 为1,377,623 bytes，含其他
+  Runtime 组件，不能归为 planner 的独立指令体积。
+- 继续聚合原生 mutation 的观察、授权与提交，清理 Python preimage
+  算法/协调、线程池、Host protected file boundary 与其余 Future/FFI
+  ownership；linked Runtime exception-disabled、Windows 和整个进程
+  内存归因仍是门槛。Phase 4/5/6 尚未完成，没有激活、push 或发布。

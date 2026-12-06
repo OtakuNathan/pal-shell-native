@@ -21,6 +21,7 @@ from collections.abc import Callable
 from typing import Any, Protocol
 
 from .contracts import CapabilityResult
+from .file_tool_contracts import MUTATION_LOCK_BUCKET_COUNT
 from .contracts import EffectOutcome, EffectReceipt, RetryDirective, ToolExecutionError
 from .session_state import (
     LogicalExecutionContext,
@@ -42,7 +43,6 @@ class FileSnapshotReadError(RuntimeError):
     """The current file could not be read to validate its edit authority."""
 
 
-MUTATION_LOCK_BUCKET_COUNT = 256
 
 
 @contextmanager

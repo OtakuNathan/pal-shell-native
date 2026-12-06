@@ -24,7 +24,7 @@ class WorkerFiles:
         self.logical_owner = None
         if (getattr(native, 'FILE_LOGICAL_VERSION', 0) == 1 and getattr(native, 'FILE_REGISTRY_VERSION', 0) == 2
                 and getattr(native, 'FILE_COMMIT_VERSION', 0) == 1 and getattr(native, 'FILE_IO_VERSION', 0) == 1
-                and getattr(native, 'FILE_READ_VERSION', 0) == 1):
+                and getattr(native, 'FILE_READ_VERSION', 0) == 1 and getattr(native, 'FILE_TEXT_VERSION', 0) == 1):
             owner = native.FileAuthority(32)
             try:
                 self.registry = FileRegistry(native_registry=NativeFileRegistry(owner,
