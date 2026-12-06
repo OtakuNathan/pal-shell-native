@@ -1,8 +1,32 @@
 #include "runtime.h"
+#include "native/service/output_reservations.hpp"
 #include "portal/extensions/flux_foundry/python_interpreter_executor.h"
 #include <atomic>
 
 namespace portal::pal_shell {
+// Python ABI adapter; all reservation identities and budget live in the
+// same C++ resource owner that standalone workers can use directly.
+class OutputReservations {
+  ::pal::shell::service::OutputReservations owner_;
+public:
+  OutputReservations(id_t output, id_t retained) : owner_(output, retained) {
+    if(!owner_.valid()) throw std::invalid_argument("invalid output reservation budget");
+  }
+  id_t count() const { return owner_.count(); }
+  id_t reserved_bytes() const { return owner_.reserved_bytes(); }
+  bool available() const { return owner_.available(); }
+  bool add(std::string operation) {
+    using Admission = ::pal::shell::service::OutputReservations::Admission;
+    switch(owner_.reserve(std::move(operation))) {
+    case Admission::reserved:
+    case Admission::existing: return true;
+    case Admission::capacity: return false;
+    case Admission::invalid_identity: throw std::invalid_argument("invalid reservation operation identity");
+    }
+    std::terminate();
+  }
+  void discard(std::string operation) { (void)owner_.release(operation); }
+};
 class Runtime : public Engine {
 public:
   explicit Runtime(unsigned capacity) : Engine(capacity) {}
@@ -142,6 +166,7 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     auto& ctx = *registration;
     portal::py_backend::module_t module(result, portal::py_backend::ref_policy::borrowed);
     portal::exports::Runtime::register_all(ctx, module);
+    portal::exports::OutputReservations::register_all(ctx, module);
     using Signature =
         void(portal::object_param<portal::export_classes::Runtime, portal::export_t>, portal::callable_param<portal::import_symbols::notify, portal::import_t>);
     portal::export_connect<Signature>(ctx, module, [](portal::pal_shell::Runtime& runtime, auto& callback) {

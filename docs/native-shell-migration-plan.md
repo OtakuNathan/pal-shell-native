@@ -1231,3 +1231,27 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
 - 实际 modern worker 的 native/package/lifecycle host 回归 36 passed；
   删除最后旧 writer 构造器后，native host package 再跑 1 passed。
   本轮未重跑完整 host/worker 全集，上一轮完整结果不能替代本轮全集。
+
+### Common Worker output reservation owner (Phase 3 increment)
+
+- 新 native/service/OutputReservations 独立拥有 operation identity 集合、
+  去重、固定每操作预算、容量 admission 和释放；不依赖 Python/transport/
+  process。此处是资源 registry，不引入执行/授权业务状态机。
+- 实际 Worker 删除 Python reservation set；仅保留转发 count、reserve、
+  release 的薄 facade。metadata 与普通/特权 admission 的预算判断统一
+  读取 C++ owner。重复 reserve 不重复计费；未知/重复 release 无副作用。
+- 特权校验、签名、approval 消费顺序及原 release/confirmed failure
+  时点不变。未把未知结果当作可回收资源；没有更改管理员 helper。
+- 新 native symbol 缺失时走既有 native_incompatible 检查并关闭 Runtime。
+  仍使用既有 Portal/CPython 适配；整个 Worker 的 Python event loop、
+  operation journal、event sequence 和输出签名尚未迁移，不能据此
+  宣告 standalone native common worker 完成。
+- 预算用除法作容量比较，避免 uint64 乘法溢出；保留 operation ID
+  128-byte 校验。STL registry 分配仍遵循现有 allocator/ABI 异常策略，
+  本轮 noexception fixture 不证明 OOM 行为已全部 typed。
+- modern/legacy 构建和独立 -fno-exceptions reservation fixture 通过。
+  Python 对旧 set/count oracle 做 4,000 步确定性对拍，并覆盖 facade
+  capacity、幂等、非法身份与无效配置。Worker 全集 161 passed / 2 skipped。
+- 补充兼容性检查后 reservation/remote 31 passed；实际 local worker 的
+  native host package 1 passed。Portal 新导出类型出现同 Runtime 的
+  __module__ DeprecationWarning，当前不影响测试但尚未修复。

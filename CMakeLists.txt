@@ -127,6 +127,12 @@ install(TARGETS pal-shell-privileged RUNTIME DESTINATION libexec COMPONENT nativ
 endif()
 
 if(BUILD_TESTING)
+  add_executable(shell_output_reservations_test tests/output_reservations.cpp)
+  target_include_directories(shell_output_reservations_test PRIVATE .)
+  if(NOT MSVC)
+    target_compile_options(shell_output_reservations_test PRIVATE -fno-exceptions)
+  endif()
+  add_test(NAME shell_output_reservations COMMAND shell_output_reservations_test)
   add_executable(session_lifecycle_test tests/session_lifecycle.cpp)
   target_include_directories(session_lifecycle_test PRIVATE .)
   add_test(NAME session_lifecycle COMMAND session_lifecycle_test)

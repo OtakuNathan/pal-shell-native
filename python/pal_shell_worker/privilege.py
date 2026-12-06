@@ -189,7 +189,7 @@ async def handle_privileged(worker, method, args):
         raise RemoteError('approval_invalid', 'Single-use client approval signature rejected') from exc
     if worker.draining:
         raise RemoteError('worker_draining', 'Worker is draining')
-    if op.args['action'] == 'sudo' and (len(worker.reservations)+1)*worker.config.output_limit > worker.config.retained_limit:
+    if op.args['action'] == 'sudo' and not worker.reservations.available():
         raise RemoteError('output_capacity', 'Release retained output before approving execution')
     op.approval_signature = signature
     op.auth_available = True

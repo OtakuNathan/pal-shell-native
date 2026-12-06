@@ -90,6 +90,28 @@ class Operation:
                 'result': self.result, 'error': self.error}
 
 
+class OutputReservations:
+    """Thin compatibility surface; native owner retains all identities/budget."""
+    def __init__(self, output_bytes, retained_bytes):
+        self._native = native.OutputReservations(output_bytes, retained_bytes)
+
+    def __len__(self):
+        return self._native.count()
+
+    def available(self):
+        return self._native.available()
+
+    def reserved_bytes(self):
+        return self._native.reserved_bytes()
+
+    def add(self, operation_id):
+        if not self._native.add(operation_id):
+            raise RemoteError('output_capacity', 'Release retained output before submitting')
+
+    def discard(self, operation_id):
+        self._native.discard(operation_id)
+
+
 class Worker:
     def __init__(self, config: WorkerConfig):
         self.config = config
@@ -97,6 +119,7 @@ class Worker:
         self.loop = asyncio.get_running_loop()
         self.runtime = native.Runtime(32)
         if (native.API_VERSION != 2 or not hasattr(self.runtime, "watch")
+                or not hasattr(native, "OutputReservations")
                 or getattr(native, 'PRIVILEGE_GATE_VERSION', 0) != 1):
             self.runtime.close()
             raise RemoteError("native_incompatible", "Worker requires the matching native extension with privilege admission")
@@ -115,7 +138,7 @@ class Worker:
         self.connections = set()
         self.draining = False
         self.closed = False
-        self.reservations = set()
+        self.reservations = OutputReservations(config.output_limit, config.retained_limit)
         self.snapshot_key = secrets.token_bytes(32)
         self.info = None
         self.management_probe = None
@@ -407,7 +430,7 @@ class Worker:
                     'privilege_gate_version': native.PRIVILEGE_GATE_VERSION,
                     'observation_methods': ['observe'],
                     'protocol_version': PROTOCOL_VERSION, 'active_tasks': active, 'draining': self.draining,
-                    'retained_outputs': len(self.outputs), 'reserved_bytes': len(self.reservations) * self.config.output_limit,
+                    'retained_outputs': len(self.outputs), 'reserved_bytes': self.reservations.reserved_bytes(),
                     'limits': {'output_bytes': self.config.output_limit, 'retained_bytes': self.config.retained_limit,
                                'chunk_bytes': CHUNK_BYTES}, 'privilege': {'mode': 'signed_sudoers' if sys.platform.startswith('linux') else ('keychain' if sys.platform == 'darwin' else 'unsupported'),
                                'stdin_version': await privileged_stdin_version(self),
@@ -498,7 +521,7 @@ class Worker:
             if fresh:
                 if self.draining:
                     self._finish(op, error=RemoteError('worker_draining', 'Worker is not accepting new operations'))
-                elif method == 'submit' and (len(self.reservations)+1) * self.config.output_limit > self.config.retained_limit:
+                elif method == 'submit' and not self.reservations.available():
                     self._finish(op, error=RemoteError('output_capacity', 'Release retained output before submitting'))
                 else:
                     if method == 'submit':
