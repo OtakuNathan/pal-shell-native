@@ -826,8 +826,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.owner.sessions[ticket.public_id]['committed'])
         # The event confirms only its execution, never an uncertain write on
         # that same session, even if a control ticket is the latest alias.
-        from pal_shell_native.router import Ticket
-        control = Ticket(ticket.target, ticket.epoch, 'unknown-control', ticket.origin_turn,
+        control = shell.routes.ticket(ticket.target, ticket.epoch, 'unknown-control', ticket.origin_turn,
                          ticket.native_id, ticket.output_id, ticket.public_id)
         shell.operations[control.operation_id] = control
         shell.operation_context[control.operation_id] = {'control': True, 'submitted': True, 'resolved': False}

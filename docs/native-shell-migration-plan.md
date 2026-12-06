@@ -735,7 +735,7 @@ passive Reply mailbox microbench 有局部 ~30% improvement，不能
 | 1 typed domain | 契约、generated relations、守卫 TLC；local 实际 owner 有若干已集成 reducer | 统一 service production dispatch 与完整协议/owner 对拍 |
 | 2 Engine | local unique Session owner/Lease、FF ingress、nonblocking reply writer、byte mailbox、typed file IO/retirement | 全 Engine exception-disabled build、完整 FF graph、macOS/Windows/ARM 验收 |
 | 3 Worker | 实际 native reservation、operation identity/generation、generated journal state/result、事件 cursor/最新载荷、输出 token/归属 owner；v3/worker 回归 | task/receipt、query/event waiter、transport 与授权适配仍在 Python；尚非完整 standalone native worker |
-| 4 Hub/Slot/Router | 实际 native ExecutionGate/epoch/evidence/tombstones、Slot busy/status；generated TLC facts | 现有生产 Hub/Slot/Router 和 RPC 生命周期仍未完成迁移 |
+| 4 Hub/Slot/Router | 实际 native ExecutionGate/epoch/evidence/tombstones、Slot busy/status、Router ticket/index/epoch/cursor owner；generated TLC facts | 现有生产 Hub/Slot/Router 和 RPC 生命周期仍未完成迁移 |
 | 5 Observation/Output | 实际 local file capture/read/release，passive metadata contracts | Python ObservationOwner/NativeShellOwner 仍拥有 host receipts/claims/delivery |
 | 6 File | native transfer retention/预算/分片/退役已接入；共享 File Core 和旧回归仍在 | 尚未建立并切换 Pal/worker 单一 Native File authority |
 | 7 release | 实验提交、本机回归及 scoped sanitizer/Valgrind | 最终 package、完整平台/旧新版矩阵、线上激活均未完成；Jacquard pinned archive 许可待上游澄清 |
@@ -1466,3 +1466,55 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   5,000步对拍与 inspection 负例通过。新增 claim 不能注入 delivery/session/
   output evidence 的原生负例，所有 fresh claim 从 absent 开始；最终
   core/generated fixture 与48项 gate/admission/formal 专项复验通过。
+
+### Native resident route registry and host artifact
+
+- 发现上一轮 remote gate 的真实打包缺口：gate 位于 _pal_shell_runtime，
+  正式 Hub wheel staging 原本只提取 RPC/observation 与 worker Python，
+  本机 PYTHONPATH 的完整扩展掩盖了缺件。现抽出独立 _pal_shell_host，
+  gate 与 Router registry 均在该无 Engine/transport/executor 依赖的 DSO。
+  _pal_shell_runtime 不再导出 gate；没有兼容 alias 或 silent fallback。
+- 正式 wheel→palpkg、真实 host package fixture、hub_dependency_root、
+  hooks verify、sidecar startup 都显式携带/校验 host artifact 与版本。
+  resident 按自身 plugin generation 的确切路径加载，缺件不借 sys.path
+  中已导入的其他 DSO。ldd 检查只有 C/C++ 标准库，无 libuv/Engine。
+- native/service/RouteRegistry 统一拥有 Router ticket typed fields、最新
+  serialized raw result、operation/public-session 两个索引、public ID 和
+  RPC sequence counter、worker epoch frontier/retired epochs、event cursors。
+  Python facade 只有 registry/handle 或 view，无 ticket/state/index 副本。
+  known target/operation/origin/kind 在构造后不可被 setter 改写。
+- 索引与 in-flight handle 各持有显式引用，最后一个引用退出后销毁 record；
+  删除 operation/session 索引不使迟到 reply 的 handle 悬空。handle 单调
+  不复用；pop 将索引引用转给返回值；copy/deepcopy 保留同一记录；拒绝
+  跨 registry 绑定。两个索引保留原 Python dict 插入顺序与替换行为。
+- epoch observation/rejection、retired-epoch 禁止恢复和 adoption 的 worker /
+  ticket epoch 核对进入 native owner。view 仅用于检查；RPC/adoption
+  热路径不再 materialize 整个 epoch table。fresh index/count/read 可直接
+  返回空视图，第一次远端 mutation 才创建唯一 native owner。
+- 初次 Host 全集270 passed / 1 skipped、1失败，揭示纯 local sandbox 只有
+  bundled executable，不应依赖 host DSO。修复为 lazy remote owner，且
+  原真实 bwrap 测试显式新增禁止 _pal_shell_host import；修复后的真实
+  sandbox、missing-artifact、exact-generation 与 registry专项8项通过。
+- native noexception fixture 覆盖索引/handle退役、同值重绑、迟到 handle、
+  worker frontier、旧 epoch/sequence、cursors 与 owner 隔离；Python
+  1,500步 index/order 对拍、3,000步旧 frontier oracle、copy/result isolation、
+  immutable identity、native adoption epoch 负例通过。host loader三项测试
+  覆盖自身 DSO/缺件/marker。52项远端原回归+registry专项首次通过，加入
+  loader/adoption后的远端专项56 passed / 1 skipped。
+- native record/registry 自身不触发 RPC、不重试命令、不获取授权。控制和
+  delivery context、input pin、host consumed frontier、completion、cache、
+  async poll/reconcile/teardown 仍有 Python ownership，Phase 4/5 未完成。
+  这里只是 actual storage/index/epoch ownership 迁移，尚非完整 native router。
+- gate 从 Worker DSO 抽出后，实际 installed-prefix gate/route fixtures 与
+  native -fno-exceptions checks 通过；RouteRegistry Valgrind 0 errors、
+  12 allocations 全释放、退出0 bytes。Worker 最终184 passed / 2 skipped。
+- 第二次完整 Host 267 passed / 1 skipped、7失败，均为 packaging stage
+  顺序污染：single-phase CPython 扩展的 module_from_spec 可把临时路径模块
+  发布到 sys.modules，后续测试据此寻找已删除的 DSO。loader 现在在成功/
+  失败后恢复之前的 sys.modules 条目，或移除新条目；其本代模块由 facade
+  自身持有。新增 assert 全局模块 identity 不变，按原失败顺序的9项
+  package/native-resident/lifecycle 回归通过；完整 Host 再做最终复验。
+- 最终完整 Host 274 passed / 1 skipped，覆盖已修复的 loader 顺序污染、
+  real Native resident、real sidecar、package lifecycle、sandbox role 和
+  late receipt/epoch fencing；Worker184 passed / 2 skipped。最终 installed
+  prefix 的 route/gate专项6项通过。未做生产安装、激活或远端升级。

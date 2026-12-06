@@ -13,11 +13,14 @@ def build_test_package(source, root, *, hub_dependencies=True):
     executable = packaged_engine(staged)
     executable.parent.mkdir(parents=True)
     shutil.copyfile(_engine_source(None), executable)
+    import _pal_shell_host
     import _pal_shell_observation
     hub = packaged_hub(staged)
     hub.mkdir()
     metadata = Path(_pal_shell_observation.__file__)
     shutil.copyfile(metadata, hub / metadata.name)
+    host = Path(_pal_shell_host.__file__)
+    shutil.copyfile(host, hub / host.name)
     if hub_dependencies:
         import _pal_shell_rpc
         import pal_shell_worker

@@ -100,9 +100,11 @@ class PassivePackaging(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             wheel = root / 'pal_shell_native-0.9.2-cp313-cp313-linux_x86_64.whl'
-            def write(include_observation):
+            def write(include_observation, include_host=True):
                 with ZipFile(wheel, 'w') as archive:
                     archive.writestr('_pal_shell_rpc.fixture.so', b'rpc-fixture')
+                    if include_host:
+                        archive.writestr('_pal_shell_host.fixture.so', b'host-fixture')
                     archive.writestr('pal_shell_worker/__init__.py', b'')
                     archive.writestr('libexec/pal-shell-local-worker', b'worker-fixture')
                     if include_observation:
@@ -111,11 +113,15 @@ class PassivePackaging(unittest.TestCase):
             dest = root / 'missing'
             with self.assertRaisesRegex(ValueError, 'native host dependencies'):
                 stage(wheel, dest, '0.9.2')
+            write(True, False)
+            with self.assertRaisesRegex(ValueError, 'native host dependencies'):
+                stage(wheel, root / 'missing-host', '0.9.2')
             write(True)
             dest = root / 'present'
             self.assertEqual(stage(wheel, dest, '0.9.2'), ('linux-x86_64', 'cp313'))
             native_path = dest / 'backend/linux-x86_64/cpython-313/_pal_shell_observation.fixture.so'
             self.assertEqual(native_path.read_bytes(), b'observation-fixture')
+            self.assertEqual((native_path.parent / '_pal_shell_host.fixture.so').read_bytes(), b'host-fixture')
 
 
 if __name__ == '__main__':

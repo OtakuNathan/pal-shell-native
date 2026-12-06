@@ -1,0 +1,88 @@
+BEGIN_CLASS(pal_shell, RemoteGate)
+    BEGIN_MEMBER_CALLABLE_GROUP(status)
+        DECL_MEMBER_FUNCTION(pal_shell::GateStatus)
+    END_MEMBER_CALLABLE_GROUP
+    DECL_CONSTRUCTOR(pal_shell::id_t)
+    BEGIN_MEMBER_CALLABLE_GROUP(apply)
+        DECL_MEMBER_FUNCTION(pal_shell::GateReply, std::string, pal_shell::GateRequest)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(view)
+        DECL_MEMBER_FUNCTION(pal_shell::GateView)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(busy)
+        DECL_MEMBER_FUNCTION(bool, std::string, bool, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(reduce)
+        DECL_MEMBER_FUNCTION(std::string, std::string, bool, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS
+
+BEGIN_CLASS(pal_shell, RouteRegistry)
+    BEGIN_MEMBER_CALLABLE_GROUP(index_count)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(same_epoch)
+        DECL_MEMBER_FUNCTION(bool, pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    DECL_CONSTRUCTOR(bool)
+    BEGIN_MEMBER_CALLABLE_GROUP(create)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t, pal_shell::id_t, std::string, std::string, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(retain)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(release)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(count)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(read_text)
+        DECL_MEMBER_FUNCTION(std::string, pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(write_text)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(read_number)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t, pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(write_number)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t, std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(lookup)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t, bool, pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(bind)
+        DECL_MEMBER_FUNCTION(void, bool, pal_shell::id_t, std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(detach)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t, bool, pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(index)
+        DECL_MEMBER_FUNCTION(pal_shell::RouteIndex, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(allocate)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(observe_epoch)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t, std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(reject_epoch)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t, std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(epochs)
+        DECL_MEMBER_FUNCTION(pal_shell::EpochView)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cursor)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t, pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(set_cursor)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t, std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cursors)
+        DECL_MEMBER_FUNCTION(pal_shell::CursorView)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(clear_cursors)
+        DECL_MEMBER_FUNCTION(void)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS

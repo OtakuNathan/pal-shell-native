@@ -117,6 +117,10 @@ class RemoteHub:
 
 async def serve(config, directory):
     if dependency := os.environ.get("PAL_SHELL_HUB_DEPENDENCIES"):
+        import _pal_shell_host
+        if (getattr(_pal_shell_host, 'REMOTE_GATE_VERSION', 0) != 1
+                or not Path(_pal_shell_host.__file__).resolve().is_relative_to(Path(dependency).resolve())):
+            raise RuntimeError("Hub loaded native owners from outside its plugin generation")
         import _pal_shell_rpc
         if not Path(_pal_shell_rpc.__file__).resolve().is_relative_to(Path(dependency).resolve()):
             raise RuntimeError("Hub loaded RPC from outside its plugin generation")

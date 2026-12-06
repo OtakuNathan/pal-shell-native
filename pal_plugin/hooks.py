@@ -49,6 +49,14 @@ try:
     if dependency is not None:
         sys.path.insert(0, str(dependency))
     import _pal_shell_rpc
+    import _pal_shell_host
+    if (getattr(_pal_shell_host, "REMOTE_GATE_VERSION", 0) != 1
+            or getattr(_pal_shell_host, "ROUTE_REGISTRY_VERSION", 0) != 1
+            or (dependency is not None and not Path(_pal_shell_host.__file__).resolve().is_relative_to(dependency))):
+        raise RuntimeError("wrong bundled native host owners")
+    gate = _pal_shell_host.RemoteGate(1)
+    if gate.status()["has_work"]:
+        raise RuntimeError("new gate must have no claims")
     from pal_shell_native.observation_metadata import select_metadata
     semantic_state, snapshot_is_older = select_metadata(resident=True)
     if semantic_state({'status': 'running', 'has_deadline': True, 'remaining_ms': 2, 'elapsed_ms': 3}) != {

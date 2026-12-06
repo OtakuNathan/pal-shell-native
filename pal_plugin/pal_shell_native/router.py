@@ -4,8 +4,6 @@ from __future__ import annotations
 from pal.shared.diagnostics import exception_diagnostic, diagnostic_text
 
 import asyncio
-from dataclasses import dataclass
-import itertools
 import os
 from pathlib import Path
 import tempfile
@@ -16,32 +14,18 @@ from .adapter import ShellRuntime, ShellRejected, Completion, TERMINAL
 from pal_shell_contracts import RemoteFailure
 from pal_shell_contracts.remote_lifecycle import can_adopt, poll_decision, snapshot_is_older
 from .recovery import LOGGER, retry_read
-
-
-@dataclass
-class Ticket:
-    target: int
-    epoch: str
-    operation_id: str
-    origin_turn: str
-    native_id: int = 0
-    output_id: str = ''
-    public_id: int = 0
-    kind: str = 'execution'
-    latest_result: dict | None = None
-    binding: str = ''
-    target_name: str = ''
+from .host_owners import Routes
 
 
 class ShellRouter(ShellRuntime):
     def __init__(self, *, owner, **kwargs):
         super().__init__(**kwargs)
         self.owner = owner
-        self.remote_ids = itertools.count(1 << 48)
-        self.tickets = {}
-        self.operations = {}
+        self.routes = Routes()
+        self.tickets = self.routes.tickets
+        self.operations = self.routes.operations
         self.remote_completions = {}
-        self.cursors = {}
+        self.cursors = self.routes.cursors
         self.poll_task = None
         self._retirement_retry_targets = set()
         self.cache = tempfile.TemporaryDirectory(prefix='pal-shell-output-')
@@ -52,9 +36,6 @@ class ShellRouter(ShellRuntime):
         self.remote_foreground = set()
         self.operation_context = {}
         self.observation_support = {}
-        self.worker_epochs = {}
-        self.retired_worker_epochs = {}
-        self.rpc_sequence = itertools.count(1)
 
     async def observe(self, session_id):
         """Best-effort background read; never allocate a control operation."""
@@ -99,17 +80,20 @@ class ShellRouter(ShellRuntime):
             raise RemoteFailure('backend_unavailable', 'Remote plugin unavailable; attach it to access retained tickets')
         return self.owner.remote_port
 
+    @property
+    def worker_epochs(self):
+        return self.routes.worker_epochs
+
+    @property
+    def retired_worker_epochs(self):
+        return self.routes.retired_worker_epochs
+
     def _observe_worker_epoch(self, target, epoch, sequence):
-        observed = self.worker_epochs.get(target)
-        retired = self.retired_worker_epochs.setdefault(target, set())
-        if epoch not in retired and (observed is None or observed[1] is None or sequence >= observed[0]):
-            if observed and observed[1] is not None and observed[1] != epoch:
-                retired.add(observed[1])
-            self.worker_epochs[target] = (max(sequence, observed[0] if observed else 0), epoch)
+        self.routes.native.observe_epoch(target, epoch, sequence)
 
     async def list_targets(self, refresh=False, *, target=None, wait_ready_ms=0):
-        sequence = next(self.rpc_sequence)
         port = self._port()
+        sequence = self.routes.native.allocate(False)
         items = await port.list(refresh, target=target, wait_ready_ms=wait_ready_ms)
         if port is not self.owner.remote_port:
             raise RemoteFailure('backend_unavailable', 'Remote plugin changed during target inspection')
@@ -120,7 +104,7 @@ class ShellRouter(ShellRuntime):
         return items
 
     async def _rpc(self, ticket, method, params):
-        sequence = next(self.rpc_sequence)
+        sequence = self.routes.native.allocate(False)
         try:
             port = self._port()
             result = await port.request(ticket.target, method, params, ticket.epoch or None,
@@ -131,10 +115,8 @@ class ShellRouter(ShellRuntime):
                 'backend_unavailable', 'connection_unavailable',
             }):
                 self._retirement_retry_targets.add((ticket.target, ticket.epoch))
-            observed = self.worker_epochs.get(ticket.target)
-            if exc.code == 'runtime_changed' and (observed is None or observed[1] in {None, ticket.epoch}):
-                self.retired_worker_epochs.setdefault(ticket.target, set()).add(ticket.epoch)
-                self.worker_epochs[ticket.target] = (max(sequence, observed[0] if observed else 0), None)
+            if exc.code == 'runtime_changed':
+                self.routes.native.reject_epoch(ticket.target, ticket.epoch, sequence)
             # A read's NOT_STARTED describes only that read, never the command
             # whose receipt/output we are fetching. Preserve its recovery ticket.
             if (method == 'query' and exc.effect == 'not_started') or method == 'output':
@@ -155,9 +137,7 @@ class ShellRouter(ShellRuntime):
         result = dict(result)
         if ticket.target_name:
             result['target_name'] = ticket.target_name
-        observed = self.worker_epochs.get(ticket.target)
-        same_epoch = ((not ticket.epoch or result['runtime_epoch'] == ticket.epoch)
-                      and (observed is None or observed[1] == result['runtime_epoch']))
+        same_epoch = self.routes.native.same_epoch(ticket._handle, result['runtime_epoch'])
         if not same_epoch:
             raise RemoteFailure('runtime_changed', 'Remote result belongs to another Runtime', effect='unknown')
         if not can_adopt(ticket.operation_id in self.operations,
@@ -181,7 +161,7 @@ class ShellRouter(ShellRuntime):
         if result['session_id']:
             ticket.native_id = result['session_id']
             if not ticket.public_id:
-                ticket.public_id = next(self.remote_ids)
+                ticket.public_id = self.routes.native.allocate(True)
             self.tickets[ticket.public_id] = ticket
         result.update(target=ticket.target, session_id=ticket.public_id,
                       operation_id=ticket.operation_id,
@@ -239,7 +219,7 @@ class ShellRouter(ShellRuntime):
             return await self.privileged(target, 'sudo', cmd=cmd, delivery_context=delivery_context, target_route=target_route, **kwargs)
         self._port()  # Reject before allocating any request when the plugin is absent.
         await self.sync_target(target)
-        ticket = Ticket(target, '', uuid4().hex, kwargs.get('turn_id', ''))
+        ticket = self.routes.ticket(target, '', uuid4().hex, kwargs.get('turn_id', ''))
         if target_route:
             ticket.binding, ticket.target_name = target_route['binding'], target_route['target_name']
         self.operations[ticket.operation_id] = ticket
@@ -350,7 +330,7 @@ class ShellRouter(ShellRuntime):
         except asyncio.CancelledError:
             self._release_unsubmitted_input(delivery_context)
             raise
-        ticket = Ticket(target, '', uuid4().hex, kwargs.get('turn_id', ''), kind=action if action == 'shutdown' else 'execution')
+        ticket = self.routes.ticket(target, '', uuid4().hex, kwargs.get('turn_id', ''), kind=action if action == 'shutdown' else 'execution')
         if target_route:
             ticket.binding, ticket.target_name = target_route['binding'], target_route['target_name']
         self.operations[ticket.operation_id] = ticket
@@ -527,7 +507,7 @@ class ShellRouter(ShellRuntime):
             await self.release_output({'operation_id': ticket.operation_id, 'target': ticket.target, 'session_id': session_id})
             return {'session_id': session_id, 'target': ticket.target, 'status': 'released'}
         operation_id = uuid4().hex
-        control = Ticket(ticket.target, ticket.epoch, operation_id, ticket.origin_turn,
+        control = self.routes.ticket(ticket.target, ticket.epoch, operation_id, ticket.origin_turn,
                          ticket.native_id, ticket.output_id, ticket.public_id,
                          binding=ticket.binding, target_name=ticket.target_name)
         self.operations[operation_id] = control

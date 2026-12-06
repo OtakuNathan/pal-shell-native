@@ -25,4 +25,6 @@ def hub_dependency_root(package_root):
     suffix = sysconfig.get_config_var("EXT_SUFFIX")
     if not suffix or not (root / ("_pal_shell_rpc" + suffix)).is_file():
         raise RuntimeError("remote package has no Hub RPC build for this interpreter")
+    if not (root / ("_pal_shell_host" + suffix)).is_file():
+        raise RuntimeError("remote package has no native host owner build for this interpreter")
     return root

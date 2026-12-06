@@ -4,7 +4,7 @@ from pal_shell_worker.protocol import RemoteError
 
 class ExecutionGate:
     def __init__(self, target):
-        import _pal_shell_runtime as native
+        import _pal_shell_host as native
         if getattr(native, "REMOTE_GATE_VERSION", 0) != 1:
             raise RemoteError("native_incompatible", "Hub requires the matching native remote gate")
         self.target = target

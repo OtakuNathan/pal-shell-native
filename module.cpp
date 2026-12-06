@@ -4,66 +4,11 @@
 #include "native/service/worker_events.hpp"
 #include "native/service/worker_outputs.hpp"
 #include "native/service/file_transfers.hpp"
-#include "native/service/remote_gate.hpp"
 #include "portal/extensions/flux_foundry/python_interpreter_executor.h"
 #include <atomic>
 
 namespace portal::pal_shell {
 // Python ABI adapters over transport-independent native resource owners.
-using GateOwner = ::pal::shell::service::RemoteGate;
-struct GateRequest {
-  GateOwner::Record record;
-  GateOwner::Snapshot snapshot;
-  GateOwner::Event event = GateOwner::Event::missing;
-  bool has_snapshot = false, complete = false, control = false;
-};
-using GateStatus = GateOwner::Status;
-struct GateReply { GateOwner::Error error; bool created; };
-struct GateView {
-  std::map<std::string, GateOwner::Record, std::less<>> operations;
-  std::map<std::string, GateOwner::Epoch, std::less<>> retired;
-  GateOwner::Epoch epoch;
-};
-class RemoteGate {
-  GateOwner owner_;
-public:
-  explicit RemoteGate(id_t) {}
-  GateReply apply(std::string action, GateRequest request) {
-    auto& r = request.record;
-    if(action == "claim") {
-      auto receipt = owner_.claim(std::move(r), request.control);
-      return {receipt.error, receipt.created};
-    }
-    if(action == "sign") {
-      auto receipt = owner_.sign(r.operation, r.epoch);
-      return {receipt.error, receipt.created};
-    }
-    auto error = GateOwner::Error::none;
-    if(action == "restore") owner_.restore(std::move(r));
-    else if(action == "connected") owner_.connected(std::move(r.epoch));
-    else if(action == "bind") error = owner_.bind(r.operation, r.epoch);
-    else if(action == "failed") error = owner_.failed(r.operation, request.event == GateOwner::Event::not_started, r.epoch);
-    else if(action == "cancel") owner_.advance(r.operation, GateOwner::Event::cancel_unsigned);
-    else if(action == "query_failed" || action == "reconcile") owner_.reconcile(r.operation, r.epoch, action == "reconcile");
-    else if(action == "snapshot") owner_.snapshot(request.snapshot, r.epoch);
-    else if(action == "result") error = owner_.result(r.operation, r.epoch, request.event, request.has_snapshot,
-                                                     std::move(request.snapshot), request.complete);
-    else if(action == "release") owner_.release(r.output, r.epoch);
-    else throw std::invalid_argument("unknown remote gate action");
-    return {error, false};
-  }
-  GateStatus status() const { return owner_.status(); }
-  GateView view() const { return {owner_.operations(), owner_.retired(), owner_.epoch()}; }
-  bool busy(std::string epoch, bool present, id_t session) const {
-    return owner_.busy(present ? GateOwner::Epoch{std::move(epoch)} : std::nullopt, session);
-  }
-  std::string reduce(std::string kind, bool hold, std::string phase, std::string event) const {
-    namespace domain = ::pal::shell::domain::remote;
-    auto k = domain::parse_kind(kind); auto p = domain::parse_phase(phase); auto e = domain::parse_event(event);
-    if(!k || !p || !e || !domain::valid(*k, *p)) throw std::invalid_argument("invalid remote reducer input");
-    return std::string(domain::name(domain::advance(*k, hold, *p, *e)));
-  }
-};
 struct TransferBytes { std::string value; };
 using TransferRead = std::optional<std::string>;
 class FileTransfers {
@@ -274,163 +219,6 @@ template <> struct py_backend::converter<bool> {
     return optional<bool>(value == Py_True);
   }
 };
-// Dict decoding is confined to the CPython boundary; the owner stores typed values.
-namespace remote_gate_py {
-inline PyObject* field(PyObject* object, const char* key) { return PyDict_GetItemString(object, key); }
-inline std::string string(PyObject* value, std::string fallback = {}) {
-  if(!value || value == Py_None) return fallback;
-  if(!PyUnicode_Check(value)) throw std::invalid_argument("remote gate expected a string");
-  Py_ssize_t length = 0;
-  auto bytes = PyUnicode_AsUTF8AndSize(value, &length);
-  if(!bytes) throw std::runtime_error("remote gate string decode failed");
-  return {bytes, static_cast<std::size_t>(length)};
-}
-inline bool truth(PyObject* value) {
-  if(!value) return false;
-  const auto result = PyObject_IsTrue(value);
-  if(result < 0) throw std::invalid_argument("remote gate invalid truth value");
-  return result != 0;
-}
-inline pal_shell::GateOwner::Epoch epoch(PyObject* value) {
-  if(!value || value == Py_None) return std::nullopt;
-  return string(value);
-}
-inline std::uint64_t number(PyObject* value) {
-  if(!value) return 0;
-  if(!PyLong_CheckExact(value)) throw std::invalid_argument("remote gate expected session ID");
-  auto result = PyLong_AsUnsignedLongLong(value);
-  if(PyErr_Occurred()) throw std::invalid_argument("remote gate invalid session ID");
-  return result;
-}
-inline pal_shell::GateOwner::Snapshot snapshot(PyObject* value, const pal_shell::GateOwner::Epoch& default_epoch) {
-  using Owner = pal_shell::GateOwner;
-  Owner::Snapshot result;
-  result.epoch = field(value, "runtime_epoch") ? epoch(field(value, "runtime_epoch")) : default_epoch;
-  result.operation = string(field(value, "execution_id"));
-  auto output = field(value, "output_id");
-  result.output = truth(output) ? string(output) : std::string{};
-  result.session = number(field(value, "session_id"));
-  auto status = string(field(value, "status"));
-  auto process = ::pal::shell::contract::parse_process_status(status);
-  if(status == "accepted") result.event = Owner::Event::accepted;
-  else if(process && ::pal::shell::contract::terminal(*process))
-    result.event = result.output.empty() ? Owner::Event::terminal_empty : Owner::Event::terminal;
-  else if((status == "running" || status == "terminating") && !result.output.empty()) result.event = Owner::Event::running;
-  return result;
-}
-inline void put(PyObject* dict, const char* key, PyObject* value) {
-  py_backend::object_ref owned(value, py_backend::ref_policy::owned);
-  if(!owned || PyDict_SetItemString(dict, key, owned.get())) throw std::runtime_error("remote gate view allocation failed");
-}
-inline PyObject* text(std::string_view value) { return PyUnicode_DecodeUTF8(value.data(), value.size(), "strict"); }
-inline PyObject* epoch_value(const pal_shell::GateOwner::Epoch& value) { return value ? text(*value) : Py_NewRef(Py_None); }
-}
-template <> struct py_backend::converter<pal_shell::GateRequest> {
-  static optional<pal_shell::GateRequest> from(context_t&, PyObject* value) {
-    if(!PyDict_Check(value)) return {};
-    using namespace remote_gate_py;
-    using Owner = pal_shell::GateOwner;
-    namespace domain = ::pal::shell::domain::remote;
-    pal_shell::GateRequest request;
-    auto& r = request.record;
-    r.operation = string(field(value, "operation_id"));
-    r.epoch = epoch(field(value, "epoch"));
-    r.session = number(field(value, "session_id"));
-    r.output = string(field(value, "output_id"));
-    r.hold = truth(field(value, "hold_output"));
-    r.control = truth(field(value, "control"));
-    auto kind = string(field(value, "kind"));
-    if(kind.empty()) kind = truth(field(value, "control")) ? "control" : field(value, "unsigned") ? "privileged" : "execution";
-    auto parsed = domain::parse_kind(kind);
-    if(!parsed) throw std::invalid_argument("invalid remote operation kind");
-    r.kind = *parsed;
-    request.control = truth(field(value, "claim_control"));
-    auto phase = string(field(value, "state"), "absent");
-    bool is_privileged = r.kind == Owner::Kind::privileged || r.kind == Owner::Kind::shutdown;
-    bool is_unsigned = truth(field(value, "unsigned"));
-    r.restore_unsigned = is_unsigned;
-    if(is_privileged && phase == "submitting") phase = is_unsigned ? "preparing" : "signing";
-    if(phase == "awaiting_approval") phase = is_unsigned ? "prepared" : "signing";
-    if(is_privileged && phase == "unknown" && is_unsigned) phase = "unsigned_unknown";
-    auto p = domain::parse_phase(phase);
-    if(!p) throw std::invalid_argument("invalid remote operation phase");
-    r.phase = *p;
-    request.event = string(field(value, "effect")) == "not_started" ? Owner::Event::not_started : Owner::Event::lost;
-    if(auto result = field(value, "snapshot"); result && PyDict_Check(result)) {
-      request.snapshot = snapshot(result, r.epoch);
-      auto id = string(field(value, "snapshot_operation"));
-      if(!id.empty()) request.snapshot.operation = std::move(id);
-    }
-    if(auto response = field(value, "response"); response && PyDict_Check(response)) {
-      auto result = field(response, "result");
-      auto state = string(field(response, "state"));
-      request.complete = state == "complete";
-      request.snapshot.epoch = r.epoch;
-      // Even an error/pending response with foreign result epoch is ignored.
-      if(result && PyDict_Check(result) && truth(result)) request.snapshot = snapshot(result, r.epoch);
-      if(auto error = field(response, "error"); truth(error)) {
-        request.event = PyDict_Check(error) && string(field(error, "effect")) == "not_started" ? Owner::Event::not_started : Owner::Event::lost;
-      } else if(state == "approval_required") request.event = Owner::Event::approval;
-      else if(state == "pending") request.event = Owner::Event::pending;
-      else if(result && PyDict_Check(result) && truth(field(result, "status"))) request.has_snapshot = true;
-      else request.event = Owner::Event::missing;
-      // Track epoch evidence independently of whether status is present.
-    }
-    return optional<pal_shell::GateRequest>(std::move(request));
-  }
-};
-template <> struct py_backend::converter<pal_shell::GateReply> {
-  static PyObject* to(context_t&, const pal_shell::GateReply& value) {
-    return Py_BuildValue("(iO)", static_cast<int>(value.error), value.created ? Py_True : Py_False);
-  }
-};
-template <> struct py_backend::converter<pal_shell::GateStatus> {
-  static PyObject* to(context_t&, const pal_shell::GateStatus& value) {
-    using namespace remote_gate_py;
-    py_backend::object_ref result(PyDict_New(), py_backend::ref_policy::owned);
-    py_backend::object_ref reasons(PyList_New(value.reasons.size()), py_backend::ref_policy::owned);
-    if(!result || !reasons) throw std::runtime_error("remote gate status allocation failed");
-    for(std::size_t i = 0; i < value.reasons.size(); ++i) {
-      auto reason = text(value.reasons[i]);
-      if(!reason) throw std::runtime_error("remote gate status allocation failed");
-      PyList_SET_ITEM(reasons.get(), i, reason);
-    }
-    put(result.get(), "blocked", Py_NewRef(Py_False));
-    put(result.get(), "has_work", PyBool_FromLong(value.has_work));
-    put(result.get(), "reasons", reasons.release());
-    return result.release();
-  }
-};
-template <> struct py_backend::converter<pal_shell::GateView> {
-  static PyObject* to(context_t&, const pal_shell::GateView& view) {
-    using namespace remote_gate_py;
-    namespace domain = ::pal::shell::domain::remote;
-    py_backend::object_ref result(PyDict_New(), py_backend::ref_policy::owned);
-    py_backend::object_ref operations(PyDict_New(), py_backend::ref_policy::owned);
-    py_backend::object_ref retired(PyDict_New(), py_backend::ref_policy::owned);
-    if(!result || !operations || !retired) throw std::runtime_error("remote gate view allocation failed");
-    for(const auto& [id, record] : view.operations) {
-      py_backend::object_ref item(PyDict_New(), py_backend::ref_policy::owned);
-      if(!item) throw std::runtime_error("remote gate record allocation failed");
-      put(item.get(), "operation_id", text(id));
-      put(item.get(), "epoch", epoch_value(record.epoch));
-      put(item.get(), "kind", text(domain::name(record.kind)));
-      put(item.get(), "state", text(domain::public_phase(record.phase)));
-      put(item.get(), "session_id", PyLong_FromUnsignedLongLong(record.session));
-      put(item.get(), "output_id", text(record.output));
-      put(item.get(), "hold_output", PyBool_FromLong(record.hold));
-      put(item.get(), "control", PyBool_FromLong(record.control));
-      if(record.kind == pal_shell::GateOwner::Kind::privileged || record.kind == pal_shell::GateOwner::Kind::shutdown)
-        put(item.get(), "unsigned", PyBool_FromLong(domain::unsigned_phase(record.phase)));
-      if(PyDict_SetItemString(operations.get(), id.c_str(), item.get())) throw std::runtime_error("remote gate view allocation failed");
-    }
-    for(const auto& [id, epoch] : view.retired) put(retired.get(), id.c_str(), epoch_value(epoch));
-    put(result.get(), "operations", operations.release());
-    put(result.get(), "retired", retired.release());
-    put(result.get(), "epoch", epoch_value(view.epoch));
-    return result.release();
-  }
-};
 template <> struct py_backend::converter<pal_shell::TransferBytes> {
   static optional<pal_shell::TransferBytes> from(context_t&, PyObject* value) {
     if(!PyBytes_Check(value)) return {};
@@ -524,10 +312,6 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     Py_DECREF(result);
     return nullptr;
   }
-  if(PyModule_AddIntConstant(result, "REMOTE_GATE_VERSION", 1) < 0) {
-    Py_DECREF(result);
-    return nullptr;
-  }
   if(PyModule_AddIntConstant(result, "WORKER_JOURNAL_VERSION", 4) < 0) {
     Py_DECREF(result);
     return nullptr;
@@ -554,7 +338,6 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     portal::exports::WorkerEvents::register_all(ctx, module);
     portal::exports::WorkerOutputs::register_all(ctx, module);
     portal::exports::FileTransfers::register_all(ctx, module);
-    portal::exports::RemoteGate::register_all(ctx, module);
     using Signature =
         void(portal::object_param<portal::export_classes::Runtime, portal::export_t>, portal::callable_param<portal::import_symbols::notify, portal::import_t>);
     portal::export_connect<Signature>(ctx, module, [](portal::pal_shell::Runtime& runtime, auto& callback) {
