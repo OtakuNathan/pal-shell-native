@@ -65,6 +65,8 @@ Shell Host Owner (native, 独立服务边界)
 
 语言分工以用户确认的“C++ 做主角、Python 做配角”为准：C++ 主导核心业务状态、执行流程、资源生命周期与并发控制；Python 保留工具声明、配置、宿主 callback、必要的平台/受保护边界适配。Phase 6 验收仍覆盖本文全部对应要求，Python 文件清零不作为完成条件。
 
+用户进一步明确基础设施约束：尽可能由 FF 建立单 owner，使用 `FF + via + awaitable` 组织非阻塞并发，Portal 统一 FFI/RPC，Lease 表达真实访问权限；自有协调实现不使用 mutex、CV、Future。已有 Python Future/asyncio 协调、手写 CPython 类型、未收口的裸引用及 legacy/Windows 协调锁仍要清账，不能以“状态已搬入 C++”代替最终验收。必要 OS/宿主 ABI 路由指针只在明确 scope/physical join 下保留；不拿 lifetime pin 冒充 Lease。基础库自身的检查元数据实现单独记录，不宣称整个依赖进程没有内部锁。当前不引入 Capstan。
+
 管理员授权 capability 维持独立受保护边界，沿当前已验证的授权/helper 合同；普通 engine 不获得它，本轮不修改 OS 授权配置、不扩大受批准操作范围。0.9.1 的 target-0 提权已只委托明确配置且同机认证的 worker，未配置则拒绝，无直接 sudo fallback。
 
 ### 工程约束
@@ -1766,3 +1768,61 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
 - 此增量没有把 Hub sidecar、SSH 建立、epoch/reconcile/poll 或 Host
   receipt/observation 全部迁为 C++ 服务；Channel/Loop shared lifetime 和
   Phase 6 单一 Native File authority 也仍在清单中。Phase 4/5/6 未完成。
+
+### FF owner-lane local input and transferred Lease authority
+
+- 现代 profile 的实际 local worker 移除同步 transfer/recv 与 EAGAIN 后
+  blocking poll。新增 native/io/local_frame_reader，在服务 main thread 的
+  libuv/FF owner lane 接纳输入；私有 fd 复制并 CLOEXEC，caller 原 fd
+  仍由其原 owner 持有。读、回包 writer、Engine 分别拥有自己的可变状态，
+  跨 lane 传 owning bytes/typed request，不共享 decoder 可变引用。
+- 一个 move-only Lease exclusive_access 随 FF job 经 via 交给真正等待
+  socket 的 ReadAwaitable，再随完成值交回 receiver；不另留可写 alias。
+  非阻塞 recv 在 awaitable 中处理半 header/body、EINTR、EAGAIN/EOF，
+  完整帧交给原 Portal typed router，普通进程/权限/事件的业务分发未复制。
+  OS/FF callback 的 route pointer 只定位稳定 root，不授予 decoder 访问权；
+  root 在 pending backend、FF flows、UV handles 全 drain 后才销毁。
+- 每个新 frame 通过 FF batch queue 排队，避免 uv_executor 的 owner-inline
+  fast path 对流水输入递归启动无限 reads。没有自建 mutex/CV/Future，
+  也没有新增 reader thread、busy loop 或等待数据的业务阻塞调用。
+  主线程只在服务的 uv_run 等外部工作；setup/join 与业务 await 分开。
+- LocalFrame 使用实际 Jacquard .inc，保持 outer length 8..1MiB 和严格
+  单调、非零 request ID。Portal 继续校验具体 typed method/schema。
+  重复/旧 ID、非法长度、半帧 EOF 均终结本连接；不重发请求。allocation /
+  handler / FF 内部失败保留 fatal exit，普通断开/非法 peer frame 保留
+  原退出规则。Native typed error 经过 OS/allocator/codec 边界翻译。
+- 当前 FF pin 对 support_cancel=false 的 awaitable 仍要求 cancel 方法
+  形状；此私有流没有外部 controller，后端断开提供完成，保留不可调用
+  的契约断言方法满足该形状，没有绕回 Future 或额外取消状态表。
+- Native passive socketpair fixture 不装 Engine/不分发命令，覆盖逐字节
+  碎片、header/body EOF、空 payload、长度边界、重复/回退 ID、最大 body，
+  及12,000帧流水，验证 owning bytes 与原 fd ownership。domain/caller
+  fixture 编译 -fno-exceptions，FF/allocator seam 显式隔离在启用异常 TU。
+  Linux linker fault fixture 覆盖 loop、executor、poll init、executor allocation、
+  poll arm、body allocation 六类故障和 handler exception，loops=closes，
+  拒绝/失败帧没有再次调用 handler，未使用 suppression。
+  另在 owner 创建前注入首个 allocation 失败，覆盖 checked Lease root
+  preparation；确认没有 dispatch、清理完毕后，测试新 owner 可读取
+  尚未消费的同一 bytes。生产初始化失败仍直接退出，不自动重试业务。
+- 实际 worker 私有 socket trace 比较现代/legacy binary：碎片与流水
+  Hello、typed Submit 拒绝、旧 request ID、非法长度与半帧 EOF 一致；
+  只规范化非因果 PID，真实 epoch/version、错误 bytes 和退出均保留。
+  generated relation drift、TypeOK/NoStuck、长度/identity guard 正例及
+  去掉 guard 的 mutant counterexample 通过；不把有限 framing 模型
+  说成整个进程业务或 FF runtime 的形式化证明。
+- modern/legacy Release 构建通过，modern CTest90/90；Worker 全集217
+  passed / 2 skipped，最终 Host 全集275 passed / 1 skipped（156.03s）。
+  安装到工作区独立 prefix 的现代 worker 再与 legacy wire trace 对拍
+  通过。额外 Debug ASan/UBSan profile 的 domain/read/fault 三项全部
+  通过；未将这些 Linux 执行结果当成 macOS/ARM/Windows 已跑验收。
+- Valgrind passive read 与最终 fault fixture 均0 errors，definite /
+  indirect / possible lost 均0；200 bytes / 2 blocks 仍 reachable。
+  完整 loss trace 对应 Lease checked root_registry 的96-byte进程对象和
+  104-byte空 hash buckets（默认 process-lifetime registry），没有保留
+  live frame/FF node 的 loss。未使用 suppression，也未换 profile 去
+  隐藏这条结果；不能报告整个 native fixture 退出0 bytes。该检查
+  registry 内部仍有 mutex，属于基础库 metadata，实现范围已明确记录。
+- 此增量仅替换现代 profile 的 local input。显式 legacy profile 的
+  blocking/mutex oracle 仍保留；默认 profile/Windows 残余锁、Python
+  协调与手写 FFI、Host receipt、共用 Native File authority 均未清账。
+  用户要求的完整 FF/Portal/Lease 终态以及 Phase 4/5/6 仍未完成。

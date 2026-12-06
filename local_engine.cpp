@@ -4,22 +4,22 @@
 #include "native/contract/local_event_projection.hpp"
 #ifdef PAL_SHELL_GENERATED_CLOCK
 #include "native/io/local_reply_writer.hpp"
-#include <poll.h>
+#include "native/io/local_frame_reader.hpp"
 #endif
 
 #include <cerrno>
 #ifndef PAL_SHELL_GENERATED_CLOCK
 #include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #endif
 #include <csignal>
-#include <deque>
 #include <fcntl.h>
 #include <iostream>
 #include <limits>
-#include <mutex>
 #include <stdexcept>
 #include <sys/socket.h>
-#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -30,27 +30,18 @@ using EngineID = portal::pal_shell::id_t;
 constexpr std::size_t frame_limit = 1024 * 1024;
 constexpr std::size_t queue_limit = 8 * frame_limit;
 
+#ifndef PAL_SHELL_GENERATED_CLOCK
 bool transfer(int fd, std::uint8_t* bytes, std::size_t size, bool write) {
   while(size) {
     auto count = write ? ::send(fd, bytes, size, 0) : ::recv(fd, bytes, size, 0);
     if(count < 0 && errno == EINTR) continue;
-#ifdef PAL_SHELL_GENERATED_CLOCK
-    if(!write && count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      // uv_poll initializes the existing shared descriptor as nonblocking.
-      // The private reader retains its original synchronous read boundary.
-      pollfd waiting{fd, POLLIN, 0};
-      int ready;
-      do { ready = ::poll(&waiting, 1, -1); } while(ready < 0 && errno == EINTR);
-      if(ready <= 0) return false;
-      continue;
-    }
-#endif
     if(count <= 0) return false;
     bytes += count;
     size -= static_cast<std::size_t>(count);
   }
   return true;
 }
+#endif
 
 w::bytes make_reply_frame(std::uint64_t id, w::bytes body) {
   if(body.empty() || body.size() > frame_limit - 8) return {};
@@ -191,6 +182,20 @@ int main(int argc, char** argv) {
       try { return controller.submit(std::move(command)); }
       catch(const std::exception& error) { return std::string(error.what()).substr(0, 8192); }
     });
+#ifdef PAL_SHELL_GENERATED_CLOCK
+    const auto input = pal::shell::io::serve_local_frames(fd, [&](std::uint64_t id, w::bytes frame) {
+      w::bytes response;
+      router.dispatch_into(std::move(frame), response);
+      replies.send(id, std::move(response));
+    });
+    if(!input.started || input.end == pal::shell::io::LocalReadEnd::allocation_failed ||
+       input.end == pal::shell::io::LocalReadEnd::handler_failed || input.end == pal::shell::io::LocalReadEnd::flow_failed) {
+      replies.stop();
+      (void)engine.try_close();
+      std::cerr << "pal-shell-local-worker: input owner failed, stage " << static_cast<int>(input.end) << ", code " << input.code << '\n';
+      return 1;
+    }
+#else
     std::uint64_t last = 0;
     for(;;) {
       std::uint8_t header[4];
@@ -208,6 +213,7 @@ int main(int argc, char** argv) {
       router.dispatch_into(w::bytes(frame.begin() + 8, frame.end()), response);
       replies.send(id, std::move(response));
     }
+#endif
     replies.stop();
     return engine.try_close() == portal::pal_shell::EngineCloseOutcome::closed ? 0 : 1;
   } catch(const std::exception& error) {
