@@ -158,3 +158,34 @@ BEGIN_CLASS(pal_shell, WorkerEvents)
         DECL_MEMBER_FUNCTION(pal_shell::EventPage, pal_shell::id_t, pal_shell::id_t)
     END_MEMBER_CALLABLE_GROUP
 END_CLASS
+
+BEGIN_CLASS(pal_shell, WorkerOutputs)
+    DECL_CONSTRUCTOR(bool)
+    BEGIN_MEMBER_CALLABLE_GROUP(count)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(active)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(known)
+        DECL_MEMBER_FUNCTION(bool, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(terminal)
+        DECL_MEMBER_FUNCTION(bool, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(execution)
+        DECL_MEMBER_FUNCTION(std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(associate)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(observe)
+        DECL_MEMBER_FUNCTION(std::string, pal_shell::id_t, std::string, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(get)
+        DECL_MEMBER_FUNCTION(pal_shell::OutputRecord, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(retire)
+        DECL_MEMBER_FUNCTION(std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS

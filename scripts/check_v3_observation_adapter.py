@@ -9,14 +9,14 @@ import runpy
 import json
 import subprocess
 import sys
-from pal_shell_worker.worker import Worker
+from pal_shell_worker.worker import Worker, WorkerOutputs
 
 root = Path(__file__).resolve().parents[1]
 # Retained explicit local-role projection is the prior Python oracle.
 namespace = runpy.run_path(str(root / "pal_plugin/pal_shell_native/role_observation.py"))
 semantic_state = namespace['semantic_state']
-worker = SimpleNamespace(epoch="fixture-epoch", info=None, native_outputs={}, outputs={},
-                         operations={}, native_owners={}, snapshot_key=b"test-fixture-only",
+worker = SimpleNamespace(epoch="fixture-epoch", info=None, outputs=WorkerOutputs(),
+                         operations={}, snapshot_key=b"test-fixture-only",
                          config=SimpleNamespace(shell="fixture-shell"))
 samples = []
 expected = []

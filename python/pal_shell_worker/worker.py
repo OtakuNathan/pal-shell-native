@@ -188,6 +188,58 @@ class WorkerEvents:
         return self.page(0, len(self))
 
 
+class WorkerOutputs:
+    """No Python metadata maps: snapshots and both identity associations are native."""
+    def __init__(self):
+        self._native = native.WorkerOutputs(True)
+
+    def __len__(self):
+        return self._native.count()
+
+    def __contains__(self, native_id):
+        return self._native.known(native_id)
+
+    def active(self):
+        return self._native.active()
+
+    def terminal(self, native_id):
+        return self._native.terminal(native_id)
+
+    def execution(self, native_id):
+        return self._native.execution(native_id)
+
+    def associate(self, native_id, operation):
+        self._native.associate(native_id, operation)
+
+    def observe(self, event):
+        payload = dict(event)
+        # Native Events can include empty inline bytes even with inline_limit=0.
+        # Encode those known binary fields without dropping metadata or paths.
+        for key in ('stdout_bytes', 'stderr_bytes'):
+            if key in payload:
+                payload[key] = base64.b64encode(payload[key]).decode()
+        return self._native.observe(event['output_id'], event['status'], canonical(payload).decode(), uuid4().hex)
+
+    def get(self, token):
+        record = self._native.get(token)
+        if record is None:
+            return None
+        event = json.loads(record['payload'])
+        for key in ('stdout_bytes', 'stderr_bytes'):
+            if key in event:
+                event[key] = base64.b64decode(event[key])
+        return {'native_id': record['native_id'], 'event': event}
+
+    def __getitem__(self, token):
+        record = self.get(token)
+        if record is None:
+            raise KeyError(token)
+        return record
+
+    def retire(self, token):
+        return self._native.retire(token)
+
+
 class Worker:
     def __init__(self, config: WorkerConfig):
         self.config = config
@@ -196,7 +248,7 @@ class Worker:
         self.runtime = native.Runtime(32)
         if (native.API_VERSION != 2 or not hasattr(self.runtime, "watch")
                 or not hasattr(native, "OutputReservations") or not hasattr(native, "OperationIndex")
-                or getattr(native, "WORKER_JOURNAL_VERSION", 0) != 2
+                or getattr(native, "WORKER_JOURNAL_VERSION", 0) != 3
                 or getattr(native, 'PRIVILEGE_GATE_VERSION', 0) != 1):
             self.runtime.close()
             raise RemoteError("native_incompatible", "Worker requires the matching native extension with privilege admission")
@@ -206,9 +258,7 @@ class Worker:
         self.operations: dict[str, Operation] = {}
         from .files import WorkerFiles
         self.files = WorkerFiles(self)
-        self.outputs = {}
-        self.native_outputs = {}
-        self.native_owners = {}
+        self.outputs = WorkerOutputs()
         self.events = WorkerEvents()
         self.changed = asyncio.Event()
         self.tasks = set()
@@ -225,6 +275,11 @@ class Worker:
         self.server = None
         self.socket_identity = None
         native.connect(self.runtime, lambda event: self.loop.call_soon_threadsafe(self._deliver, dict(event)))
+
+    @property
+    def native_outputs(self):
+        # Compatibility view for existing inspection; no second identity map.
+        return self.outputs
 
     async def start(self):
         shell = await asyncio.to_thread(shell_info, self.config.shell)
@@ -409,12 +464,9 @@ class Worker:
             raise RemoteError('output_metadata_unavailable', 'Output lengths are not confirmed', effect='unknown')
         result = {k: v for k, v in event.items() if not k.endswith(('_path', '_bytes')) and k != 'request_id'}
         if output:
-            token = self.native_outputs.setdefault(output, uuid4().hex)
-            previous = self.outputs.get(token)
-            if previous is None or previous['event']['status'] not in TERMINAL or event['status'] in TERMINAL:
-                self.outputs[token] = {'native_id': output, 'event': dict(event)}
-            owner = self.operations.get(self.native_owners.get(output, ''))
-            if owner and self.outputs[token]['event']['status'] in TERMINAL:
+            token = self.outputs.observe(event)
+            owner = self.operations.get(self.outputs.execution(output))
+            if owner and self.outputs.terminal(output):
                 owner.auth_available = False
             lengths = [token, event['stdout_total'], event['stderr_total'], self.epoch]
             raw = canonical(lengths)
@@ -423,7 +475,7 @@ class Worker:
                           output_complete=not event.get('truncated', False))
         result['runtime_epoch'] = self.epoch
         result['shell'] = self.info['shell'] if self.info else {'executable': self.config.shell}
-        result['execution_id'] = self.native_owners.get(output, '')
+        result['execution_id'] = self.outputs.execution(output)
         return result
 
     def _record(self, operation_id, method, args):
@@ -478,7 +530,7 @@ class Worker:
                     args.get('tty', False), args['wait_ms'], args.get('timeout_ms') or 0, 0, self.config.output_limit,
                     *((stdin,) if stdin is not None else ()))
                 if result.get('output_id'):
-                    self.native_owners[result['output_id']] = op.operation_id
+                    self.outputs.associate(result['output_id'], op.operation_id)
                 snapshot = self._snapshot(result)
                 # Completion can be queued before this task resumes from the initial result.
                 self.events.associate(result['output_id'], op.operation_id)
@@ -511,7 +563,7 @@ class Worker:
                 if sys.platform.startswith('linux'):
                     from .privilege import management_status
                     self.management_probe = await management_status(self)
-            active = sum(item['event']['status'] not in TERMINAL for item in self.outputs.values())
+            active = self.outputs.active()
             return {**self.info, 'worker_id': self.config.worker_id, 'runtime_epoch': self.epoch,
                     'file_protocol_version': 1,
                     'stdin_version': getattr(native, 'STDIN_VERSION', 0),
@@ -536,7 +588,7 @@ class Worker:
             if set(args) != {'session_id'}:
                 raise RemoteError('invalid_request', 'observe accepts only session_id')
             sid = integer(args.get('session_id'), 'session_id', 1, 2**63 - 1)
-            if sid not in self.native_outputs:
+            if sid not in self.outputs:
                 raise RemoteError('invalid_session', 'Session is unknown or released')
             # Observation never enters the side-effect operation journal. A lost
             # reply can be read again without creating or replaying an operation.
@@ -583,7 +635,7 @@ class Worker:
                 integer(params.get('timeout_ms') or 0, 'timeout_ms')
             else:
                 sid = integer(params.get('session_id'), 'session_id', 1, 2**63-1)
-                if sid not in self.native_outputs:
+                if sid not in self.outputs:
                     raise RemoteError('invalid_session', 'Session is unknown or released')
                 action = params.get('action', 'read')
                 allowed = {'read': {'wait_ms'}, 'write': {'text'}, 'resize': {'rows', 'columns'}, 'terminate': set(),
@@ -595,7 +647,7 @@ class Worker:
                     delta = integer(params.get('extend_by_ms', 0), 'extend_by_ms', 1 if action == 'extend' else 0)
                     if action == 'watch':
                         integer(params.get('wait_ms'), 'wait_ms', 1, 300000)
-                    owner = self.operations.get(self.native_owners.get(sid, ''))
+                    owner = self.operations.get(self.outputs.execution(sid))
                     if delta and owner and owner.method == 'privileged':
                         raise RemoteError('deadline_not_extendable', 'Signed management budgets cannot be extended')
                 if action == 'read':
@@ -672,10 +724,9 @@ class Worker:
             if item:
                 nid = item['native_id']
                 await self._native('release_output', nid)
-                self.outputs.pop(token, None)
-                self.native_outputs.pop(nid, None)
+                operation = self.outputs.retire(token)
                 self.events.discard(nid)
-                self.reservations.discard(self.native_owners.pop(nid, ''))
+                self.reservations.discard(operation)
             return {'status': 'output_released'}
         if method in {'prepare_privileged', 'commit_privileged'}:
             from .privilege import handle_privileged

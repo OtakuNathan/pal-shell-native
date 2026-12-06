@@ -734,7 +734,7 @@ passive Reply mailbox microbench 有局部 ~30% improvement，不能
 | 0 baseline | 固定依赖、C++20、Linux regression 与同机 Release 对拍 | 完整跨平台/端到端资源统计 |
 | 1 typed domain | 契约、generated relations、守卫 TLC；local 实际 owner 有若干已集成 reducer | 统一 service production dispatch 与完整协议/owner 对拍 |
 | 2 Engine | local unique Session owner/Lease、FF ingress、nonblocking reply writer、byte mailbox、typed file IO/retirement | 全 Engine exception-disabled build、完整 FF graph、macOS/Windows/ARM 验收 |
-| 3 Worker | 实际 native reservation、operation identity/generation、generated journal state/result、事件 cursor/最新载荷 owner；v3/worker 回归 | task/receipt、query/event waiter、transport 与授权适配仍在 Python；尚非完整 standalone native worker |
+| 3 Worker | 实际 native reservation、operation identity/generation、generated journal state/result、事件 cursor/最新载荷、输出 token/归属 owner；v3/worker 回归 | task/receipt、query/event waiter、transport 与授权适配仍在 Python；尚非完整 standalone native worker |
 | 4 Hub/Slot/Router | 已有 detached contracts/guards | 现有生产 Hub/Slot/Router 和 RPC 生命周期仍未完成迁移 |
 | 5 Observation/Output | 实际 local file capture/read/release，passive metadata contracts | Python ObservationOwner/NativeShellOwner 仍拥有 host receipts/claims/delivery |
 | 6 File | 既有共享 File Core 和旧回归仍在 | 尚未建立并切换 Pal/worker 单一 Native File authority |
@@ -1348,3 +1348,33 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   仍存在。完整 host 回归另记最终结果，不以局部测试替代端到端门禁。
 - 本轮完整 host 最终271 passed / 1 skipped，154.65s；覆盖终态事件、
   迟到回执、watch/unwatch、释放后恢复与上一轮 journal 容量修复路径。
+
+### Native Worker retained output metadata owner
+
+- Worker 的 token→snapshot、native ID→token、native ID→operation 三份
+  Python map 合并为 native/service/WorkerOutputs 单一 owner。关联可先于
+  observation，但只有已发布 snapshot 计入输出/active 数及 session 校验。
+  零 output 的既有失败 receipt 关联不产生输出资源。
+- 保留稳定 token 与原迟到事件规则：终态 snapshot 不被非终态 observation
+  覆盖，后续终态可以刷新；发给调用方的 observation 仍采用当前 event。
+  token 冲突拒绝且不改变已有绑定。Engine 确认 release 后才删除元数据，
+  并返回 operation ID 给独立预算 owner 释放 reservation。
+- Python facade 只做序列化；已知 inline bytes 字段用 base64 无损保存，
+  get 返回副本。HMAC snapshot proof、UUID、epoch、异步调度及输出文件读取
+  仍在 Python，不能据此宣称 Common Worker 或 Phase 5 已全部完成。
+  WORKER_JOURNAL_VERSION 升为3，拒绝混用旧扩展。
+- 原生 noexception fixture 验证 provisional association、终态保护、冲突、
+  active 数、重复 release 和 owner 隔离；Python 对原三 map 做3,000步
+  oracle 对拍，并检查 Unicode 路径、binary bytes 和 detached snapshot。
+- modern/legacy 构建及原生 fixture 通过；本地 prefix 安装后的专项3项通过，
+  加入 wheel test-command。Valgrind 0 errors，退出0 bytes；Worker 全集
+  174 passed / 2 skipped。Portal 类型 __module__ warning 仍待处理。
+- 首次 host 全回归发现 PTY write 的 input_accepted 控制回执被新 owner
+  错当成非法 process state，造成2项失败。修正为显式
+  variant<ProcessState, ControlStatus>，控制回执不伪装成 running；
+  终态保护仍只由 ProcessState 判断。oracle 已加入控制回执。
+- modern CTest 71项中70项首次通过；剩余 v3 projection parity 的 fixture
+  仍手造旧 outputs dict，更新为实际 native facade 后单项复验通过，
+  54组投影一致。legacy profile 不注册该 passive-adapter 测试。
+- 修复控制回执后的完整 host 回归271 passed / 1 skipped（163.03s），
+  包括 detach/reconnect PTY 和真实 sidecar 保留会话路径。未执行生产激活。

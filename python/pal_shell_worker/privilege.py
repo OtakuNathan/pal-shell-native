@@ -102,7 +102,7 @@ async def execute_privileged(worker, op):
             worker.config.shell, command, args.get('cwd', ''),
             False, args.get('wait_ms', 300000), args.get('timeout_ms') or 0, 0, worker.config.output_limit,
             *((args['stdin'],) if identity is not None else ()))
-        worker.native_owners[result['output_id']] = op.operation_id
+        worker.outputs.associate(result['output_id'], op.operation_id)
         snapshot = worker._snapshot(result)
         worker.events.associate(result['output_id'], op.operation_id)
         worker._finish(op, snapshot)
@@ -251,7 +251,7 @@ async def execute_management(worker, op):
         '/bin/sh', command, '', False,
         op.args.get('wait_ms',300000),op.args.get('timeout_ms') or 0,0,worker.config.output_limit,
         *((payload,) if op.args.get('stdin') is not None else ()))
-    worker.native_owners[result['output_id']] = op.operation_id
+    worker.outputs.associate(result['output_id'], op.operation_id)
     snapshot = worker._snapshot(result)
     worker.events.associate(result['output_id'], op.operation_id)
     worker._finish(op,snapshot)

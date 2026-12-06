@@ -2,11 +2,44 @@
 #include "native/service/output_reservations.hpp"
 #include "native/service/operation_index.hpp"
 #include "native/service/worker_events.hpp"
+#include "native/service/worker_outputs.hpp"
 #include "portal/extensions/flux_foundry/python_interpreter_executor.h"
 #include <atomic>
 
 namespace portal::pal_shell {
 // Python ABI adapters over transport-independent native resource owners.
+using OutputRecord = std::optional<::pal::shell::service::WorkerOutputs::Record>;
+class WorkerOutputs {
+  ::pal::shell::service::WorkerOutputs owner_;
+public:
+  // Portal's constructor declaration requires an explicit argument.
+  explicit WorkerOutputs(bool) {}
+  id_t count() const { return owner_.count(); }
+  id_t active() const { return owner_.active(); }
+  bool known(id_t id) const { return owner_.known(::pal::shell::contract::LocalOutputId{id}); }
+  bool terminal(id_t id) const { return owner_.terminal(::pal::shell::contract::LocalOutputId{id}); }
+  std::string execution(id_t id) const { return std::string(owner_.execution(::pal::shell::contract::LocalOutputId{id})); }
+  void associate(id_t id, std::string operation) { owner_.associate(::pal::shell::contract::LocalOutputId{id}, std::move(operation)); }
+  std::string observe(id_t id, std::string status, std::string payload, std::string token) {
+    auto process = ::pal::shell::contract::parse_process_status(status);
+    auto control = ::pal::shell::contract::parse_control_status(status);
+    if(!process && !control) throw std::invalid_argument("invalid output receipt status");
+    using Status = ::pal::shell::service::WorkerOutputs::Status;
+    const Status receipt = process ? Status{*process} : Status{*control};
+    const auto output = ::pal::shell::contract::LocalOutputId{id};
+    using Result = ::pal::shell::service::WorkerOutputs::Observation;
+    switch(owner_.observe(output, receipt, std::move(payload), std::move(token))) {
+    case Result::updated:
+    case Result::preserved_terminal: return std::string(owner_.token(output));
+    case Result::invalid_output: throw std::invalid_argument("invalid output identity");
+    case Result::invalid_token: throw std::invalid_argument("invalid output token");
+    case Result::token_conflict: throw std::runtime_error("output token already bound to another output");
+    }
+    std::terminate();
+  }
+  OutputRecord get(std::string token) const { return owner_.get(token); }
+  std::string retire(std::string token) { return owner_.retire(token); }
+};
 using EventPage = std::vector<::pal::shell::service::WorkerEvents::Record>;
 class WorkerEvents {
   ::pal::shell::service::WorkerEvents owner_;
@@ -164,6 +197,18 @@ template <> struct py_backend::converter<bool> {
     return optional<bool>(value == Py_True);
   }
 };
+template <> struct py_backend::converter<pal_shell::OutputRecord> {
+  static PyObject* to(context_t&, const pal_shell::OutputRecord& record) {
+    if(!record) return Py_NewRef(Py_None);
+    py_backend::object_ref result(PyDict_New(), py_backend::ref_policy::owned);
+    if(!result) throw std::runtime_error("output record allocation failed");
+    py_backend::object_ref id(PyLong_FromUnsignedLongLong(record->native_id.value()), py_backend::ref_policy::owned);
+    py_backend::object_ref payload(PyUnicode_DecodeUTF8(record->payload.data(), record->payload.size(), "strict"), py_backend::ref_policy::owned);
+    if(!id || !payload || PyDict_SetItemString(result.get(), "native_id", id.get()) || PyDict_SetItemString(result.get(), "payload", payload.get()))
+      throw std::runtime_error("output record conversion failed");
+    return result.release();
+  }
+};
 template <> struct py_backend::converter<pal_shell::EventPage> {
   static PyObject* to(context_t&, const pal_shell::EventPage& page) {
     py_backend::object_ref result(PyList_New(page.size()), py_backend::ref_policy::owned);
@@ -233,7 +278,7 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     Py_DECREF(result);
     return nullptr;
   }
-  if(PyModule_AddIntConstant(result, "WORKER_JOURNAL_VERSION", 2) < 0) {
+  if(PyModule_AddIntConstant(result, "WORKER_JOURNAL_VERSION", 3) < 0) {
     Py_DECREF(result);
     return nullptr;
   }
@@ -257,6 +302,7 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     portal::exports::OutputReservations::register_all(ctx, module);
     portal::exports::OperationIndex::register_all(ctx, module);
     portal::exports::WorkerEvents::register_all(ctx, module);
+    portal::exports::WorkerOutputs::register_all(ctx, module);
     using Signature =
         void(portal::object_param<portal::export_classes::Runtime, portal::export_t>, portal::callable_param<portal::import_symbols::notify, portal::import_t>);
     portal::export_connect<Signature>(ctx, module, [](portal::pal_shell::Runtime& runtime, auto& callback) {
