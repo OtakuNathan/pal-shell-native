@@ -1409,3 +1409,20 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
 - 当前 Pal 主线1dd8d0f5 的 export --check 检出 file_state.py、
   session_state.py 和 SOURCE.json 相对既有68b4f963 pin 漂移；这属于
   共享引擎后续同步项，不能把 transfer owner 迁移当作 export 门禁完成。
+
+### Shared File Core export synchronization
+
+- 通过 Pal 原 exporter 重生成 file_state.py/session_state.py/SOURCE.json，
+  不手改文件授权算法。变更包含 scoped file_commit_port 的默认 filesystem
+  边界、logical turn context/visible-result 与 prepared restore 支持。
+- git ls-remote 确认 Pal main 已发布 b856de61eac9aafbc013801c2594e9f2feb3e157；
+  与本机1dd8d0f5 的全部 exported inputs、exporter、LICENSE 逐项 git diff
+  相同。SOURCE revision 和两个 CI workflow 的 Pal pin 统一到已发布版本，
+  release 默认/备用/Bunshin checkout 同步，未更改其他设备或安装。
+- export --check 通过；Worker 全集178 passed / 2 skipped，Pal 的 registry、
+  read ranges/read/edit/write/cache 文件契约129 passed。这里仅同步共享
+  Python authority；Native File Service 的单一 authoritative 实现仍待迁移。
+- 上一 transfer 批次完整 host 首次269 passed / 1 skipped，两个 package
+  verify 失败经延迟 import 修复后逐项复验通过；本轮另做完整 host 回归。
+- 同步后的完整 host 回归271 passed / 1 skipped；两个 package 路径
+  已纳入本轮全集，最终无失败。未执行生产安装、激活或远端升级。
