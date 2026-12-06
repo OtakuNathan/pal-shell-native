@@ -2,16 +2,16 @@
 // Python callbacks only enqueue immutable events on their asyncio owner.
 #pragma once
 #include <executor/uv_executor.h>
-#include <condition_variable>
 #include <deque>
-#include <future>
 #include <map>
-#include <mutex>
-#include <thread>
 #include <atomic>
 #include <functional>
 #include <cstring>
 #include <memory>
+#include <latch>
+#include <optional>
+#include <variant>
+#include "native/io/owner_thread.hpp"
 #ifdef _WIN32
 #include <winsock2.h>
 #else
@@ -64,36 +64,127 @@ struct Pending {
 void start_request(Channel*, uint64_t, Buffer, int);
 
 struct Loop {
+    enum class InitStage { allocation, thread, loop, executor, shutdown_timer };
+    struct InitFailure {
+        InitStage stage;
+        int code;
+        const char* diagnostic() const noexcept { return code ? uv_strerror(code) : "RPC executor allocation failed"; }
+    };
+    enum class PostResult { accepted, closed, capacity, allocation_failed, executor_rejected };
+    using CreateOutcome = std::variant<std::unique_ptr<Loop>, InitFailure>;
+    using Executor = flux_foundry::uv_executor;
     uv_loop_t loop{};
-    std::thread thread;
-    flux_foundry::uv_executor* executor = nullptr;
-    std::mutex admission;
-    bool closing = false;
+    std::optional<Executor> executor;
+    uv_timer_t shutdown_timer{};
+    pal::shell::io::OwnerThread thread;
+    uv_thread_t loop_thread{};
+    std::latch ready{1}, joined{1};
+    std::optional<InitFailure> init_failure;
+    flux_foundry::detail::close_gate admission;
+    std::atomic<bool> joining{false}, owner_running{false};
     std::atomic<size_t> queued{0};
+    bool started = false, shutdown_started = false, probe_timer_active = false;
     std::vector<std::shared_ptr<Channel>> channels;
+private:
+    struct Uninitialized {};
+    explicit Loop(Uninitialized) noexcept {}
+    void run() noexcept {
+        loop_thread = uv_thread_self();
+        owner_running.store(true, std::memory_order_release);
+        if(const int code = uv_loop_init(&loop)) {
+            init_failure = InitFailure{InitStage::loop, code};
+            owner_running.store(false, std::memory_order_release);
+            ready.count_down();
+            return;
+        }
+        try { executor.emplace(std::nothrow, &loop, 1024); }
+        catch(const std::bad_alloc&) { init_failure = InitFailure{InitStage::allocation, 0}; }
+        if(!init_failure && executor->error()) init_failure = InitFailure{InitStage::executor, executor->error()};
+        if(!init_failure) {
+            if(const int code = uv_timer_init(&loop, &shutdown_timer)) init_failure = InitFailure{InitStage::shutdown_timer, code};
+            else shutdown_timer.data = this;
+        }
+        if(init_failure) {
+            if(executor) executor->close();
+            uv_run(&loop, UV_RUN_DEFAULT);
+            if(uv_loop_close(&loop)) std::terminate();
+            owner_running.store(false, std::memory_order_release);
+            ready.count_down();
+            return;
+        }
+        ready.count_down();
+        uv_run(&loop, UV_RUN_DEFAULT);
+        owner_running.store(false, std::memory_order_release);
+        if(uv_loop_close(&loop)) std::terminate();
+        // Keep the public executor object alive for concurrent rejected posts.
+        // Its closed FF state is released only with the Loop itself.
+    }
+    std::optional<InitFailure> initialize() noexcept {
+        if(auto failure = thread.start([](void* value) { static_cast<Loop*>(value)->run(); }, this))
+            return InitFailure{InitStage::thread, failure->code};
+        ready.wait();
+        if(init_failure) { thread.join(); return init_failure; }
+        started = true;
+        return std::nullopt;
+    }
+    void execute(std::function<void()>& fn) noexcept;
+    void poll_shutdown() noexcept;
+    void enqueue_shutdown() noexcept {
+        Executor::task_t task([this]() noexcept { poll_shutdown(); });
+        // At most 256 application entries + this one control entry in the
+        // executor's 1024-slot queue. Only one closer/probe is ever queued.
+        if(executor->try_dispatch_batch(&task, 1) != 1) std::terminate();
+    }
+public:
     Loop() {
-        std::promise<void> ready; auto f=ready.get_future();
-        thread=std::thread([this,&ready] {
-            if (uv_loop_init(&loop)) { ready.set_exception(std::make_exception_ptr(std::runtime_error("RPC loop initialization failed"))); return; }
-            try {
-                flux_foundry::uv_executor ex(&loop, 1024); executor=&ex;
-                ready.set_value(); uv_run(&loop,UV_RUN_DEFAULT); executor=nullptr;
-            } catch (...) { ready.set_exception(std::current_exception()); }
-            if (uv_loop_close(&loop)) std::terminate();
-        });
-        try { f.get(); } catch (...) { thread.join(); throw; }
+        if(auto failure = initialize()) throw std::runtime_error(failure->diagnostic());
+    }
+    static CreateOutcome create() noexcept {
+        std::unique_ptr<Loop> owner(new(std::nothrow) Loop(Uninitialized{}));
+        if(!owner) return InitFailure{InitStage::allocation, 0};
+        if(auto failure = owner->initialize()) return *failure;
+        return owner;
+    }
+    bool on_owner_thread() const noexcept {
+        if(!started || !owner_running.load(std::memory_order_acquire)) return false;
+        auto caller = uv_thread_self();
+        return uv_thread_equal(&caller, &loop_thread) != 0;
+    }
+    PostResult try_post(std::function<void()> fn) noexcept {
+        if(!admission.try_acquire()) return PostResult::closed;
+        if(queued.fetch_add(1, std::memory_order_relaxed) >= 256) {
+            queued.fetch_sub(1, std::memory_order_relaxed);
+            admission.release();
+            return PostResult::capacity;
+        }
+        try {
+            Executor::task_t task([this, fn=std::move(fn)]() mutable noexcept {
+                queued.fetch_sub(1, std::memory_order_relaxed);
+                execute(fn);
+                admission.release();
+            });
+            if(executor->try_dispatch_batch(&task, 1) == 1) return PostResult::accepted;
+        } catch(...) {
+            queued.fetch_sub(1, std::memory_order_relaxed);
+            admission.release();
+            return PostResult::allocation_failed;
+        }
+        queued.fetch_sub(1, std::memory_order_relaxed);
+        admission.release();
+        return PostResult::executor_rejected;
     }
     void post(std::function<void()> fn) {
-        std::lock_guard<std::mutex> guard(admission);
-        if(closing) throw std::runtime_error("RPC executor closed");
-        if(queued.load()>=256) throw std::runtime_error("RPC ingress capacity exceeded");
-        ++queued;
-        executor->dispatch(flux_foundry::task_wrapper_sbo([this,fn=std::move(fn)]() noexcept {
-            --queued; fn();
-        }));
+        switch(try_post(std::move(fn))) {
+        case PostResult::accepted: return;
+        case PostResult::closed: throw std::runtime_error("RPC executor closed");
+        case PostResult::capacity: throw std::runtime_error("RPC ingress capacity exceeded");
+        case PostResult::allocation_failed: throw std::runtime_error("RPC ingress allocation failed");
+        case PostResult::executor_rejected: throw std::runtime_error("RPC executor rejected ingress");
+        }
+        std::terminate();
     }
-    void close();
-    ~Loop() { close(); }
+    bool close() noexcept;
+    ~Loop() { if(!close()) std::terminate(); }
 };
 struct Channel : std::enable_shared_from_this<Channel> {
     Loop* owner;
@@ -104,7 +195,7 @@ struct Channel : std::enable_shared_from_this<Channel> {
     bool listening=false;
     bool closed=false, poll_ready=false, timer_ready=false, requests_ready=false;
     int close_count=0;
-    std::string close_reason;
+    const char* close_reason = ""; // internal literal/libuv diagnostics only
     std::map<uint64_t,std::unique_ptr<Pending>> requests;
     std::unique_ptr<Pending> retired;
     Buffer input;
@@ -119,7 +210,7 @@ struct Channel : std::enable_shared_from_this<Channel> {
         if(!value) { PyErr_WriteUnraisable(callback); } else Py_DECREF(value);
         PyGILState_Release(g);
     }
-    void finish(const char* reason) {
+    void finish(const char* reason) noexcept {
         if(closed) return;
         close_reason=reason;
         closed=true; writes.clear(); input.clear(); queued_bytes=0;
@@ -131,7 +222,7 @@ struct Channel : std::enable_shared_from_this<Channel> {
             if(--raw->close_count==0) {
                 auto keep=raw->shared_from_this();
                 raw->drain_retired();
-                raw->event("closed",{},raw->close_reason.c_str());
+                raw->event("closed",{},raw->close_reason);
                 auto& channels=raw->owner->channels;
                 channels.erase(std::remove(channels.begin(),channels.end(),keep),channels.end());
             }
@@ -368,26 +459,65 @@ inline void start_request(Channel* channel, uint64_t id, Buffer frame, int timeo
     }
     channel->arm_requests();
 }
-inline void Loop::close() {
-    { std::lock_guard<std::mutex> guard(admission);
-      if(!closing) { closing=true; executor->dispatch(flux_foundry::task_wrapper_sbo([this]() noexcept {
-          for(auto& c:channels) c->finish("RPC executor closed");
-          executor->close();
-      })); }
+inline void Loop::execute(std::function<void()>& fn) noexcept {
+    try { fn(); }
+    catch(...) { for(auto& channel : channels) channel->finish("RPC executor task failed"); }
+}
+inline void Loop::poll_shutdown() noexcept {
+    if(shutdown_started) return;
+    if(!admission.drained()) {
+        if(!probe_timer_active) {
+            const auto code = uv_timer_start(&shutdown_timer, [](uv_timer_t* timer) {
+                static_cast<Loop*>(timer->data)->poll_shutdown();
+            }, 1, 1);
+            if(!code) probe_timer_active = true;
+            else enqueue_shutdown(); // bounded control slot if timer start fails
+        }
+        return;
     }
-    if(thread.joinable()) thread.join();
-    channels.clear();
+    shutdown_started = true;
+    for(auto& channel : channels) channel->finish("RPC executor closed");
+    uv_timer_stop(&shutdown_timer);
+    uv_close(reinterpret_cast<uv_handle_t*>(&shutdown_timer), nullptr);
+    executor->close();
+}
+inline bool Loop::close() noexcept {
+    if(!started) return true;
+    if(on_owner_thread()) return false; // joining this callback would deadlock
+    if(admission.request_close()) enqueue_shutdown();
+    if(!joining.exchange(true, std::memory_order_acq_rel)) {
+        thread.join();
+        auto retired_channels = std::move(channels);
+        joined.count_down();
+        // Py_DECREF may run finalizers that call close again. The physical
+        // lane and registry are already drained before dropping these refs.
+        retired_channels.clear();
+    } else joined.wait();
+    return true;
 }
 using LoopPtr=std::shared_ptr<Loop>;
 struct Handle { LoopPtr loop; std::shared_ptr<Channel> channel; };
 inline LoopPtr& get_loop(PyObject* p) { auto* v=static_cast<LoopPtr*>(PyCapsule_GetPointer(p,"shell.rpc.loop")); if(!v) throw std::runtime_error("Invalid RPC executor"); return *v; }
 inline Handle& get_channel(PyObject* p) { auto* v=static_cast<Handle*>(PyCapsule_GetPointer(p,"shell.rpc.channel")); if(!v) throw std::runtime_error("Invalid RPC channel"); return *v; }
 inline PyObject* make_loop(PyObject*,PyObject*) {
-    try { return PyCapsule_New(new LoopPtr(std::make_shared<Loop>()),"shell.rpc.loop",[](PyObject* p){
-        auto* v=static_cast<LoopPtr*>(PyCapsule_GetPointer(p,"shell.rpc.loop"));
-        // Explicit close is required while Python callbacks can still run.
-        auto* s=PyEval_SaveThread(); delete v; PyEval_RestoreThread(s);
-    }); } catch(const std::exception& e) { PyErr_SetString(PyExc_RuntimeError,e.what()); return nullptr; }
+    try {
+        auto outcome = Loop::create();
+        if(auto* failure = std::get_if<Loop::InitFailure>(&outcome)) {
+            PyErr_SetString(PyExc_RuntimeError, failure->diagnostic()); return nullptr;
+        }
+        auto holder = std::make_unique<LoopPtr>(std::move(std::get<std::unique_ptr<Loop>>(outcome)));
+        auto* capsule = PyCapsule_New(holder.get(), "shell.rpc.loop", [](PyObject* p) {
+            auto* value = static_cast<LoopPtr*>(PyCapsule_GetPointer(p, "shell.rpc.loop"));
+            auto* saved = PyEval_SaveThread();
+            // Pin the root while draining closures that may themselves hold
+            // LoopPtr. Their last release must not destroy a live loop on UV.
+            if(!(*value)->on_owner_thread()) (*value)->close();
+            delete value;
+            PyEval_RestoreThread(saved);
+        });
+        if(capsule) holder.release();
+        return capsule;
+    } catch(const std::exception& e) { PyErr_SetString(PyExc_RuntimeError,e.what()); return nullptr; }
 }
 inline PyObject* open_channel(PyObject*,PyObject* args) {
     PyObject *p,*callback; unsigned long long fd; int listening=0;
@@ -396,12 +526,23 @@ inline PyObject* open_channel(PyObject*,PyObject* args) {
     try {
         auto loop=get_loop(p); auto c=std::make_shared<Channel>(loop.get(),static_cast<uv_os_sock_t>(fd),callback);
         c->listening=listening;
-        loop->post([loop,c]{loop->channels.push_back(c); c->start();});
-        return PyCapsule_New(new Handle{loop,c},"shell.rpc.channel",[](PyObject* cap){
+        // Publish the Python handle before admitting any native socket work.
+        // Capsule/allocation failure therefore leaves no hidden live poller.
+        auto holder = std::make_unique<Handle>(Handle{loop,c});
+        auto* capsule = PyCapsule_New(holder.get(),"shell.rpc.channel",[](PyObject* cap){
             auto* h=static_cast<Handle*>(PyCapsule_GetPointer(cap,"shell.rpc.channel"));
-            try { auto c=h->channel; h->loop->post([c]{c->finish("RPC channel released");}); } catch(...) {}
-            auto* s=PyEval_SaveThread(); delete h; PyEval_RestoreThread(s);
+            try { auto channel=h->channel; h->loop->post([channel]{channel->finish("RPC channel released");}); } catch(...) {}
+            auto* saved=PyEval_SaveThread(); delete h; PyEval_RestoreThread(saved);
         });
+        if(!capsule) return nullptr;
+        holder.release();
+        try {
+            loop->post([loop,c]() noexcept {
+                try { loop->channels.push_back(c); c->start(); }
+                catch(...) { c->finish("RPC channel allocation failed"); }
+            });
+        } catch(...) { Py_DECREF(capsule); throw; }
+        return capsule;
     } catch(const std::exception& e) { PyErr_SetString(PyExc_RuntimeError,e.what()); return nullptr; }
 }
 inline PyObject* send_frame(PyObject*,PyObject* args) {
@@ -429,7 +570,15 @@ inline PyObject* close_channel(PyObject*,PyObject* p) {
     catch(const std::exception& e){PyErr_SetString(PyExc_RuntimeError,e.what());return nullptr;}
 }
 inline PyObject* close_loop(PyObject*,PyObject* p) {
-    try {auto loop=get_loop(p); auto* saved=PyEval_SaveThread(); loop->close(); PyEval_RestoreThread(saved);Py_RETURN_NONE;}
+    try {
+        auto loop=get_loop(p);
+        if(loop->on_owner_thread()) throw std::runtime_error("RPC executor cannot join its callback thread");
+        auto* saved=PyEval_SaveThread();
+        const bool closed = loop->close();
+        PyEval_RestoreThread(saved);
+        if(!closed) throw std::runtime_error("RPC executor join rejected");
+        Py_RETURN_NONE;
+    }
     catch(const std::exception& e){PyErr_SetString(PyExc_RuntimeError,e.what());return nullptr;}
 }
 } // namespace shell_transport

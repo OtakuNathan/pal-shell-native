@@ -1552,3 +1552,54 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
 - Loop 的 std::thread/promise/future/mutex、Channel/Loop shared ownership、
   Python Connection Future/waiter 与 transport/admission 协调仍待后续迁移；
   这批只完成实际 native pending/FF lifetime，不代表整个 Phase 4 完成。
+
+### Native RPC Loop startup, admission and physical join
+
+- RPC Loop 的 owning std::thread、promise/future startup receipt 与 admission
+  mutex 已移除。复用 OwnerThread，Loop 自持 ready/joined latch、typed
+  InitFailure 与 checked FF executor。实际 Python loop_new 走 typed create，
+  失败先 drain 已创建 handles 并 join，再返回 ABI error；C++ throwing ctor
+  仅保留为兼容构造。executor object 保留到 Loop 销毁，晚到拒绝调用不读
+  已销毁的 executor storage。
+- native close_gate 保护接纳至执行完成；256 queued-task 预算保留原语义，
+  执行中的 task 不占 queued 数，但持有 close ticket。try_post 回报 accepted /
+  closed / capacity / allocation_failed / executor_rejected，并回滚拒绝计数。
+  FF 的1024-slot queue 为唯一 shutdown/probe 预留 control 空间。
+- close 先关 admission，owner 等所有接纳 ticket 排空，再关闭 Channel /
+  shutdown timer / executor；多个 close caller 共用唯一物理 join。paused
+  publisher 不得让 close 提前结束；shutdown timer start 失败使用 bounded
+  FF control entry 重查。task exceptions 转成 channel failure，而非穿出
+  noexcept executor callback。Py_DECREF 前先移出 drained channel registry 并
+  发布 joined，避免 finalizer 重入等待同一 joiner。
+- 发现并修复真实 teardown abort：保存的 OS thread ID 在 join 后被新线程
+  复用，GC capsule finalizer 被误判为 callback thread。owner affinity 现在
+  只在 owner_running 期间有效；native fixture 显式模拟 ID 复用。最终原生
+  callback 上主动 loop_close 仍被 ABI 拒绝，外部 caller 可继续安全 close。
+- loop capsule 释放先 pin root 并完成外部 drain，避免 queued closure 的
+  最后一个 LoopPtr 在 UV 回调线程销毁仍运行的 Loop。Channel capsule /
+  holder 在接纳 socket work 前分配，分配失败不留下无 handle 的活 poller。
+  内部 close diagnostics 使用 literal/libuv 常量，finish 不再分配字符串。
+- Python Executor/Channel close 共用 shielded close Task；一个 waiter 取消
+  不取消 native drain，其他 caller 必须等待同一次关闭。Channel 仅在
+  native closed 后释放 socket/handle，executor 已 closing 时沿其统一关闭
+  路径等待。新增 cancel/concurrent-close、fd lifetime、native owner-thread
+  rejection、root capsule release regression；transport12 passed / 1 skipped。
+- Linux linker fault fixture 验证 object/thread/loop/executor/allocation/timer
+  六类 startup failure 的 starts=joins、loops=closes；256项 queued work、
+  concurrent closer、delayed admission、timer failure fallback、task throw、
+  owner-thread rejection 与 joined thread ID reuse 通过。modern/legacy
+  构建及 Loop/Pending 两项 native tests 通过。Linux fixture 没有把这些
+  证据扩展为 macOS/Windows 的已执行验收。
+- Valgrind Loop fixture 0 errors，43 allocations 全释放、退出0 bytes；
+  Pending fixture 49次结果/9次 allocation fault 仍通过，0 errors/lost bytes，
+  保留此前已记录的 libpython reachable globals。整个 FF/CPython transport
+  仍是 exception-enabled ABI；不据此宣称全服务无异常。
+- 原 Host 全回归和一次 installed-prefix test 在上述 GC/thread-ID 问题上
+  abort，已保留日志；修复后的完整 Host274 passed / 1 skipped（157.14s），
+  再次完整复验另记最终结果。Worker全集188 passed / 2 skipped，工作区
+  prefix 安装后的13项 transport 测试12通过/1skip。
+- Channel/Loop capsule 的 shared keepalive、Python Connection pending Future /
+  reader、Slot admission/connection ownership 仍在后续清单；此次完成的是
+  实际 Loop 的启动/接纳/关闭/join，不是 Phase 4 总体验收。
+- 包含最终 capsule drain 修改的完整 Host 再次274 passed / 1 skipped
+  （156.40s），无 abort。未做生产安装、激活或其他设备变更。

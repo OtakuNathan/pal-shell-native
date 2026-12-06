@@ -130,5 +130,133 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.client.closed)
 
 
+
+
+class ExecutorLifetimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_close_joins_same_native_drain_after_cancel(self):
+        import threading
+        from unittest.mock import patch
+        import _pal_shell_rpc as wire
+        executor = Executor()
+        original = wire.loop_close
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def blocked(native):
+            calls.append(native)
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('test release did not arrive')
+            return original(native)
+        first = second = None
+        try:
+            with patch.object(wire, 'loop_close', blocked):
+                first = asyncio.create_task(executor.close())
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                second = asyncio.create_task(executor.close())
+                await asyncio.sleep(0)
+                self.assertFalse(second.done())
+                first.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+                self.assertFalse(second.done())
+                release.set()
+                await asyncio.wait_for(second, 2)
+                self.assertEqual(len(calls), 1)
+        finally:
+            release.set()
+            await executor.close()
+            if second:
+                await asyncio.gather(second, return_exceptions=True)
+
+    async def test_cancelled_channel_close_keeps_fd_until_native_drain(self):
+        import threading
+        from pal_shell_worker.transport import Channel
+        entered, release = threading.Event(), threading.Event()
+        class BlockedChannel(Channel):
+            def _event(self, kind, data, error):
+                if kind == 'frame':
+                    entered.set()
+                    release.wait(5)
+                super()._event(kind, data, error)
+        executor = Executor()
+        left, right = socket.socketpair()
+        left.setblocking(False); right.setblocking(False)
+        channel = BlockedChannel(executor, left)
+        second = None
+        try:
+            frame = (1).to_bytes(8, 'big') + b'x'
+            await asyncio.get_running_loop().sock_sendall(right, len(frame).to_bytes(4, 'big') + frame)
+            self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+            first = asyncio.create_task(channel.close())
+            await asyncio.sleep(0)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            second = asyncio.create_task(channel.close())
+            await asyncio.sleep(0)
+            self.assertFalse(second.done())
+            self.assertGreaterEqual(left.fileno(), 0)
+            release.set()
+            await asyncio.wait_for(second, 2)
+            self.assertEqual(left.fileno(), -1)
+            self.assertIsNone(channel.native)
+        finally:
+            release.set()
+            await channel.close()
+            await executor.close()
+            right.close()
+            if second:
+                await asyncio.gather(second, return_exceptions=True)
+
+    async def test_releasing_loop_capsule_drains_admitted_channel_open(self):
+        import gc
+        import _pal_shell_rpc as wire
+        loop = asyncio.get_running_loop()
+        native = wire.loop_new()
+        left, right = socket.socketpair()
+        left.setblocking(False); right.setblocking(False)
+        closed = loop.create_future()
+        def event(kind, data, error):
+            if kind == 'closed':
+                loop.call_soon_threadsafe(closed.set_result, None)
+        handle = wire.channel_open(native, left.fileno(), event)
+        try:
+            del native
+            gc.collect()
+            await asyncio.wait_for(closed, 2)
+        finally:
+            handle = None
+            left.close(); right.close()
+
+    async def test_native_callback_cannot_join_its_own_executor(self):
+        import _pal_shell_rpc as wire
+        loop = asyncio.get_running_loop()
+        executor = Executor()
+        left, right = socket.socketpair()
+        left.setblocking(False); right.setblocking(False)
+        rejected, closed = loop.create_future(), loop.create_future()
+        def event(kind, data, error):
+            if kind == 'frame':
+                try:
+                    wire.loop_close(executor.native)
+                except RuntimeError as exc:
+                    loop.call_soon_threadsafe(rejected.set_result, str(exc))
+            elif kind == 'closed':
+                loop.call_soon_threadsafe(closed.set_result, None)
+        handle = None
+        try:
+            handle = wire.channel_open(executor.native, left.fileno(), event)
+            frame = (1).to_bytes(8, 'big') + b'x'
+            await loop.sock_sendall(right, len(frame).to_bytes(4, 'big') + frame)
+            message = await asyncio.wait_for(rejected, 2)
+            self.assertIn('callback thread', message)
+            wire.channel_close(handle)
+            await asyncio.wait_for(closed, 2)
+        finally:
+            await executor.close()
+            handle = None
+            left.close(); right.close()
+
+
 if __name__ == '__main__':
     unittest.main()

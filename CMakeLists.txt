@@ -149,6 +149,18 @@ if(BUILD_TESTING)
     target_include_directories(shell_rpc_pending_lifetime_test PRIVATE . "${ff_SOURCE_DIR}")
     target_link_libraries(shell_rpc_pending_lifetime_test PRIVATE Python3::Python uv_a Threads::Threads ${CMAKE_DL_LIBS})
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_executable(shell_rpc_loop_lifetime_test tests/rpc_loop_lifetime.cpp)
+      target_include_directories(shell_rpc_loop_lifetime_test PRIVATE . "${ff_SOURCE_DIR}")
+      target_link_libraries(shell_rpc_loop_lifetime_test PRIVATE Python3::Python uv_a Threads::Threads ${CMAKE_DL_LIBS})
+      target_link_options(shell_rpc_loop_lifetime_test PRIVATE
+        "LINKER:--wrap=_Znwm" "LINKER:--wrap=_ZnwmRKSt9nothrow_t"
+        "LINKER:--wrap=uv_thread_create" "LINKER:--wrap=uv_thread_join"
+        "LINKER:--wrap=uv_loop_init" "LINKER:--wrap=uv_loop_close"
+        "LINKER:--wrap=uv_async_init" "LINKER:--wrap=uv_timer_init" "LINKER:--wrap=uv_timer_start")
+      add_test(NAME shell_rpc_loop_lifetime COMMAND shell_rpc_loop_lifetime_test)
+      set_tests_properties(shell_rpc_loop_lifetime PROPERTIES TIMEOUT 20)
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       target_compile_definitions(shell_rpc_pending_lifetime_test PRIVATE RPC_TEST_ALLOC_WRAP=1)
       target_link_options(shell_rpc_pending_lifetime_test PRIVATE "LINKER:--wrap=_Znwm")
     endif()

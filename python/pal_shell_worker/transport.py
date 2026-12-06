@@ -10,11 +10,13 @@ class Executor:
     def __init__(self):
         self.native = wire.loop_new()
         self.closed = False
+        self._close_task = None
 
     async def close(self):
-        if not self.closed:
+        if self._close_task is None:
             self.closed = True
-            await asyncio.to_thread(wire.loop_close, self.native)
+            self._close_task = asyncio.create_task(asyncio.to_thread(wire.loop_close, self.native))
+        await asyncio.shield(self._close_task)
 
 
 class Channel:
@@ -26,6 +28,7 @@ class Channel:
         self.frames = asyncio.Queue(33)
         self.closed = False
         self.error = ''
+        self._close_task = None
         self.on_response = None
         self.accepted = accepted
         self.stopped = self.loop.create_future()
@@ -97,12 +100,17 @@ class Channel:
             raise RemoteError('invalid_frame', 'RPC request ID must be nonzero', effect='unknown')
         return identifier, frame[8:]
 
-    async def close(self):
-        if not self.closed:
+    async def _finish_close(self):
+        if not self.closed and not self.executor.closed:
             wire.channel_close(self.native)
-        await asyncio.shield(self.stopped)
+        await self.stopped
         self.socket.close()
         self.native = None
+
+    async def close(self):
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._finish_close())
+        await asyncio.shield(self._close_task)
 
 
 class Listener:
