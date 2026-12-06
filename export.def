@@ -58,6 +58,9 @@ BEGIN_CLASS(pal_shell, Runtime)
     BEGIN_MEMBER_CALLABLE_GROUP(release_output)
         DECL_MEMBER_FUNCTION(void, pal_shell::id_t, pal_shell::id_t)
     END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(read_output_chunk)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t, pal_shell::id_t, bool, pal_shell::id_t, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(acknowledge)
         DECL_MEMBER_FUNCTION(void, pal_shell::id_t, pal_shell::id_t, bool)
     END_MEMBER_CALLABLE_GROUP

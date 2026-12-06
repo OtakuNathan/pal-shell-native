@@ -64,6 +64,7 @@ public:
   void terminate(id_t request, id_t session);
   void release(id_t request, id_t session);
   void release_output(id_t request, id_t output);
+  void read_output_chunk(id_t request, id_t output, bool error_stream, id_t offset, id_t length);
   void acknowledge(id_t request, id_t session, bool terminal);
   void cancel_request(id_t request, id_t target_request);
   // API 2 compatibility tokens; these do not grant exclusive write access.
@@ -84,6 +85,7 @@ public:
   [[nodiscard]] EngineAdmission try_terminate(id_t request, id_t session);
   [[nodiscard]] EngineAdmission try_release(id_t request, id_t session);
   [[nodiscard]] EngineAdmission try_release_output(id_t request, id_t output);
+  [[nodiscard]] EngineAdmission try_read_output_chunk(id_t request, id_t output, bool error_stream, id_t offset, id_t length);
   [[nodiscard]] EngineAdmission try_acknowledge(id_t request, id_t session, bool terminal);
   [[nodiscard]] EngineAdmission try_cancel_request(id_t request, id_t target_request);
   // API 2 compatibility tokens; these do not grant exclusive write access.

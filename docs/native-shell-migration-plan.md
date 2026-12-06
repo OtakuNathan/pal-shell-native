@@ -1865,3 +1865,60 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   Windows 整个进程无内部锁。Windows process registry、Python Future/
   asyncio 协调、手写 FFI、Host receipts 与单一 Native File authority
   仍有工作；默认构建切换不意味着 Phase 4/5/6 完成，未生产激活。
+
+### Worker retained-output chunks 进入真实 FF / Lease I/O
+
+- remote v3 `output` 仍校验原 HMAC snapshot、Worker epoch、token、stream、
+  offset/length，保持256KiB chunk 上限、EOF 空尾及原错误/effect。删除
+  Python 的 `asyncio.to_thread(load)` 与文件 open/pread/close 实现，改调
+  Portal `.def` 导出的 `Runtime.read_output_chunk`。`OUTPUT_CHUNK_VERSION=1`
+  阻止新版 Worker 配旧模块。没有增加工具面、文件编辑授权或新 wire
+  方法，Python `_native` 的既有 Future/pending ABI 仍未清账。
+- Engine 根据自己的 output ID 选择保留文件路径，调用方不能传 path。
+  实际现代 reader 在 Engine 的 FF owner lane 上经 `via + awaitable`
+  运行 libuv open/fstat/read/close，reader state/字节 buffer 的独占 Lease
+  随拥有 job 移入 awaitable，再随 completion 移出。UV 只在提交到物理
+  callback 的 scope 内借 buffer；callback route 不授予另一份写权限。
+  不新建应用层线程、mutex/CV/Future；libuv 的后端执行机制仍属于
+  基础设施，不宣称整个依赖进程无内部锁。
+- 每个 read 拥有独立描述符，不借 Session/OutputFiles 的 fd。regular
+  file 检查、no-follow、positioned read、部分读取续读及短读失败均在
+  native；使用 nonblocking open 避免被替换成 FIFO 时卡住 owner。
+  失败不公布部分 bytes、不重写真实 returncode/error、不释放原 operation
+  或 output receipt。只有异步 close 无法提交时使用同步 disposal form
+  消费一次 close ownership；失败的数字 fd 不重试，不把此清理当通用
+  同步 read fallback。legacy oracle 仅在显式 profile 使用独立同步比较实现。
+- 最多32个在途 reads、8MiB byte buffers；容量失败仍为可重试的被动
+  output_unavailable。Engine shutdown 等待所有 read 物理 callback、FF
+  receiver 和独立 descriptor close，不能先关闭 executor。原 Session
+  可先逻辑退役，已经打开的 read 不引用被删除的 Session。
+- reader 开关/检查/读取/关闭/ready/join topology 由 Jacquard 生成。
+  checked-in TLA relation 与 emitter 一致，guard model 验证物理 close
+  callback 到达前不得发布 ready/join receipt；去掉 guard 的 mutant
+  必须出现 counterexample。有限模型不宣称整个 FF 或文件系统正确。
+- passive native fixture 实际读 binary range、最大 chunk、空尾、短读、
+  missing/symlink/directory/FIFO，注入 open/fstat/read/partial-read/close
+  submission/close receipt 错误。额外耗尽实际 FF static pool 并拒绝其
+  backing allocation，验证 awaitable 创建失败的 owning cleanup；没有
+  以拦截普通 operator new 冒充 FF pooled allocation 故障。fixture
+  在 exception-disabled build 中运行。
+- 实际 Engine fixture 保留32个已完成 backend read、尚未交还 FF 的
+  callbacks，验证额外8个请求有界拒绝、owner 仍处理控制命令；先释放
+  output 再恢复 callbacks，并在 main 请求 close 后验证32个 reads 均
+  完成且 join。authenticated RPC 增加 binary/stdout/stderr/EOF/truncate/
+  release 验证，真实 exit 7 和原 operation receipt 不因短读变化。
+- 默认 Release 完整 CTest95/95（含 TLC），Worker218 passed / 2 skipped，
+  Host275 passed / 1 skipped（161.43s）。显式 legacy 与默认 native 的
+  remote suite 均29 passed；工作区独立 component install 后同组29项
+  通过。checked Release 两项 native read fixtures 和 Debug ASan/UBSan
+  对应两项全部通过。现有 Portal __module__ warnings 保留，未生产激活，
+  未把 Linux 执行结果当作 Windows/macOS/ARM 已验收。
+- Valgrind passive/read-fault 与实际 Engine fixture 均0 errors，definite /
+  indirect / possible lost 均0。仍 reachable 分别为200 bytes / 2 blocks
+  与568 bytes / 2 blocks：Lease process-lifetime root registry 的96-byte
+  对象及104/472-byte空 hash buckets（后者保留并发峰值后的容量）。
+  未使用 suppression，不报告整个进程退出0 bytes。
+- 这批只迁移 Worker 的 retained-output chunk I/O；Engine snapshot 的
+  inline read、capture append/size observation、Host materialization，
+  Python 协调/手写 FFI 与共用 Native File authority 仍有工作。
+  Phase 4/5/6 仍未完成。

@@ -11,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import secrets
-import stat
 import socket
 import sys
 import time
@@ -249,6 +248,7 @@ class Worker:
         if (native.API_VERSION != 2 or not hasattr(self.runtime, "watch")
                 or not hasattr(native, "OutputReservations") or not hasattr(native, "OperationIndex")
                 or getattr(native, "WORKER_JOURNAL_VERSION", 0) != 4
+                or getattr(native, 'OUTPUT_CHUNK_VERSION', 0) != 1
                 or getattr(native, 'PRIVILEGE_GATE_VERSION', 0) != 1):
             self.runtime.close()
             raise RemoteError("native_incompatible", "Worker requires the matching native extension with privilege admission")
@@ -698,25 +698,11 @@ class Worker:
             size = out if stream == 'stdout' else err
             offset = integer(args.get('offset', 0), 'offset', 0, size)
             length = integer(args.get('length', CHUNK_BYTES), 'length', 1, CHUNK_BYTES)
-            path = item['event'][stream + '_path']
-            def load():
-                fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
-                try:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
-                        raise OSError('Output is not a regular file')
-                    if hasattr(os, 'pread'):
-                        data = os.pread(fd, min(length, size - offset), offset)
-                    else:
-                        os.lseek(fd, offset, os.SEEK_SET)
-                        data = os.read(fd, min(length, size - offset))
-                    if len(data) != min(length, size-offset):
-                        raise OSError('Output shorter than snapshot')
-                    return data
-                finally:
-                    os.close(fd)
             try:
-                return {'data': await asyncio.to_thread(load), 'offset': offset, 'total': size}
-            except OSError as exc:
+                chunk = await self._native('read_output_chunk', item['native_id'], stream == 'stderr',
+                                           offset, min(length, size - offset))
+                return {'data': chunk[stream + '_bytes'], 'offset': offset, 'total': size}
+            except (RemoteError, RuntimeError) as exc:
                 raise RemoteError('output_unavailable', 'Retained output cannot currently be read', effect='applied') from exc
         if method == 'release':
             token = text(args.get('output_id'), 'output_id', limit=128)

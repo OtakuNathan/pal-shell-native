@@ -21,6 +21,9 @@ void Engine::resize(id_t request, id_t id, int rows, int columns) { check_admiss
 void Engine::terminate(id_t request, id_t id) { check_admission(try_terminate(request, id)); }
 void Engine::release(id_t request, id_t id) { check_admission(try_release(request, id)); }
 void Engine::release_output(id_t request, id_t id) { check_admission(try_release_output(request, id)); }
+void Engine::read_output_chunk(id_t request, id_t id, bool error_stream, id_t offset, id_t length) {
+  check_admission(try_read_output_chunk(request, id, error_stream, offset, length));
+}
 void Engine::acknowledge(id_t request, id_t id, bool terminal) { check_admission(try_acknowledge(request, id, terminal)); }
 void Engine::cancel_request(id_t request, id_t target) { check_admission(try_cancel_request(request, target)); }
 void Engine::acquire_write(id_t request) { check_admission(try_acquire_write(request)); }

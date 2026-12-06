@@ -54,6 +54,31 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
     async def query(self, oid, client=None):
         return await (client or self.client).request('query', {'operation_id': oid, 'wait_ms': 5000}, timeout_ms=6000)
 
+    async def test_native_output_chunks_preserve_binary_ranges_and_process_receipt(self):
+        oid = await self.submit("printf 'a\\000b\\377tail'; printf error >&2; exit 7", wait=5000)
+        receipt = await self.query(oid)
+        result = receipt['result']
+        self.assertEqual(result['returncode'], 7)
+        async def chunk(stream='stdout', **values):
+            return await self.client.request('output', {'snapshot': result['snapshot'], 'stream': stream, **values})
+        self.assertEqual(await chunk(offset=1, length=3), {'data': b'\x00b\xff', 'offset': 1, 'total': 8})
+        self.assertEqual(await chunk(offset=8), {'data': b'', 'offset': 8, 'total': 8})
+        self.assertEqual((await chunk('stderr'))['data'], b'error')
+        # An unchanged signed snapshot must fail honestly after the private
+        # output is truncated, while the original execution receipt survives.
+        path = Path(self.worker.outputs[result['output_id']]['event']['stdout_path'])
+        with path.open('r+b') as file:
+            file.truncate(2)
+        with self.assertRaises(RemoteError) as unreadable:
+            await chunk()
+        self.assertEqual((unreadable.exception.code, unreadable.exception.effect), ('output_unavailable', 'applied'))
+        self.assertEqual(await self.query(oid), receipt)
+        self.assertTrue(self.worker.outputs)
+        await self.client.request('release', {'output_id': result['output_id']})
+        with self.assertRaises(RemoteError) as retired:
+            await chunk()
+        self.assertEqual(retired.exception.code, 'output_released')
+
     async def test_literal_stdin_roundtrip_replay_and_conflict(self):
         info = await self.client.request('metadata', {})
         self.assertEqual(info['stdin_version'], 1)

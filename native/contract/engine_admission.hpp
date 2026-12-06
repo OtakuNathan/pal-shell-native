@@ -3,7 +3,7 @@
 #include <variant>
 #include "native/domain/launch_admission.hpp"
 namespace pal::shell::contract {
-enum class ControlInputFailure { read_wait, watch_budget, extension, terminal_size };
+enum class ControlInputFailure { read_wait, watch_budget, extension, terminal_size, output_chunk_range };
 enum class LaunchResourceFailure { identity_exhausted, allocation };
 class EngineAdmission {
   std::variant<domain::PostAdmission, ControlInputFailure, domain::LaunchAdmission, LaunchResourceFailure> result_;
@@ -28,6 +28,7 @@ public:
     case ControlInputFailure::watch_budget: return "invalid watch budget";
     case ControlInputFailure::extension: return "positive extension required";
     case ControlInputFailure::terminal_size: return "invalid terminal size";
+    case ControlInputFailure::output_chunk_range: return "invalid output chunk range";
     }
     return "invalid control input";
   }

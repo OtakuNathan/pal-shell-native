@@ -18,7 +18,10 @@
 #include "native/contract/identity.hpp"
 #ifdef PAL_SHELL_GENERATED_CLOCK
 #include "native/domain/engine_ingress.hpp"
+#include "native/io/async_output_chunk.hpp"
 #include <lease/lease.hpp>
+#else
+#include "native/io/output_chunk_oracle.hpp"
 #endif
 #include <cstdio>
 #ifdef _WIN32
@@ -268,6 +271,35 @@ struct Engine::Impl {
   uv_loop_t loop{};
   UvExecutor* executor = nullptr;    // Constructed and closed on its owning loop thread.
   std::optional<Blueprint> blueprint; // Engine-owned; retained through reactor drain/join.
+#ifdef PAL_SHELL_GENERATED_CLOCK
+  using ChunkBlueprint = decltype(::pal::shell::io::output_chunk_blueprint(nullptr));
+  std::optional<ChunkBlueprint> chunk_blueprint;
+  unsigned active_chunk_reads = 0;
+  struct ChunkReceiver {
+    using value_type = ::pal::shell::io::OutputChunkResult;
+    Impl* owner;
+    RequestIdentity request;
+    OutputIdentity output;
+    bool error_stream;
+    void emplace(value_type&& result) noexcept {
+      require_lifecycle_transition(owner->active_chunk_reads > 0);
+      --owner->active_chunk_reads;
+      auto receipt = result.has_value() ? ::pal::shell::io::consume_output_chunk(std::move(result).value()) :
+          ::pal::shell::io::OutputChunkReceipt{{}, UV_ENOMEM};
+      if(receipt.error) owner->fail(request.value(), "output_unavailable: retained output cannot currently be read");
+      else {
+        Event event;
+        event.request = request.value();
+        event.output = output.value();
+        event.status = control_status_name(ControlStatus::output_read);
+        event.inline_output = true;
+        (error_stream ? event.stderr_bytes : event.stdout_bytes) = std::move(receipt.bytes);
+        owner->emit(std::move(event));
+      }
+      owner->maybe_shutdown();
+    }
+  };
+#endif
   using BlueprintView = decltype(ff::runner_impl::borrow_blueprint(static_cast<Blueprint*>(nullptr)));
   static_assert(std::is_nothrow_move_constructible_v<Blueprint>);
   // The public constructor is synchronous. This one-shot receipt belongs to
@@ -364,6 +396,9 @@ struct Engine::Impl {
     executor = &local;
     auto bp = ff::make_blueprint<SessionJob, FlowFailure>() | ff::via(executor) | ff::await<ProcessAwaitable>(executor) | ff::end();
     blueprint.emplace(std::move(bp));
+#ifdef PAL_SHELL_GENERATED_CLOCK
+    chunk_blueprint.emplace(::pal::shell::io::output_chunk_blueprint(executor));
+#endif
     // No fallible startup work after publication. Runtime invariant failures
     // are not an alternate initialization result.
     run_ready();
@@ -1063,6 +1098,9 @@ struct Engine::Impl {
   }
   void maybe_shutdown() {
     if(!stopping) return;
+#ifdef PAL_SHELL_GENERATED_CLOCK
+    if(active_chunk_reads) return;
+#endif
     for(auto& item : sessions)
       if(!item.second.read()->result.finished()) return;
     while(!sessions.empty()) retire_session(sessions.begin()->first);
@@ -1328,6 +1366,51 @@ EngineAdmission Engine::try_release_output(id_t request, id_t id) {
     event.request = request;
     event.status = control_status_name(ControlStatus::output_released);
     impl_->emit(std::move(event));
+  });
+}
+EngineAdmission Engine::try_read_output_chunk(id_t request, id_t id, bool error_stream, id_t offset, id_t length) {
+  // The remote v3 chunk bound is unchanged. An empty tail at EOF is valid.
+  constexpr id_t maximum = 256 * 1024;
+  if(length > maximum || offset > static_cast<id_t>(std::numeric_limits<std::int64_t>::max()) - length)
+    return ::pal::shell::contract::ControlInputFailure::output_chunk_range;
+  return impl_->post(request, [=, this] {
+    const auto found = impl_->sessions.find(SessionIdentity{id});
+    if(found == impl_->sessions.end() || found->second.read()->output_release.started() || !found->second.read()->files) {
+      impl_->fail(request, "output_unavailable: retained output cannot currently be read");
+      return;
+    }
+    // Copy an Engine-selected path. Callers cannot nominate a filesystem path
+    // or acquire file-edit authority through this passive retained-output API.
+    std::string path;
+    {
+      auto session = found->second.read();
+      path = error_stream ? session->files->stderr_path : session->files->stdout_path;
+    }
+#ifdef PAL_SHELL_GENERATED_CLOCK
+    // At most 32 * 256KiB byte buffers are admitted. A busy passive read can
+    // be retried by the caller without changing any process/effect receipt.
+    if(impl_->active_chunk_reads >= 32) {
+      impl_->fail(request, "output_unavailable: retained output read capacity reached");
+      return;
+    }
+    ::pal::shell::io::OutputChunkJob job{&impl_->loop, std::move(path), offset, static_cast<std::size_t>(length)};
+    ++impl_->active_chunk_reads;
+    auto runner = ff::make_fast_runner_view(*impl_->chunk_blueprint,
+        Impl::ChunkReceiver{impl_.get(), RequestIdentity{request}, OutputIdentity{id}, error_stream});
+    runner(std::move(job));
+#else
+    auto receipt = ::pal::shell::io::read_chunk_oracle(path, offset, static_cast<std::size_t>(length));
+    if(receipt.error) impl_->fail(request, "output_unavailable: retained output cannot currently be read");
+    else {
+      Event event;
+      event.request = request;
+      event.output = id;
+      event.status = control_status_name(ControlStatus::output_read);
+      event.inline_output = true;
+      (error_stream ? event.stderr_bytes : event.stdout_bytes) = std::move(receipt.bytes);
+      impl_->emit(std::move(event));
+    }
+#endif
   });
 }
 EngineAdmission Engine::try_acknowledge(id_t request, id_t id, bool terminal) {

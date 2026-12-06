@@ -552,6 +552,28 @@ if(PAL_SHELL_NATIVE_DOMAIN)
     add_executable(shell_output_read_test tests/output_read.cpp)
     target_link_libraries(shell_output_read_test PRIVATE pal-shell-domain)
     add_test(NAME shell_output_read COMMAND shell_output_read_test)
+    add_executable(shell_output_chunk_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_output_chunk_emit PRIVATE SM_DEF="native/domain/output_chunk.inc")
+    target_link_libraries(shell_output_chunk_emit PRIVATE pal-shell-domain)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_executable(shell_output_chunk_test tests/output_chunk.cpp)
+      target_include_directories(shell_output_chunk_test PRIVATE "${ff_SOURCE_DIR}")
+      target_link_libraries(shell_output_chunk_test PRIVATE pal-shell-domain uv_a Threads::Threads)
+      target_compile_options(shell_output_chunk_test PRIVATE -fno-exceptions)
+      target_link_options(shell_output_chunk_test PRIVATE
+        -Wl,--wrap=uv_fs_open -Wl,--wrap=uv_fs_fstat -Wl,--wrap=uv_fs_read -Wl,--wrap=uv_fs_close
+        -Wl,--wrap=malloc -Wl,--wrap=posix_memalign)
+      add_test(NAME shell_output_chunk COMMAND shell_output_chunk_test)
+      set_tests_properties(shell_output_chunk PROPERTIES TIMEOUT 30)
+      if(PAL_SHELL_GENERATED_CLOCK)
+        add_executable(shell_output_chunk_runtime_test tests/output_chunk_runtime.cpp)
+        target_include_directories(shell_output_chunk_runtime_test PRIVATE .)
+        target_link_libraries(shell_output_chunk_runtime_test PRIVATE pal-shell-engine)
+        target_link_options(shell_output_chunk_runtime_test PRIVATE -Wl,--wrap=uv_fs_read)
+        add_test(NAME shell_output_chunk_runtime COMMAND shell_output_chunk_runtime_test)
+        set_tests_properties(shell_output_chunk_runtime PROPERTIES TIMEOUT 30)
+      endif()
+    endif()
     if(PAL_SHELL_GENERATED_CLOCK AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
       add_executable(shell_output_read_runtime_test tests/output_read_runtime.cpp)
       target_include_directories(shell_output_read_runtime_test PRIVATE .)
@@ -721,6 +743,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       add_test(NAME shell_slot_transport_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_slot_transport_emit>" "${PAL_SHELL_TLA_JAR}" ShellSlotTransport QuiescentClose)
+      add_test(NAME shell_output_chunk_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_output_chunk_emit>" "${PAL_SHELL_TLA_JAR}" ShellOutputChunk PhysicalReceipt)
+      set_tests_properties(shell_output_chunk_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_transport_capability_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_transport_capability_emit>" "${PAL_SHELL_TLA_JAR}" ShellTransportCapability OnlyCurrent)

@@ -39,13 +39,15 @@ enum class ControlStatus : std::uint8_t {
   wait_cancelled,
   cancel_requested,
   write_acquired,
-  write_released
+  write_released,
+  output_read
 };
 inline constexpr std::array control_status_names{
     std::pair{ControlStatus::rejected, std::string_view{"rejected"}},
     std::pair{ControlStatus::input_accepted, std::string_view{"input_accepted"}},
     std::pair{ControlStatus::released, std::string_view{"released"}},
     std::pair{ControlStatus::output_released, std::string_view{"output_released"}},
+    std::pair{ControlStatus::output_read, std::string_view{"output_read"}},
     std::pair{ControlStatus::acknowledged, std::string_view{"acknowledged"}},
     std::pair{ControlStatus::wait_cancelled, std::string_view{"wait_cancelled"}},
     std::pair{ControlStatus::cancel_requested, std::string_view{"cancel_requested"}},
