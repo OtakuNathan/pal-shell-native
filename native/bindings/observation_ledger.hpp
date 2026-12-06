@@ -1,0 +1,83 @@
+#pragma once
+#include "native/service/observation_ledger.hpp"
+#include <lease/lease.hpp>
+#include <thread>
+
+namespace portal::pal_shell {
+class ObservationLedger;
+struct ObservationReply : ::pal::shell::service::ObservationLedger::Reply {
+  using Core = ::pal::shell::service::ObservationLedger;
+  ObservationLedger* publication = nullptr; // Mandatory Portal route, pinned by its receiver for this synchronous conversion only.
+  bool claim = false;
+  ObservationReply(Core::Reply value) : Core::Reply(value) {}
+  ObservationReply(Core::Code code) : Core::Reply{code} {}
+};
+class ObservationLedger final {
+  using Core = ::pal::shell::service::ObservationLedger;
+  const std::thread::id thread_ = std::this_thread::get_id();
+  Core owner_;
+  lease::access::exclusive_access<Core> writer_{lease::access::make_rw(owner_)};
+  template <class F> ObservationReply write(F fn) {
+    if(std::this_thread::get_id() != thread_) return {Core::Code::wrong_owner};
+    return writer_.write(std::move(fn));
+  }
+  template <class F> ObservationReply read(F fn) const {
+    if(std::this_thread::get_id() != thread_) return {Core::Code::wrong_owner};
+    auto reader = writer_.borrow_ro();
+    return reader.read(std::move(fn));
+  }
+
+public:
+  // Bounded metadata turns are confined to this host callback thread. No I/O,
+  // Python callback or loan escapes a turn; the GIL is not its owner authority.
+  explicit ObservationLedger(bool) {}
+  ObservationLedger(ObservationLedger const&) = delete;
+  ObservationReply offer(std::string session, std::string key, std::string identity, std::uint64_t event, std::uint64_t revision, std::uint64_t out,
+                         std::uint64_t err) {
+    auto result = write([&](Core& core) { return core.offer(std::move(session), std::move(key), std::move(identity), event, revision, out, err); });
+    if(result.code == Core::Code::ok && result.generation) result.publication = this;
+    return result;
+  }
+  int prepared(std::uint64_t id) {
+    return static_cast<int>(write([=](Core& core) { return core.prepared(id); }).code);
+  }
+  int eligible(std::uint64_t id, bool ready, bool claimed) const {
+    return static_cast<int>(read([=](Core const& core) { return core.eligible(id, ready, claimed); }).code);
+  }
+  ObservationReply claim(std::uint64_t id) {
+    auto result = write([=](Core& core) { return core.claim(id); });
+    if(result.code == Core::Code::ok) {
+      result.publication = this;
+      result.claim = true;
+    }
+    return result;
+  }
+  int release(std::uint64_t id, std::uint64_t generation) {
+    return static_cast<int>(write([=](Core& core) { return core.release(id, generation); }).code);
+  }
+  int finish(std::uint64_t id, std::uint64_t generation, bool delivered, bool event_covered = false) {
+    return static_cast<int>(write([=](Core& core) { return core.finish(id, generation, delivered, event_covered); }).code);
+  }
+  int acknowledge(std::uint64_t id, std::uint64_t generation) {
+    return static_cast<int>(write([=](Core& core) { return core.acknowledge(id, generation); }).code);
+  }
+  int retire(std::uint64_t id) {
+    return static_cast<int>(write([=](Core& core) { return core.retire(id); }).code);
+  }
+  int cover(std::string session, std::string key, std::uint64_t event) {
+    return static_cast<int>(write([&](Core& core) { return core.cover(std::move(session), std::move(key), event); }).code);
+  }
+  ObservationReply frontier(std::string key) const {
+    return read([&](Core const& core) { return core.frontier(key); });
+  }
+  ObservationReply coverage_count() const {
+    return read([](Core const& core) { return core.coverage_count(); });
+  }
+  int forget(std::string session) {
+    return static_cast<int>(write([&](Core& core) { return core.forget(session); }).code);
+  }
+  int close() {
+    return static_cast<int>(write([](Core& core) { return core.close(); }).code);
+  }
+};
+}

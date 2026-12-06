@@ -1,0 +1,57 @@
+#include "native/bindings/observation_ledger_reply.hpp"
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+static bool fail_reply = false;
+extern "C" PyObject* __wrap_Py_BuildValue(char const* format, ...) {
+  if(std::exchange(fail_reply, false)) {
+    PyErr_NoMemory();
+    return nullptr;
+  }
+  va_list args;
+  va_start(args, format);
+  auto* result = Py_VaBuildValue(format, args);
+  va_end(args);
+  return result;
+}
+#define CHECK(x)                                                                                                                                               \
+  do {                                                                                                                                                         \
+    if(!(x)) {                                                                                                                                                 \
+      std::fprintf(stderr, "observation publication line %d: %s\n", __LINE__, #x);                                                                             \
+      std::abort();                                                                                                                                            \
+    }                                                                                                                                                          \
+  } while(false)
+int main() {
+  Py_Initialize();
+  {
+    auto owner = std::make_unique<portal::pal_shell::ObservationLedger>(true);
+    portal::py_backend::export_context_t context;
+    using Converter = portal::py_backend::converter<portal::pal_shell::ObservationReply>;
+    auto offered = owner->offer("7", "epoch:7", "one", 1, 1, 4, 0);
+    CHECK(offered.code == pal::shell::service::ObservationLedger::Code::ok);
+    fail_reply = true;
+    CHECK(Converter::to(context, offered) == nullptr && PyErr_ExceptionMatches(PyExc_MemoryError));
+    PyErr_Clear();
+    CHECK(owner->prepared(offered.value) == 2);
+    auto fresh = owner->offer("7", "epoch:7", "one", 1, 1, 4, 0);
+    CHECK(fresh.value != offered.value);
+    auto* value = Converter::to(context, fresh);
+    CHECK(value != nullptr);
+    Py_DECREF(value);
+    CHECK(owner->prepared(fresh.value) == 0);
+    auto claim = owner->claim(fresh.value);
+    fail_reply = true;
+    CHECK(Converter::to(context, claim) == nullptr && PyErr_ExceptionMatches(PyExc_MemoryError));
+    PyErr_Clear();
+    CHECK(owner->eligible(fresh.value, true, false) == 0);
+    auto next = owner->claim(fresh.value);
+    CHECK(next.generation > claim.generation);
+    CHECK(owner->finish(fresh.value, claim.generation, true) == 8);
+    CHECK(owner->finish(fresh.value, next.generation, true) == 0);
+    CHECK(owner->acknowledge(fresh.value, next.generation) == 0);
+    CHECK(owner->retire(fresh.value) == 0);
+    CHECK(owner->close() == 0);
+  }
+  CHECK(Py_FinalizeEx() == 0);
+  std::puts("Portal observation: failed offer/claim publication compensates original native authority");
+}

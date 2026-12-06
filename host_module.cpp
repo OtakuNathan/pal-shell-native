@@ -2,6 +2,7 @@
 #include "native/service/remote_gate.hpp"
 #include "native/service/route_registry.hpp"
 #include "native/service/slot_requests.hpp"
+#include "native/bindings/observation_ledger.hpp"
 #include "native/bindings/slot_transport.hpp"
 #include "native/contract/receipt.hpp"
 #include <cstdint>
@@ -9,14 +10,21 @@
 namespace portal::pal_shell {
 using id_t = std::uint64_t;
 using SlotOwner = ::pal::shell::service::SlotRequests;
-struct ScopeCreated { int result; id_t id; SlotOwner* owner; };
-struct ScopeIds { std::vector<id_t> values; };
+struct ScopeCreated {
+  int result;
+  id_t id;
+  SlotOwner* owner;
+};
+struct ScopeIds {
+  std::vector<id_t> values;
+};
 struct ScopeView {
   std::vector<std::string> operations;
   std::vector<SlotOwner::Session> sessions;
 };
 class SlotRequests {
   SlotOwner owner_;
+
 public:
   SlotRequests(id_t capacity, id_t queue_limit) : owner_(capacity, queue_limit) {}
   ScopeCreated begin(std::string operation, bool guarded) {
@@ -51,12 +59,17 @@ public:
   }
 };
 using RouteOwner = ::pal::shell::service::RouteRegistry;
-struct RouteIndex { bool sessions; std::vector<std::pair<std::string, id_t>> entries; };
+struct RouteIndex {
+  bool sessions;
+  std::vector<std::pair<std::string, id_t>> entries;
+};
 struct EpochView {
   std::map<id_t, RouteOwner::Frontier> workers;
   std::map<id_t, std::set<std::string, std::less<>>> retired;
 };
-struct CursorView { std::map<std::pair<id_t, std::string>, id_t> entries; };
+struct CursorView {
+  std::map<std::pair<id_t, std::string>, id_t> entries;
+};
 class RouteRegistry {
   RouteOwner owner_;
   RouteOwner::Ticket& record(id_t id) {
@@ -64,17 +77,23 @@ class RouteRegistry {
     if(!value) throw std::invalid_argument("retired route handle");
     return *value;
   }
+
 public:
   explicit RouteRegistry(bool) {}
   id_t create(id_t target, std::string epoch, std::string operation, std::string origin, std::string kind) {
     RouteOwner::Ticket value;
-    value.target = target; value.epoch = std::move(epoch); value.operation = std::move(operation);
-    value.origin = std::move(origin); value.kind = std::move(kind);
+    value.target = target;
+    value.epoch = std::move(epoch);
+    value.operation = std::move(operation);
+    value.origin = std::move(origin);
+    value.kind = std::move(kind);
     auto id = owner_.create(std::move(value));
     if(!id) throw std::runtime_error("route handles exhausted");
     return id;
   }
-  void retain(id_t id) { if(!owner_.retain(id)) throw std::invalid_argument("invalid route handle"); }
+  void retain(id_t id) {
+    if(!owner_.retain(id)) throw std::invalid_argument("invalid route handle");
+  }
   void release(id_t id) { owner_.release(id); }
   id_t count() const { return owner_.count(); }
   std::string read_text(id_t id, std::string field) {
@@ -118,16 +137,20 @@ public:
     const auto ok = sessions ? owner_.bind_session(session, id) : owner_.bind_operation(std::move(operation), id);
     if(!ok) throw std::invalid_argument("invalid route index handle");
   }
-  id_t detach(bool sessions, id_t session, std::string operation) {
-    return sessions ? owner_.detach_session(session) : owner_.detach_operation(operation);
-  }
+  id_t detach(bool sessions, id_t session, std::string operation) { return sessions ? owner_.detach_session(session) : owner_.detach_operation(operation); }
   id_t index_count(bool sessions) const { return sessions ? owner_.sessions().size() : owner_.operations().size(); }
   bool same_epoch(id_t id, std::string epoch) const { return owner_.same_epoch(id, epoch); }
   RouteIndex index(bool sessions) const {
-    struct Item { id_t order; std::string key; id_t handle; };
+    struct Item {
+      id_t order;
+      std::string key;
+      id_t handle;
+    };
     std::vector<Item> ordered;
-    if(sessions) for(const auto& [key, value] : owner_.sessions()) ordered.push_back({value.order, std::to_string(key), value.handle});
-    else for(const auto& [key, value] : owner_.operations()) ordered.push_back({value.order, key, value.handle});
+    if(sessions)
+      for(const auto& [key, value] : owner_.sessions()) ordered.push_back({value.order, std::to_string(key), value.handle});
+    else
+      for(const auto& [key, value] : owner_.operations()) ordered.push_back({value.order, key, value.handle});
     std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.order < b.order; });
     RouteIndex result{sessions, {}};
     for(auto& item : ordered) result.entries.emplace_back(std::move(item.key), item.handle);
@@ -154,7 +177,10 @@ struct GateRequest {
   bool has_snapshot = false, complete = false, control = false;
 };
 using GateStatus = GateOwner::Status;
-struct GateReply { GateOwner::Error error; bool created; };
+struct GateReply {
+  GateOwner::Error error;
+  bool created;
+};
 struct GateView {
   std::map<std::string, GateOwner::Record, std::less<>> operations;
   std::map<std::string, GateOwner::Epoch, std::less<>> retired;
@@ -162,6 +188,7 @@ struct GateView {
 };
 class RemoteGate {
   GateOwner owner_;
+
 public:
   explicit RemoteGate(id_t) {}
   GateReply apply(std::string action, GateRequest request) {
@@ -182,20 +209,19 @@ public:
     else if(action == "cancel") owner_.advance(r.operation, GateOwner::Event::cancel_unsigned);
     else if(action == "query_failed" || action == "reconcile") owner_.reconcile(r.operation, r.epoch, action == "reconcile");
     else if(action == "snapshot") owner_.snapshot(request.snapshot, r.epoch);
-    else if(action == "result") error = owner_.result(r.operation, r.epoch, request.event, request.has_snapshot,
-                                                     std::move(request.snapshot), request.complete);
+    else if(action == "result") error = owner_.result(r.operation, r.epoch, request.event, request.has_snapshot, std::move(request.snapshot), request.complete);
     else if(action == "release") owner_.release(r.output, r.epoch);
     else throw std::invalid_argument("unknown remote gate action");
     return {error, false};
   }
   GateStatus status() const { return owner_.status(); }
   GateView view() const { return {owner_.operations(), owner_.retired(), owner_.epoch()}; }
-  bool busy(std::string epoch, bool present, id_t session) const {
-    return owner_.busy(present ? GateOwner::Epoch{std::move(epoch)} : std::nullopt, session);
-  }
+  bool busy(std::string epoch, bool present, id_t session) const { return owner_.busy(present ? GateOwner::Epoch{std::move(epoch)} : std::nullopt, session); }
   std::string reduce(std::string kind, bool hold, std::string phase, std::string event) const {
     namespace domain = ::pal::shell::domain::remote;
-    auto k = domain::parse_kind(kind); auto p = domain::parse_phase(phase); auto e = domain::parse_event(event);
+    auto k = domain::parse_kind(kind);
+    auto p = domain::parse_phase(phase);
+    auto e = domain::parse_event(event);
     if(!k || !p || !e || !domain::valid(*k, *p)) throw std::invalid_argument("invalid remote reducer input");
     return std::string(domain::name(domain::advance(*k, hold, *p, *e)));
   }
@@ -205,6 +231,7 @@ public:
 #define PORTAL_EXPORT_DEF "host_export.def"
 #include "portal/portal.h"
 #include "portal/backends/python.h"
+#include "native/bindings/observation_ledger_reply.hpp"
 namespace portal {
 template <> struct py_backend::converter<pal_shell::id_t> {
   static PyObject* to(context_t&, pal_shell::id_t value) { return PyLong_FromUnsignedLongLong(value); }
@@ -264,8 +291,7 @@ inline pal_shell::GateOwner::Snapshot snapshot(PyObject* value, const pal_shell:
   auto status = string(field(value, "status"));
   auto process = ::pal::shell::contract::parse_process_status(status);
   if(status == "accepted") result.event = Owner::Event::accepted;
-  else if(process && ::pal::shell::contract::terminal(*process))
-    result.event = result.output.empty() ? Owner::Event::terminal_empty : Owner::Event::terminal;
+  else if(process && ::pal::shell::contract::terminal(*process)) result.event = result.output.empty() ? Owner::Event::terminal_empty : Owner::Event::terminal;
   else if((status == "running" || status == "terminating") && !result.output.empty()) result.event = Owner::Event::running;
   return result;
 }
@@ -381,7 +407,8 @@ template <> struct py_backend::converter<pal_shell::GateView> {
     put(result.get(), "epoch", epoch_value(view.epoch));
     return result.release();
   }
-};template <> struct py_backend::converter<pal_shell::RouteIndex> {
+};
+template <> struct py_backend::converter<pal_shell::RouteIndex> {
   static PyObject* to(context_t&, const pal_shell::RouteIndex& value) {
     using namespace remote_gate_py;
     py_backend::object_ref result(PyList_New(value.entries.size()), py_backend::ref_policy::owned);
@@ -405,7 +432,8 @@ template <> struct py_backend::converter<pal_shell::EpochView> {
     for(const auto& [target, frontier] : value.workers) {
       py_backend::object_ref key(PyLong_FromUnsignedLongLong(target), py_backend::ref_policy::owned);
       py_backend::object_ref epoch(epoch_value(frontier.epoch), py_backend::ref_policy::owned);
-      py_backend::object_ref item(epoch ? Py_BuildValue("(KO)", static_cast<unsigned long long>(frontier.sequence), epoch.get()) : nullptr, py_backend::ref_policy::owned);
+      py_backend::object_ref item(epoch ? Py_BuildValue("(KO)", static_cast<unsigned long long>(frontier.sequence), epoch.get()) : nullptr,
+                                  py_backend::ref_policy::owned);
       if(!key || !item || PyDict_SetItem(workers.get(), key.get(), item.get())) throw std::runtime_error("epoch view allocation failed");
     }
     for(const auto& [target, epochs] : value.retired) {
@@ -428,7 +456,8 @@ template <> struct py_backend::converter<pal_shell::CursorView> {
     if(!result) throw std::runtime_error("cursor view allocation failed");
     for(const auto& [identity, cursor] : value.entries) {
       py_backend::object_ref epoch(text(identity.second), py_backend::ref_policy::owned);
-      py_backend::object_ref key(epoch ? Py_BuildValue("(KO)", static_cast<unsigned long long>(identity.first), epoch.get()) : nullptr, py_backend::ref_policy::owned);
+      py_backend::object_ref key(epoch ? Py_BuildValue("(KO)", static_cast<unsigned long long>(identity.first), epoch.get()) : nullptr,
+                                 py_backend::ref_policy::owned);
       py_backend::object_ref item(PyLong_FromUnsignedLongLong(cursor), py_backend::ref_policy::owned);
       if(!key || !item || PyDict_SetItem(result.get(), key.get(), item.get())) throw std::runtime_error("cursor view allocation failed");
     }
@@ -481,10 +510,26 @@ static PyModuleDef definition = {PyModuleDef_HEAD_INIT, "_pal_shell_host", "Nati
 PyMODINIT_FUNC PyInit__pal_shell_host() {
   auto* result = PyModule_Create(&definition);
   if(!result) return nullptr;
-  if(shell_slot_transport::register_type(result)) { Py_DECREF(result); return nullptr; }
-  if(PyModule_AddIntConstant(result, "REMOTE_GATE_VERSION", 1) < 0) { Py_DECREF(result); return nullptr; }
-  if(PyModule_AddIntConstant(result, "ROUTE_REGISTRY_VERSION", 1) < 0) { Py_DECREF(result); return nullptr; }
-  if(PyModule_AddIntConstant(result, "SLOT_REQUEST_VERSION", 1) < 0) { Py_DECREF(result); return nullptr; }
+  if(shell_slot_transport::register_type(result)) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  if(PyModule_AddIntConstant(result, "REMOTE_GATE_VERSION", 1) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  if(PyModule_AddIntConstant(result, "ROUTE_REGISTRY_VERSION", 1) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  if(PyModule_AddIntConstant(result, "SLOT_REQUEST_VERSION", 1) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  if(PyModule_AddIntConstant(result, "OBSERVATION_LEDGER_VERSION", 1) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
   try {
     // Portal generated types borrow this process-lifetime registration context.
     static auto* registration = new portal::py_backend::export_context_t;
@@ -492,8 +537,11 @@ PyMODINIT_FUNC PyInit__pal_shell_host() {
     portal::exports::RemoteGate::register_all(*registration, module);
     portal::exports::RouteRegistry::register_all(*registration, module);
     portal::exports::SlotRequests::register_all(*registration, module);
+    portal::exports::ObservationLedger::register_all(*registration, module);
     return result;
   } catch(const std::exception& error) {
-    Py_DECREF(result); PyErr_SetString(PyExc_RuntimeError, error.what()); return nullptr;
+    Py_DECREF(result);
+    PyErr_SetString(PyExc_RuntimeError, error.what());
+    return nullptr;
   }
 }

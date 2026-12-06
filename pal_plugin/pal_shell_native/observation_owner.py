@@ -41,9 +41,11 @@ class ObservationOwner:
     def __init__(self, owner, *, resident):
         self.owner = owner
         self.semantic_state, self.snapshot_is_older = select_metadata(resident=resident)
+        from .observation_ledger import NativeObservationLedger
+        self.ledger = NativeObservationLedger() if resident else None
         self.latest = {}
         self.pending = {}
-        self.claims = {}
+        self.claims = {}  # Host claimant / payload associations; native claim tokens own admission.
         self.prepared = {}
         self.preparing = {}
         self.refreshing = {}
@@ -51,7 +53,7 @@ class ObservationOwner:
         self.acking = {}
         self.ack_events = {}
         self.ack_wakeups = {}
-        self.covered = {}  # Per-session event frontier, never a revision/byte cursor.
+        self.covered = self.ledger.covered if self.ledger is not None else {}
         self.waiters = set()
         self.closed = False
 
@@ -82,6 +84,8 @@ class ObservationOwner:
             return False
         if not observation_is_current(event.result, session) or sid in self.failures:
             return False
+        if self.ledger is not None:
+            return self.ledger.eligible(event, ready=ready, claimed=claimed)
         if self.covered.get(session_key(event.result), -1) >= event.result.get('event_sequence', 0):
             return False
         if not claimed and sid in self.claims:
@@ -106,19 +110,33 @@ class ObservationOwner:
                 continue
             old = self.pending.get(sid)
             if old is None or event.result.get('event_sequence', 0) > old.result.get('event_sequence', 0):
-                self.pending[sid] = event
+                if self.ledger is not None and not self.ledger.offer(event, self.latest[sid].revision):
+                    continue
+                if (self.ledger is not None and old is not None
+                        and self.claims.get(sid, (None, None))[1] is not old):
+                    self.ledger.retire(self.identity(old))
+                try:
+                    self.pending[sid] = event
+                except BaseException:
+                    if self.ledger is not None:
+                        self.ledger.retire(self.identity(event))
+                    raise
                 self.failures.pop(sid, None)
                 session.pop('output_failure_reported', None)
             if self.eligible(sid, claimed=True):
                 self._prepare(self.pending[sid])
         for sid in tuple(self.pending):
             if not self.eligible(sid, claimed=True) and sid not in self.failures:
-                self.pending.pop(sid, None)
+                removed = self.pending.pop(sid, None)
+                if self.ledger is not None and removed is not None:
+                    self.ledger.retire(self.identity(removed))
         retained = {self.identity(e) for e in self.pending.values()}
         retained.update(self.identity(e) for _, e in self.claims.values())
         for identity in tuple(self.prepared):
             if identity not in retained:
                 dropped = self.prepared.pop(identity, None)
+                if self.ledger is not None:
+                    self.ledger.retire(identity)
                 if isinstance(dropped, dict) and getattr(self.owner, 'runtime', None):
                     self.owner.runtime.result_snapshots.finish_references(dropped.get('_output_snapshots', ()))
         self._signal()
@@ -144,10 +162,20 @@ class ObservationOwner:
                 value = exc
             finally:
                 self.preparing.pop(event.session_id, None)
-            if not self.closed and self.pending.get(event.session_id) is event:
-                self.prepared[identity] = value
-            elif isinstance(value, dict) and getattr(self.owner, 'runtime', None):
-                self.owner.runtime.result_snapshots.finish_references(value.get('_output_snapshots', ()))
+            accepted = False
+            try:
+                if not self.closed and self.pending.get(event.session_id) is event:
+                    # Publish the owning DTO before the native no-allocation
+                    # ready commit. No await or callback can split this turn.
+                    self.prepared[identity] = value
+                    accepted = self.ledger is None or self.ledger.prepared(event)
+            finally:
+                if not accepted:
+                    self.prepared.pop(identity, None)
+                    if self.ledger is not None and not self.closed:
+                        self.ledger.retire(identity)
+                    if isinstance(value, dict) and getattr(self.owner, 'runtime', None):
+                        self.owner.runtime.result_snapshots.finish_references(value.get('_output_snapshots', ()))
             self.collect()  # A newer event may have superseded the in-flight load.
             if self.owner.core is not None:
                 self.owner.core.notify_ready()
@@ -187,11 +215,20 @@ class ObservationOwner:
         if not self.eligible(sid, ready=True):
             return None
         event = self.pending[sid]
-        self.claims[sid] = (claimant, event)
+        if self.ledger is not None and not self.ledger.claim(event):
+            return None
+        try:
+            self.claims[sid] = (claimant, event)
+        except BaseException:
+            if self.ledger is not None:
+                self.ledger.release(event)
+            raise
         return event
 
     def release_claim(self, sid, event):
         if self.claims.get(sid, (None, None))[1] is event:
+            if self.ledger is not None:
+                self.ledger.release(event)
             self.claims.pop(sid, None)
         self._signal()
 
@@ -220,7 +257,10 @@ class ObservationOwner:
         if session is None:
             return
         key = session_key(raw)
-        self.covered[key] = max(self.covered.get(key, -1), raw.get('event_sequence', 0))
+        if self.ledger is not None:
+            self.ledger.cover(raw)
+        else:
+            self.covered[key] = max(self.covered.get(key, -1), raw.get('event_sequence', 0))
         if raw['status'] in TERMINAL:
             session['terminal_delivered'] = True
         event = self.pending.get(sid)
@@ -243,6 +283,8 @@ class ObservationOwner:
             self.pending.pop(sid, None)
         self.prepared.pop(identity, None)
         self.release_claim(sid, event)
+        if self.ledger is not None:
+            self.ledger.retire(identity)
         shell = self.owner._shell
         if shell is not None:
             for store in (shell._completions, getattr(shell, 'remote_completions', {})):
@@ -252,7 +294,10 @@ class ObservationOwner:
 
     def commit_event(self, event, *, output_delivered=True):
         key = session_key(event.result)
-        self.covered[key] = max(self.covered.get(key, -1), event.result.get('event_sequence', 0))
+        if self.ledger is not None:
+            self.ledger.finish(event, delivered=output_delivered, event_covered=True)
+        else:
+            self.covered[key] = max(self.covered.get(key, -1), event.result.get('event_sequence', 0))
         session = self.owner.sessions.get(event.session_id)
         if session and output_delivered:
             session['output_offsets'] = {stream: max(session.get('output_offsets', {}).get(stream, 0),
@@ -290,6 +335,8 @@ class ObservationOwner:
                     await previous
                 await retry_read(lambda: self.owner.shell.acknowledge_completion(event),
                                  stage="ack", identity=self.identity(event), wakeup=wakeup)
+                if self.ledger is not None and not self.closed:
+                    self.ledger.acknowledge(event)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -429,6 +476,8 @@ class ObservationOwner:
     def report_failure(self, event):
         """The error was delivered; output bytes and native ACK remain unconsumed."""
         sid = event.session_id
+        if self.ledger is not None:
+            self.ledger.finish(event, delivered=False)
         self.failures[sid] = 'Output unavailable'
         session = self.owner.sessions.get(sid)
         if session is not None:
@@ -449,7 +498,9 @@ class ObservationOwner:
 
     def forget(self, sid):
         old = self.latest.pop(sid, None)
-        if old:
+        if self.ledger is not None:
+            self.ledger.forget(sid)
+        elif old:
             self.covered.pop(session_key(old.raw), None)
         event = self.pending.pop(sid, None)
         if event:
@@ -478,7 +529,10 @@ class ObservationOwner:
         self.prepared.clear()
         self.latest.clear()
         self.claims.clear()
-        self.covered.clear()
+        if self.ledger is not None:
+            self.ledger.close()
+        else:
+            self.covered.clear()
         self.failures.clear()
         self.ack_events.clear()
         self.ack_wakeups.clear()

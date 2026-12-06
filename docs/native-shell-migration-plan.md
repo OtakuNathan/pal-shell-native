@@ -2690,3 +2690,75 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   canonicalization, the Windows async notification port, real-process
   memory/performance attribution and final combined acceptance. No full suite,
   production activation, push or release was performed in this increment.
+
+### Native observation claims and event frontiers in the real host
+
+- The resident `ObservationOwner` now uses `_pal_shell_host.ObservationLedger`
+  (`OBSERVATION_LEDGER_VERSION=1`) as its claim and event-frontier authority.
+  Each event has an owning native identity, captured counters, a monotonically
+  issued handle, and the existing Jacquard `ShellObservationDelivery` machine.
+  Prepare, claim, release, successful/failed delivery, real ACK and retirement
+  use that generated relation. A stale generation cannot commit or acknowledge
+  a newer claim; one session cannot acquire competing claims, including when
+  its Python claimant/DTO cache is cleared. The Python `covered` facade is a
+  read-only native view, not a second mutable frontier map.
+- The stable C++ owner has a real exclusive Lease and scoped read/write loans.
+  Every operation checks its original host thread independently of the GIL.
+  These bounded synchronous metadata turns perform no I/O, wait, Python
+  callback, mutex/CV/Future work or cross-thread handoff. This increment is not
+  the remaining FF scheduling migration: output preparation/refresh/ACK tasks,
+  waiters, latest raw/semantic snapshots and host message construction still
+  have Python orchestration. The explicit sandbox role continues its existing
+  independent reference profile; it does not load the resident owner DSO.
+- Admission is bounded at 4,096 native event slots and 4,096 scope slots with
+  explicit full/invalid/conflict/exhaustion statuses. Allocation uses nothrow
+  preparation; failed admission rolls back newly reserved scope storage.
+  Superseded unclaimed events and stale preparation results retire their exact
+  handles. Session retirement invalidates all its old handles without reusing
+  their numbers. An event committed to L1 stays retained until the actual ACK
+  or explicit session/owner retirement, rather than pretending that cleanup
+  has succeeded.
+- L1 success, failed output diagnostics and byte delivery stay distinct.
+  Output failure does not create a byte grant or ACK. The existing
+  `commit_event(output_delivered=False)` contract can cover an event without
+  claiming its output bytes. Storage for the no-allocation completion turn is
+  reserved at offer. Status-only Portal operations return small integer codes;
+  offer/claim DTO conversion failure compensates the original native handle
+  through the Portal receiver's pinned synchronous route. The owning prepared
+  DTO is installed before native readiness, with rollback on publication
+  failure. No result is silently converted into a successful default.
+- Real host evidence in `build/default-native/observation-ledger-final.log`:
+  26 focused cases pass (24 observation/Portal cases and 2 production claim/
+  stale-state cases). Coverage includes failed L1 commit, failed prepared DTO
+  publication, stale/superseded events, independent event/byte coverage,
+  hidden-state reprojection, native admission despite a cleared host cache,
+  wrong-thread calls, unwatch after resident claim and exact late receipts.
+  Two output-cleanup companion cases pass in the earlier host-focused run.
+  Its first two production launches failed because the source-tree local
+  worker path was absent; with explicit `PAL_SHELL_LOCAL_WORKER` the focused
+  production cases pass. Three metadata/package/role-profile cases also pass.
+- `observation-ledger-cpp-models.log`: the exception-disabled ledger driver,
+  actual Portal converter publication-failure driver, and guarded generated
+  TLC check pass. The converter driver injects real `Py_BuildValue` failure and
+  verifies offer retirement, claim release and stale-generation refusal.
+  Portal's existing Python backend still requires exceptions; only the
+  separate business driver is claimed as exception-disabled. The generated
+  relation is unchanged; TLC covers its declared single-event/claim bounds
+  and negative stale-claim mutant, not arbitrary pool keys or host scheduling.
+- ASan/UBSan pass in `observation-ledger-sanitized.log`. Unsuppressed standalone
+  Memcheck in `observation-ledger-valgrind.log` reports 0 errors and 0 blocks
+  remaining, with 4,110 allocations/frees. The embedded Portal fixture is not
+  a green whole-process Memcheck result: `observation-ledger-publication-
+  valgrind.log` reports 154,604 bytes definitely lost in 2,876 blocks, 403
+  report contexts, and 724 bytes reachable. A separately compiled program
+  containing only `Py_Initialize(); Py_FinalizeEx();`, linked to the same
+  libpython3.13 and run with identical `PYTHONMALLOC=malloc`/unsuppressed
+  options, reproduces exactly those definite-loss totals and 403 contexts;
+  see `observation-ledger-python-baseline-valgrind.log`. The fixture adds 200
+  reachable bytes in two Lease bookkeeping allocations. No suppression was
+  added and no whole-resident leak-freedom claim is made.
+- Still open: the remainder of Observation/Output/Host ownership and FF
+  orchestration, Phase 4 transport/router cleanup, caller-side file path
+  canonicalization, Windows async notification, real-process performance/
+  memory attribution and final combined acceptance. No full suite, activation,
+  push or release was performed; Phase 4/5/6 are not complete.

@@ -228,6 +228,50 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         self.project()
         self.assertEqual(len(self.state()['events']), 1)
 
+    async def test_host_claim_dto_cache_does_not_own_admission(self):
+        event = self.publish(stdout_total=4)
+        await self.prepared()
+        self.assertIs(self.obs.claim(7, 'resident'), event)
+        self.assertIsNotNone(self.obs.ledger)
+        self.obs.claims.clear()
+        self.assertIsNone(self.obs.claim(7, 'other'))
+        self.project()
+        self.assertFalse(self.state()['events'])
+
+    async def test_superseded_preparing_event_retires_its_native_handle(self):
+        self.shell.gate.clear()
+        old = self.publish(stdout_total=4)
+        for sequence in range(2, 12):
+            self.publish(event_sequence=sequence, stdout_total=sequence * 4)
+        self.assertNotIn(self.obs.identity(old), self.obs.ledger.handles)
+        self.assertEqual(len(self.obs.ledger.handles), 1)
+        self.shell.gate.set()
+        await self.prepared()
+        await self.prepared()
+        self.project()
+        self.assertEqual(self.state()['outputs'][session_key(old.result)]['stdout'], 44)
+
+    async def test_failed_payload_publication_cannot_publish_native_readiness(self):
+        class RefusedPayload(dict):
+            failed = False
+            def __setitem__(self, key, value):
+                if not self.failed:
+                    self.failed = True
+                    raise MemoryError('injected prepared DTO publication failure')
+                super().__setitem__(key, value)
+        self.obs.prepared = RefusedPayload()
+        event = self.publish(stdout_total=4)
+        with self.assertRaisesRegex(MemoryError, 'DTO publication'):
+            await self.prepared()
+        self.assertFalse(self.obs.ledger.handles)
+        self.assertFalse(self.obs.eligible(7, ready=True))
+        self.assertIsNone(self.obs.claim(7, 'unpublished'))
+        self.obs.collect()
+        self.obs.collect()
+        await self.prepared()
+        self.assertIs(self.obs.claim(7, 'published'), event)
+        self.obs.release_claim(7, event)
+
     async def test_failed_l1_commit_does_not_advance_any_coverage(self):
         event = self.publish(stdout_total=4)
         await self.prepared()
