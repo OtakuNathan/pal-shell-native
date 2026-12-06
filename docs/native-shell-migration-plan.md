@@ -1603,3 +1603,46 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   实际 Loop 的启动/接纳/关闭/join，不是 Phase 4 总体验收。
 - 包含最终 capsule drain 修改的完整 Host 再次274 passed / 1 skipped
   （156.40s），无 abort。未做生产安装、激活或其他设备变更。
+
+### Native Slot request scopes and admission
+
+- 实际 RemoteSlot 的 operation_requests set、session_locks dict/asyncio.Lock
+  和 RequestAdmission active/deque 状态迁入 native/service/SlotRequests。
+  每次 RPC 取得单调、不复用的 scope token，同一 owner 管 operation-key
+  排他、(optional epoch, session ID) 排他和 permit lifecycle；native scope
+  不授予执行/特权权限，ExecutionGate/Worker journal 保持各自权威。
+- native Jacquard SlotPermit 区分 Idle/Queued/Granted/Active/Rejected/Retired。
+  授出后必须 acknowledge 才交付 caller；cancel 依据 native phase 退回
+  已授容量并选下一 FIFO waiter，重复 release/过期 token 不得偷走新 scope
+  的 operation/session 绑定。permit 退出先归还容量，外层 result/failure
+  bookkeeping 完成后再 finish scope，保持 guard 的原生命周期。
+- Admission Python facade 仅保留 asyncio Future 引用、timeout 配置与通知；
+  native 选择顺序/状态/预算，Python 不再保存 queue/counter 或 session
+  exclusion 权威。手动 acquire 返回显式 scope，release 接受同一 owner
+  的 scope；内部调用和测试同步更新。capacity/queue_limit 的动态调整、
+  shrink 不驱逐已接纳 work，以及 close 前已授出的 grant 均与旧实现一致。
+- rejected waiter 的 native list 保留到 scope cleanup，close 可再次返回
+  未清理的 rejected identities；通知结果分配失败可重试 close。创建
+  scope 的 native index publication 用 rollback guard，ABI reply/Scope
+  wrapper 构造失败回收未提交身份。没有启用 Python state fallback。
+  SLOT_REQUEST_VERSION=1 加入 package hooks 和真实 Hub startup 检查。
+- native -fno-exceptions fixture 覆盖 FIFO、cancel-after-grant、guard 跨越
+  permit、stale finish、同 epoch/session 冲突、其他 epoch 独立、close
+  notification 重放、close 前 grant、budget shrink、重复 release 与清空。
+  Python 对旧 asyncio owner 做8轮/1,200步调度轨迹对拍，逐步比较 active、
+  queued、closed 和 starts/end/error/cancel log；另验 foreign scope、无效
+  re-acquire 不取消现有 grant、迟到 release 不移除新绑定和重复 close。
+- ShellSlotPermit.tla/cfg 来自实际 native .inc emitter；generated relation
+  drift、TypeOK/NoStuck、current-scope guard 正例和移除该 guard 的 mutant
+  counterexample 通过。该模型覆盖 permit topology/identity guard，不将其
+  等同于完整 Slot queue/connection 的形式化证明；FIFO/counter 与旧实现
+  的耦合另由 native/trace/真实 RPC 测试验证。
+- modern/legacy 构建及 native fixture通过；专项24 passed；安装到工作区
+  prefix 后4项 trace/scope测试通过，已加入 wheel test-command。
+  Worker 全集192 passed / 2 skipped；Host 全集274 passed / 1 skipped
+  （158.52s），包括 sidecar、detach、queue timeout、control cleanup、
+  lost reply 和 package lifecycle。Valgrind 0 errors，34 allocations
+  全释放、退出0 bytes。Portal __module__ warning 仍存在。
+- 连接建立/重连 lock、FdLease、Connection 的 pending Future/reader 和
+  Slot teardown 仍有 Python ownership。此增量未完成整个 Phase 4；也
+  不将其视为 Phase 5 delivery 或 Phase 6 Native File authority 的完成。

@@ -96,6 +96,7 @@ if(NOT MSVC)
 endif()
 install(TARGETS _pal_shell_observation LIBRARY DESTINATION . COMPONENT native)
 Python3_add_library(_pal_shell_host MODULE WITH_SOABI host_module.cpp)
+target_link_libraries(_pal_shell_host PRIVATE pal-shell-worker-state)
 target_include_directories(_pal_shell_host PRIVATE . "${portal_SOURCE_DIR}")
 set_target_properties(_pal_shell_host PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 install(TARGETS _pal_shell_host LIBRARY DESTINATION . COMPONENT native)
@@ -141,6 +142,15 @@ install(TARGETS pal-shell-privileged RUNTIME DESTINATION libexec COMPONENT nativ
 endif()
 
 if(BUILD_TESTING)
+  add_executable(shell_slot_permit_emit "${jacquard_SOURCE_DIR}/tools/emit_tla.cpp")
+  target_compile_definitions(shell_slot_permit_emit PRIVATE SM_DEF="native/domain/slot_permit.inc")
+  target_link_libraries(shell_slot_permit_emit PRIVATE pal-shell-worker-state)
+  add_executable(shell_slot_requests_test tests/slot_requests.cpp)
+  target_link_libraries(shell_slot_requests_test PRIVATE pal-shell-worker-state)
+  if(NOT MSVC)
+    target_compile_options(shell_slot_requests_test PRIVATE -fno-exceptions)
+  endif()
+  add_test(NAME shell_slot_requests COMMAND shell_slot_requests_test)
   add_executable(shell_worker_operation_emit "${jacquard_SOURCE_DIR}/tools/emit_tla.cpp")
   target_compile_definitions(shell_worker_operation_emit PRIVATE SM_DEF="native/domain/worker_operation.inc")
   target_link_libraries(shell_worker_operation_emit PRIVATE pal-shell-worker-state)
@@ -562,6 +572,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_session_clock_relation.py"
       "$<TARGET_FILE:shell_session_clock_emit>" "${CMAKE_CURRENT_SOURCE_DIR}/spec/session")
     if(PAL_SHELL_TLA_JAR)
+      add_test(NAME shell_slot_permit_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_slot_permit_emit>" "${PAL_SHELL_TLA_JAR}" ShellSlotPermit OnlyCurrent)
+      set_tests_properties(shell_slot_permit_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_worker_operation_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_worker_operation_emit>" "${PAL_SHELL_TLA_JAR}" ShellWorkerOperation OnlyCurrent)

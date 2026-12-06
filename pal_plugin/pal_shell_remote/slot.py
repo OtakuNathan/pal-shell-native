@@ -30,8 +30,6 @@ class RemoteSlot:
         from .execution_gate import ExecutionGate
         self.execution = ExecutionGate(config.target)
         self.previous_epoch = None
-        self.session_locks = {}
-        self.operation_requests = set()
         self.config = config
         self.lock = asyncio.Lock()
         self.admission = RequestAdmission()
@@ -179,22 +177,15 @@ class RemoteSlot:
         hold = params.pop('_hold_output', False)
         oid = params.get('operation_id', '')
         claim = method in {'submit', 'prepare_privileged'}
-        lock = None
-        acquired = False
+        scope = None
         control_epoch = epoch or self.epoch
         control = method == 'session' and params.get('action') not in {'read', 'release'}
         # Only a new claim or the first signing attempt owns failure cleanup;
         # rejecting a retry says nothing about an earlier attempt's effects.
         tracked = False
         admitted = False
-        owns_request = False
         try:
-            if claim or method in {'session', 'commit_privileged'}:
-                if oid in self.operation_requests:
-                    raise RemoteError('target_busy', 'This operation request is still in flight; query its original ID',
-                                      effect='unknown', operation_id=oid)
-                self.operation_requests.add(oid)
-                owns_request = True
+            scope = self.admission.begin(oid, guarded=claim or method in {'session', 'commit_privileged'})
             if claim:
                 kind = ('execution' if method == 'submit' else
                         'shutdown' if params.get('action') == 'shutdown' else 'privileged')
@@ -205,15 +196,11 @@ class RemoteSlot:
                 if self.execution.busy(control_epoch, params['session_id']):
                     raise RemoteError('target_busy', 'Reconcile pending or unknown controls for this session before another mutation')
             if method == 'session' and params.get('action') != 'read':
-                session_key = (control_epoch, params['session_id'])
-                lock = self.session_locks.setdefault(session_key, asyncio.Lock())
-                if lock.locked():
+                if not self.admission.claim_session(scope, control_epoch, params['session_id']):
                     raise RemoteError('target_busy', f'Target {self.config.target} session control is busy')
-                await lock.acquire()
-                acquired = True
             if control:
                 tracked = self.execution.claim_control(oid, control_epoch, params['session_id'])
-            async with self.admission.permit():
+            async with self.admission.permit(scope):
                 admitted = True
                 result = await self._request(method, params, epoch)
             self.execution.result(oid, result, epoch or self.epoch)
@@ -242,11 +229,16 @@ class RemoteSlot:
                 self.execution.failed(oid, 'unknown' if admitted else 'not_started', epoch or self.epoch)
             raise
         finally:
-            if owns_request:
-                self.operation_requests.discard(oid)
-            if acquired:
-                lock.release()
-                self.session_locks.pop(session_key, None)
+            if scope is not None:
+                self.admission.release(scope)
+
+    @property
+    def operation_requests(self):
+        return self.admission.native.view()[0]
+
+    @property
+    def session_locks(self):
+        return self.admission.native.view()[1]
 
     async def _request(self, method, params, epoch=None):
         async with self.lock:

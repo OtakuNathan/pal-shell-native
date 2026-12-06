@@ -15,7 +15,7 @@ from pal_shell_worker.worker import Worker, WorkerConfig
 class AdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def test_waiters_are_admitted_in_fifo_order(self):
         gate = RequestAdmission(capacity=1)
-        await gate.acquire()
+        acquired = await gate.acquire()
         order = []
         async def wait(number):
             async with gate.permit():
@@ -24,24 +24,24 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         waiters = [asyncio.create_task(wait(number)) for number in range(8)]
         await asyncio.sleep(0)
         self.assertEqual(order, [])
-        gate.release()
+        gate.release(acquired)
         await asyncio.gather(*waiters)
         self.assertEqual(order, list(range(8)))
         self.assertEqual(gate.active, 0)
 
     async def test_cancel_after_grant_returns_permit(self):
         gate = RequestAdmission(capacity=1)
-        await gate.acquire()
+        acquired = await gate.acquire()
         waiter = asyncio.create_task(gate.acquire())
         await asyncio.sleep(0)
-        gate.release()
+        gate.release(acquired)
         waiter.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await waiter
         self.assertEqual(gate.active, 0)
         self.assertFalse(gate.waiters)
-        await gate.acquire()
-        gate.release()
+        acquired = await gate.acquire()
+        gate.release(acquired)
 
 
 class SlotQueueTests(unittest.IsolatedAsyncioTestCase):

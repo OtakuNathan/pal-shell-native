@@ -1,11 +1,54 @@
 // Native host resource owners. No Engine, transport executor or command dispatch.
 #include "native/service/remote_gate.hpp"
 #include "native/service/route_registry.hpp"
+#include "native/service/slot_requests.hpp"
 #include "native/contract/receipt.hpp"
 #include <cstdint>
 #include <stdexcept>
 namespace portal::pal_shell {
 using id_t = std::uint64_t;
+using SlotOwner = ::pal::shell::service::SlotRequests;
+struct ScopeCreated { int result; id_t id; SlotOwner* owner; };
+struct ScopeIds { std::vector<id_t> values; };
+struct ScopeView {
+  std::vector<std::string> operations;
+  std::vector<SlotOwner::Session> sessions;
+};
+class SlotRequests {
+  SlotOwner owner_;
+public:
+  SlotRequests(id_t capacity, id_t queue_limit) : owner_(capacity, queue_limit) {}
+  ScopeCreated begin(std::string operation, bool guarded) {
+    const auto result = owner_.begin(std::move(operation), guarded);
+    return {static_cast<int>(result.result), result.id, &owner_};
+  }
+  bool claim_session(id_t id, std::string epoch, bool present, id_t session) {
+    return owner_.claim_session(id, present ? SlotOwner::Epoch{std::move(epoch)} : std::nullopt, session);
+  }
+  int admit(id_t id) { return static_cast<int>(owner_.admit(id)); }
+  bool acknowledge(id_t id) { return owner_.acknowledge(id); }
+  id_t cancel_permit(id_t id) { return owner_.cancel_permit(id); }
+  id_t finish(id_t id) { return owner_.finish(id); }
+  ScopeIds close() { return {owner_.close()}; }
+  id_t active() const { return owner_.active(); }
+  id_t count() const { return owner_.count(); }
+  bool closed() const { return owner_.closed(); }
+  id_t capacity() const { return owner_.capacity(); }
+  void set_capacity(id_t value) { owner_.capacity(value); }
+  id_t queue_limit() const { return owner_.queue_limit(); }
+  void set_queue_limit(id_t value) { owner_.queue_limit(value); }
+  ScopeIds queued() const { return {{owner_.queued().begin(), owner_.queued().end()}}; }
+  int state(id_t id) const {
+    auto state = owner_.state(id);
+    return state ? static_cast<int>(*state) : -1;
+  }
+  ScopeView view() const {
+    ScopeView view;
+    for(const auto& [operation, id] : owner_.operations()) view.operations.push_back(operation);
+    for(const auto& [session, id] : owner_.sessions()) view.sessions.push_back(session);
+    return view;
+  }
+};
 using RouteOwner = ::pal::shell::service::RouteRegistry;
 struct RouteIndex { bool sessions; std::vector<std::pair<std::string, id_t>> entries; };
 struct EpochView {
@@ -391,6 +434,46 @@ template <> struct py_backend::converter<pal_shell::CursorView> {
     return result.release();
   }
 };
+template <> struct py_backend::converter<pal_shell::ScopeCreated> {
+  static PyObject* to(context_t&, const pal_shell::ScopeCreated& value) {
+    auto* result = Py_BuildValue("(iK)", value.result, static_cast<unsigned long long>(value.id));
+    if(!result && value.id) (void)value.owner->finish(value.id);
+    return result;
+  }
+};
+template <> struct py_backend::converter<pal_shell::ScopeIds> {
+  static PyObject* to(context_t&, const pal_shell::ScopeIds& value) {
+    py_backend::object_ref list(PyList_New(value.values.size()), py_backend::ref_policy::owned);
+    if(!list) throw std::runtime_error("scope list allocation failed");
+    for(std::size_t i = 0; i < value.values.size(); ++i) {
+      auto item = PyLong_FromUnsignedLongLong(value.values[i]);
+      if(!item) throw std::runtime_error("scope ID allocation failed");
+      PyList_SET_ITEM(list.get(), i, item);
+    }
+    return list.release();
+  }
+};
+template <> struct py_backend::converter<pal_shell::ScopeView> {
+  static PyObject* to(context_t&, const pal_shell::ScopeView& value) {
+    using namespace remote_gate_py;
+    py_backend::object_ref operations(PyList_New(value.operations.size()), py_backend::ref_policy::owned);
+    py_backend::object_ref sessions(PyList_New(value.sessions.size()), py_backend::ref_policy::owned);
+    if(!operations || !sessions) throw std::runtime_error("scope view allocation failed");
+    for(std::size_t i = 0; i < value.operations.size(); ++i) {
+      auto item = text(value.operations[i]);
+      if(!item) throw std::runtime_error("scope operation allocation failed");
+      PyList_SET_ITEM(operations.get(), i, item);
+    }
+    for(std::size_t i = 0; i < value.sessions.size(); ++i) {
+      const auto& [epoch, session] = value.sessions[i];
+      py_backend::object_ref key(epoch_value(epoch), py_backend::ref_policy::owned);
+      auto item = key ? Py_BuildValue("(OK)", key.get(), static_cast<unsigned long long>(session)) : nullptr;
+      if(!item) throw std::runtime_error("scope session allocation failed");
+      PyList_SET_ITEM(sessions.get(), i, item);
+    }
+    return Py_BuildValue("(OO)", operations.get(), sessions.get());
+  }
+};
 
 }
 static PyModuleDef definition = {PyModuleDef_HEAD_INIT, "_pal_shell_host", "Native shell host owners", -1, nullptr};
@@ -399,12 +482,14 @@ PyMODINIT_FUNC PyInit__pal_shell_host() {
   if(!result) return nullptr;
   if(PyModule_AddIntConstant(result, "REMOTE_GATE_VERSION", 1) < 0) { Py_DECREF(result); return nullptr; }
   if(PyModule_AddIntConstant(result, "ROUTE_REGISTRY_VERSION", 1) < 0) { Py_DECREF(result); return nullptr; }
+  if(PyModule_AddIntConstant(result, "SLOT_REQUEST_VERSION", 1) < 0) { Py_DECREF(result); return nullptr; }
   try {
     // Portal generated types borrow this process-lifetime registration context.
     static auto* registration = new portal::py_backend::export_context_t;
     portal::py_backend::module_t module(result, portal::py_backend::ref_policy::borrowed);
     portal::exports::RemoteGate::register_all(*registration, module);
     portal::exports::RouteRegistry::register_all(*registration, module);
+    portal::exports::SlotRequests::register_all(*registration, module);
     return result;
   } catch(const std::exception& error) {
     Py_DECREF(result); PyErr_SetString(PyExc_RuntimeError, error.what()); return nullptr;
