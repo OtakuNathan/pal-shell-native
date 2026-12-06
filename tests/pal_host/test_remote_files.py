@@ -1,6 +1,7 @@
 """Host delivery budgets and worker authority, including transport failures."""
 import asyncio
 from dataclasses import replace
+from copy import deepcopy
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from uuid import uuid4
 
 import pal.core
 from pal.execution.contracts import CapabilityCall, ToolCallBudget
+from pal_shell_worker._file_core.file_registry import FileRegistryError
 from pal.execution.session_state import FileDeliveryManifest
 from pal.execution.tool_facade import ToolExecutionError, ToolRejectedError
 from pal.shared.tool_protocol import new_tool_call
@@ -85,8 +87,11 @@ class RemoteFileTests(unittest.IsolatedAsyncioTestCase):
         self.port.drop = 'file_sync'
         await self.deliver(call, read)
         state = next(iter(self.files.scopes.values()))
-        worker_scope = self.worker.files.registry.scopes[state['scope']]
-        self.assertFalse(worker_scope.live)
+        # Exercise the worker's actual last-confirmed authority rather than
+        # inspecting the former Python owner maps.
+        denied = self.worker.files.registry.execute(state['scope'], state['acked'], uuid4().hex, 'edit',
+            {'file_path': str(self.path), 'edits': [{'old_string': 'first', 'new_string': 'unacked'}]})
+        self.assertNotEqual(denied['status'], 'ok', denied)
         with self.assertRaises(RemoteFailure):
             await self.invoke('edit', edits=[{'old_string': 'first', 'new_string': 'updated'}])
         self.assertEqual(self.path.read_text(), 'first\nsecond\nthird\n')
@@ -241,11 +246,18 @@ class RemoteFileTests(unittest.IsolatedAsyncioTestCase):
         history.replace_all((L1TurnIR('compact', messages=(),
             metadata={'compact_retained_result_refs': [call.call_id]}),))
         self.assertTrue(next(iter(self.files.scopes.values()))['live'])
+        retired_live = deepcopy(next(iter(self.files.scopes.values()))['live'])
         history.clear()
         await self.files.acknowledge(call.call_id)
         state = next(iter(self.files.scopes.values()))
-        self.assertFalse(self.worker.files.registry.scopes[state['scope']].live)
-        self.assertFalse(self.worker.files.registry.scopes[state['scope']].staged)
+        with self.assertRaises(FileRegistryError):
+            self.worker.files.registry.sync(state['scope'], state['revision'] + 1, retired_live)
+        with self.assertRaises(FileRegistryError):
+            self.worker.files.registry.sync(state['scope'], state['revision'] + 1, {},
+                pending=[item['operation_id'] for item in retired_live.values()])
+        denied = self.worker.files.registry.execute(state['scope'], state['acked'], uuid4().hex, 'edit',
+            {'file_path': str(self.path), 'edits': [{'old_string': 'first', 'new_string': 'retired'}]})
+        self.assertNotEqual(denied['status'], 'ok', denied)
         with self.assertRaises(ToolRejectedError):
             await self.invoke('edit', edits=[{'old_string': 'first', 'new_string': 'hidden'}])
 

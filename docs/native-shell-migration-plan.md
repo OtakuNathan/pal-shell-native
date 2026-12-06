@@ -1,6 +1,6 @@
 # Shell Native 第二阶段：Native 微内核迁移计划
 
-状态：独立 development worktree 已完成多批 Engine、Worker journal/output、Host route/gate、Slot admission、native RPC lifetime 和共享原生 file grant 迁移，最新证据见文末施工记录。Phase 4/5 仍有 Python ownership，Phase 6 的 file registry 和文件 I/O 尚未收口；完整 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，当时与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
+状态：独立 development worktree 已完成多批 Engine、Worker journal/output、Host route/gate、Slot admission、native RPC lifetime、共享原生 file grant 和 registry 状态迁移，最新证据见文末施工记录。Phase 4/5 仍有 Python ownership，Phase 6 的 registry 等待和文件 I/O 尚未收口；完整 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，当时与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
 
 当前默认构建已启用 generated Engine owner/clock、Lease 和 FF 本地输入/输出；旧 Engine 只作为显式 `PAL_SHELL_LEGACY_ORACLE=ON` oracle。默认构建切换不代表剩余 Python 协调和 Phase 4/5/6 已验收。
 
@@ -2039,3 +2039,50 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
 - 工作区独立 native component install 后，真实 owner profile 检查与
   file Worker/authority11项通过；显式 oracle 重建后 owner=0 与原 file
   Worker5项通过。这里只验收本机 component，尚未执行跨平台 wheel 发布。
+
+### File registry 状态与授权冻结进入共享 FF owner
+
+- 配套 Pal development `e8c1f556` 进一步导出同一 `file_registry.hpp`、
+  Portal member list/方法体/converter、typed Python codec 和 Jacquard
+  phase/model。默认 Worker 必须匹配 `FILE_REGISTRY_VERSION=1`；
+  scope revision、staged proof、immutable result identities、live 与
+  retired sets、visibility 和 execution tickets 均由该 FF lane 的
+  Lease cells 管。原 Python scopes map 在此路径为空，不是第二份权威。
+- sync 在独立 logical Store 上验证整个候选；proof 只能缩小、不能
+  增加文本/完整文件/继承权限。失败清退候选，不改变当前 revision；
+  成功一次替换所有状态并退役旧 Store。结果和 operation 的退役不可
+  复活。codec 只解析既有 envelope、保留原 fingerprint/identity
+  比较语义，FF owner 不接触 Python 对象。
+- 每次执行取得一用 ticket，冻结该 scope 的 revision、grant Store
+  与 visibility，真实 handler 返回后才以原 ticket stage proof。
+  Running 期间 sync/close 明确拒绝，重复/错误 ticket 不消费当前
+  execution。Python compatibility view 不拥有 Store retirement，
+  文件算法仍复用原 Pal 实现；未派生另一套 remote edit 授权。
+- 原 registry waiting RLock、Python file handler/CAS/OS stripes 与
+  `to_thread` 仍有待迁移。关闭取消不能提前退役 FF owner：取消兼容
+  等待后以冷 ABI join 等实际 handler 退出，再关闭 lane；不把这个
+  冷清理边界当作非阻塞 hot path。重复清理已 joined owner 保持幂等。
+- native pure fixture 验证 revision/候选清理、proof 扩大拒绝、授权
+  读取、immutable identity、scope/ticket/retirement 与 capacity，
+  实际 `-fno-exceptions` 编译运行。shared generated relation 与 guarded
+  TLC 对拍通过，冻结 revision/store 与 no-resurrection/closed
+  authority invariants 均通过；去掉 Running freeze 的 mutant 必须
+  出现 counterexample。既有 lane quarantine 另覆盖部分 registry
+  mutation 后抛出的 allocation/library fault。
+- 默认完整 CTest106/106，Worker226 passed / 2 skipped，Host277
+  passed / 1 skipped（159.81s）。Host file tests14项改为实际向 Worker
+  请求未 ACK edit、退休 proof 恢复和退休 operation restaging，验证
+  拒绝及文件未改变，不再读取已删除的 Python owner map。新增真实
+  close-cancel fixture 由外部受控线程释放 handler，验证取消到达后
+  owner 仍 live，实际 handler 完成后才退役。
+- Pal 实际 checked resident 重建和 file/logic suites207项、strict
+  mypy103文件、architecture/typing ownership129项通过；Pal 自己的
+  exception-disabled driver 也构建运行通过。checked core/lane/Portal
+  3项、ASan/UBSan core/lane2项通过；Valgrind 两个 standalone 均
+  0 errors / 0 lost，各200 bytes / 2 blocks Lease registry reachable，
+  无 suppression。整个 linked service 的旧 STL exception 边界仍未清账。
+- 工作区独立 native component 的实际 capability 检查与 file
+  Worker/authority13项通过；显式 oracle 原 file suite6项通过。
+  compact format、diff 与 file-core source hashes 检查通过。没有
+  生产激活、remote push 或跨平台发布，CI Pal pin 仍待配套 commit
+  发布后更新。Phase 4/5/6 仍未完成，下一步收掉 registry 等待层。

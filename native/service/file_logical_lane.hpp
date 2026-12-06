@@ -1,5 +1,6 @@
 #pragma once
 #include "logical_state.hpp"
+#include "file_registry.hpp"
 #include "detail/blocking_replies.hpp"
 #include "native/io/owner_thread.hpp"
 #include "native/domain/file_logical_lane.hpp"
@@ -12,6 +13,7 @@
 #include <utility>
 namespace pal::shell::service {
 namespace file_logical = ::pal::native_v1::execution::logical;
+namespace file_registry = ::pal::native_v1::execution::file_registry;
 // The shared Pal reducer is mutated only by this FF owner. The synchronous
 // Portal compatibility caller waits on a lane-owned stamped receipt; the
 // owner never waits, invokes Python, or borrows the caller's stack.
@@ -34,6 +36,7 @@ private:
   uv_loop_t loop_{};
   std::optional<Executor> executor_;
   std::optional<Cell> stores_;
+  std::optional<::pal::native_v1::execution::OwnerCell<file_registry::Registry>> registry_;
   io::OwnerThread thread_;
   uv_thread_t owner_thread_{};
   std::latch ready_{1}, joined_{1};
@@ -67,9 +70,12 @@ private:
       } else {
         failure_ = {InitStage::authority, 0};
         stores_.emplace();
+        registry_.emplace();
       }
     } catch(const std::bad_alloc&) { failure_ = {executor_ ? InitStage::authority : InitStage::executor, 0}; }
-    if(!stores_) {
+    if(!stores_ || !registry_) {
+      registry_.reset();
+      stores_.reset();
       if(executor_) executor_->close();
       uv_run(&loop_, UV_RUN_DEFAULT);
       executor_.reset();
@@ -83,6 +89,7 @@ private:
     running_.store(true, std::memory_order_release);
     ready_.count_down();
     uv_run(&loop_, UV_RUN_DEFAULT);
+    registry_.reset();
     stores_.reset();
     executor_.reset();
     require(uv_loop_close(&loop_) == 0);
@@ -95,7 +102,11 @@ private:
     if(!callers_.closing() || callers_.pending() != 1 || scheduled_.exchange(true)) return;
     Executor::task_t task([this]() noexcept {
       require(phase_.close());
-      close_ = stores_->write([](file_logical::StorePool& pool) noexcept { return pool.close_all(); });
+      close_ = stores_->write([this](file_logical::StorePool& pool) {
+        auto closed = registry_->write([&pool](file_registry::Registry& value) { return value.close(pool); });
+        if(closed.code != Code::ok || closed.value != file_registry::Error::none) return Code::indeterminate;
+        return pool.close_all();
+      });
       require(phase_.join());
       health_.store(Code::closed, std::memory_order_release);
       callers_.release();
@@ -132,6 +143,11 @@ public:
   InitFailure init_failure() const noexcept { return failure_; }
   file_logical::Receipt<file_logical::StoreNumber> logical_create() noexcept {
     return call<file_logical::Receipt<file_logical::StoreNumber>>([](file_logical::StorePool& pool) { return pool.create(); });
+  }
+  template <class R, class F> R file_registry_call(F function) noexcept {
+    return call<R>([this, function = std::move(function)](file_logical::StorePool& pool) mutable {
+      return registry_->write([&pool, function = std::move(function)](file_registry::Registry& value) mutable { return function(value, pool); });
+    });
   }
   file_logical::Status logical_retire(file_logical::StoreNumber id) noexcept {
     return call<file_logical::Status>([id](file_logical::StorePool& pool) { return pool.retire(id); });

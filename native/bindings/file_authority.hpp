@@ -5,6 +5,7 @@
 #include <string>
 namespace portal::pal_shell {
 namespace logical = ::pal::native_v1::execution::logical;
+namespace file_registry = ::pal::native_v1::execution::file_registry;
 struct FileLogicalWithoutGil {
   PyThreadState* state = PyEval_SaveThread();
   FileLogicalWithoutGil() = default;
@@ -29,5 +30,6 @@ public:
     return static_cast<int>(lane_.close());
   }
 #include "live/execution_logical_methods.inc"
+#include "live/execution_file_registry_methods.inc"
 };
 }

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from uuid import uuid4
 
@@ -78,8 +79,9 @@ class FileWorkerTests(unittest.IsolatedAsyncioTestCase):
         path.write_bytes(b'\xef\xbb\xbfhello\r\nworld\r\n')
         await self.sync(['read'])
         if self.worker.runtime.owner_version() == 1:
-            from pal_shell_worker._file_core.native_logical_state import NativeLogicalState
-            self.assertIsInstance(self.worker.files.registry.scopes['test'].backend, NativeLogicalState)
+            from pal_shell_worker._file_core.native_file_registry import NativeFileRegistry
+            self.assertIsInstance(self.worker.files.registry._native_registry, NativeFileRegistry)
+            self.assertFalse(self.worker.files.registry.scopes)
         oid, result = await self.execute('read', {'file_path': str(path), 'limit': 1}, 'read')
         args = {'file_path': str(path), 'edits': [{'old_string': 'hello', 'new_string': 'greetings'}]}
         _, denied = await self.execute('edit', args)
@@ -146,6 +148,59 @@ class FileWorkerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RemoteError):
             await self.worker.handle('file_execute', {'operation_id': 'bad', 'payload': ref})
         self.assertNotIn('bad', self.worker.operations)
+
+    async def test_cancelled_file_close_joins_handler_before_retiring_owner(self):
+        from unittest.mock import patch
+        from pal_shell_worker._file_core.file_read import FileReadTool
+
+        registry = self.worker.files.registry
+        registry.sync('closing', 0, {})
+        path = self.root / 'closing.txt'
+        path.write_text('physical handler\n')
+        entered, release, waiting, fallback = (threading.Event() for _ in range(4))
+        failures = []
+        loop_thread = threading.get_ident()
+        invoke, close = FileReadTool.invoke, registry.close
+
+        def held(tool, args):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('file handler release timed out')
+            return invoke(tool, args)
+
+        def closing():
+            (fallback if threading.get_ident() == loop_thread else waiting).set()
+            return close()
+
+        def resume():
+            try:
+                if not fallback.wait(5):
+                    raise AssertionError('cancelled close did not physically join')
+                owner = self.worker.files.logical_owner
+                if owner is not None:
+                    self.assertEqual(owner.status(), 0)
+            except BaseException as exc:
+                failures.append(exc)
+            finally:
+                release.set()
+
+        with patch.object(FileReadTool, 'invoke', held), patch.object(registry, 'close', closing):
+            operation = asyncio.create_task(asyncio.to_thread(registry.execute, 'closing', 0, 'read', 'read', {'file_path': str(path)}))
+            self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+            closing_task = asyncio.create_task(self.worker.files.close())
+            self.assertTrue(await asyncio.to_thread(waiting.wait, 5))
+            observer = threading.Thread(target=resume)
+            observer.start()
+            closing_task.cancel()
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    await closing_task
+                self.assertEqual((await operation)['status'], 'ok')
+            finally:
+                release.set()
+                observer.join(5)
+            self.assertFalse(observer.is_alive())
+            self.assertFalse(failures, failures)
 
     @unittest.skipIf(os.name == 'nt', 'Directory fsync is not available on Windows')
     async def test_applied_edit_failure_receipts_survive_worker_transport(self):

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import _pal_shell_runtime as native
 from pal_shell_worker._file_core.file_registry import FileRegistry, FileRegistryError
 from pal_shell_worker._file_core.native_logical_state import NativeLogicalState, NativeLogicalError, LogicalCode
+from pal_shell_worker._file_core.native_file_registry import NativeFileRegistry
 from pal_shell_worker._file_core.session_state import FileDeliveryManifest, FileDeliverySpan, InMemoryLogicalExecutionState
 from pal_shell_worker.files import WorkerFiles
 from pal_shell_worker.protocol import RemoteError
@@ -149,7 +150,7 @@ class NativeFileAuthorityTests(unittest.TestCase):
         self.assertEqual(refused.exception.code, 'native_incompatible')
 
     def test_registry_close_joins_real_file_handler_before_retiring_authority(self):
-        registry = FileRegistry(backend_factory=lambda: NativeLogicalState(self.owner))
+        registry = FileRegistry(native_registry=NativeFileRegistry(self.owner, capacity=32))
         self.addCleanup(registry.close)
         registry.sync('scope', 0, {})
         entered, release, closing, finished = (threading.Event() for _ in range(4))
@@ -191,6 +192,8 @@ class NativeFileAuthorityTests(unittest.TestCase):
                     self.assertTrue(closing.wait(5))
                     self.assertFalse(finished.wait(.05))
                     self.assertEqual(self.owner.status(), 0)
+                    self.assertEqual(self.owner.file_registry_close(), (0, 20))
+                    self.assertEqual(self.owner.file_registry_sync(('scope', 1, 'blocked', (), (), False, None)), (0, 20))
                 finally:
                     release.set()
                     reader.join(5)
@@ -199,9 +202,27 @@ class NativeFileAuthorityTests(unittest.TestCase):
                 self.assertFalse(reader.is_alive() or closer.is_alive())
             self.assertFalse(failures, failures)
             self.assertEqual(receipts[0]['status'], 'ok', receipts)
+            self.assertFalse(registry.scopes)
             with patch.object(FileReadTool, 'invoke', side_effect=AssertionError('late I/O')):
                 with self.assertRaises(FileRegistryError):
                     registry.execute('scope', 0, 'late', 'read', {'file_path': str(path)})
+
+    def test_native_registry_unicode_limits_and_one_use_tickets(self):
+        self.assertEqual(self.owner.file_registry_configure((2,)), (0, 0))
+        scope = '界' * 512
+        self.assertEqual(self.owner.file_registry_sync((scope, 0, 'initial', (), (), False, None)), (0, 0))
+        for invalid in ('x' * 513, '界' * 513):
+            self.assertEqual(self.owner.file_registry_sync((invalid, 0, 'invalid', (), (), False, None)), (0, 2))
+        code, (error, ticket, store, visible) = self.owner.file_registry_begin((scope, 0, 'read', 'read', True))
+        self.assertEqual((code, error, visible), (0, 0, None))
+        self.assertGreater(store, 0)
+        self.assertEqual(self.owner.file_registry_finish((scope, ticket + 1, None)), (0, 21))
+        self.assertEqual(self.owner.file_registry_finish((scope, ticket, None)), (0, 0))
+        self.assertEqual(self.owner.file_registry_finish((scope, ticket, None)), (0, 21))
+        for invalid in (True, -1, '0', 1.5):
+            with self.assertRaises((TypeError, RuntimeError, ValueError)):
+                self.owner.file_registry_sync((scope, invalid, 'invalid', (), (), False, None))
+        self.assertEqual(self.owner.file_registry_close(), (0, 0))
 
 
 if __name__ == '__main__':

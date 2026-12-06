@@ -203,6 +203,7 @@ private:
 #include "portal/backends/python.h"
 #ifdef PAL_SHELL_FILE_LOGICAL
 #include "live/execution_logical_converters.hpp"
+#include "live/execution_file_registry_converters.hpp"
 #endif
 
 namespace portal {
@@ -340,6 +341,10 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
   constexpr int file_logical_version = 0; // Explicit legacy oracle has no Lease domain.
 #endif
   if(PyModule_AddIntConstant(result, "FILE_LOGICAL_VERSION", file_logical_version) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  if(PyModule_AddIntConstant(result, "FILE_REGISTRY_VERSION", file_logical_version) < 0) {
     Py_DECREF(result);
     return nullptr;
   }

@@ -119,5 +119,16 @@ int main() {
     CHECK(lane.logical_create().code == Code::indeterminate);
     CHECK(lane.close() == Code::ok);
   }
+  {
+    FileLogicalLane lane;
+    auto failure =
+        lane.file_registry_call<logical::Status>([](pal::shell::service::file_registry::Registry& registry, logical::StorePool& pool) -> logical::Status {
+          (void)registry.sync(pool, {"scope", 0, "candidate", {}, {}, false, {}});
+          throw std::bad_alloc();
+        });
+    CHECK(failure.code == Code::indeterminate && lane.status() == Code::indeterminate);
+    CHECK(lane.logical_create().code == Code::indeterminate);
+    CHECK(lane.close() == Code::ok);
+  }
   CHECK(loops == loop_closes);
 }
