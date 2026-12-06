@@ -1255,3 +1255,29 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
 - 补充兼容性检查后 reservation/remote 31 passed；实际 local worker 的
   native host package 1 passed。Portal 新导出类型出现同 Runtime 的
   __module__ DeprecationWarning，当前不影响测试但尚未修复。
+
+### Native Worker operation identity index (Phase 3 increment)
+
+- Worker::_record 的身份去重、fingerprint 冲突与容量决定移入独立
+  native/service/OperationIndex。已有 record 在容量已满时仍可 replay
+  或报告 conflict；没有通过自动淘汰恢复容量。index 按 Worker 实例隔离。
+- Python Operation 不再保留 fingerprint 副本；approval_payload 读取
+  原生保留值，stdin 擦除后仍以原始 canonical method+args digest 对拍。
+  canonical/digest 计算与 result/error/approval payload 目前仍在 Python。
+- 原生记录带单调 generation；读取 fingerprint 与 forget_unsubmitted
+  都校验 exact generation。同 ID 在未派发撤销后重建，旧引用不能读到
+  新 fingerprint，也不能删除新记录。generation 不回绕复用。
+- 实际撤销仅用于 Python payload 建立失败或未提交的超大审批 envelope；
+  不用于完成、超时、断连、未知执行或 output release。未改变鉴权及签名
+  顺序。native symbol 缺失沿用 native_incompatible fail-closed 检查。
+- 独立 noexception C++ fixture 覆盖 replay/conflict/capacity、无效输入、
+  instance isolation 和 stale generation。Python 用旧 dict admission
+  规则做 4,000 步对拍，并验证 stdin 擦除后的 fingerprint、构造失败
+  rollback 及 stale Python Operation 的拒绝。
+- 本项是 identity registry，尚未迁移 execution/approval 生命周期状态机、
+  task/receipt、query 等待及结果 payload owner；不宣告整个 journal 或
+  standalone native common worker 完成。STL/CPython 分配仍有异常边界。
+- 最终 modern/legacy 构建通过；两 profile 的 operation index 与
+  reservation fixture 各 2/2 通过。Worker 全集 165 passed / 2 skipped；
+  未重跑本轮未改动的完整 host/TLC/Engine race 集合。Portal 类型命名
+  的 __module__ warning 仍在，新增 OperationIndex 同样受影响。

@@ -93,3 +93,22 @@ BEGIN_CLASS(pal_shell, OutputReservations)
         DECL_MEMBER_FUNCTION(void, std::string)
     END_MEMBER_CALLABLE_GROUP
 END_CLASS
+
+BEGIN_CLASS(pal_shell, OperationIndex)
+    DECL_CONSTRUCTOR(pal_shell::id_t)
+    BEGIN_MEMBER_CALLABLE_GROUP(count)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(admit)
+        DECL_MEMBER_FUNCTION(int, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(generation)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(fingerprint)
+        DECL_MEMBER_FUNCTION(std::string, std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(forget_unsubmitted)
+        DECL_MEMBER_FUNCTION(bool, std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS

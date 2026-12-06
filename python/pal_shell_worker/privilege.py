@@ -169,7 +169,7 @@ async def handle_privileged(worker, method, args):
                 from .management import MAX_ENVELOPE_BYTES
                 envelope = {'approval': approval_payload(worker, op), 'args': params, 'signature': '0' * 128}
                 if len(base64.b64encode(canonical(envelope))) > MAX_ENVELOPE_BYTES:
-                    worker.operations.pop(op.operation_id, None)
+                    worker._forget_unsubmitted(op.operation_id)
                     raise RemoteError('privilege_command_unsupported',
                         'Approved command envelope exceeds 64 KiB; shorten the command, stdin or working directory')
         return {**op.snapshot(), 'approval': approval_payload(worker, op), 'normalized_args': params}

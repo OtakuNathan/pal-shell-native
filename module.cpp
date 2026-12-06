@@ -1,11 +1,29 @@
 #include "runtime.h"
 #include "native/service/output_reservations.hpp"
+#include "native/service/operation_index.hpp"
 #include "portal/extensions/flux_foundry/python_interpreter_executor.h"
 #include <atomic>
 
 namespace portal::pal_shell {
-// Python ABI adapter; all reservation identities and budget live in the
-// same C++ resource owner that standalone workers can use directly.
+// Python ABI adapters over transport-independent native resource owners.
+class OperationIndex {
+  ::pal::shell::service::OperationIndex owner_;
+public:
+  explicit OperationIndex(id_t limit) : owner_(limit) {
+    if(!owner_.valid()) throw std::invalid_argument("invalid operation journal capacity");
+  }
+  id_t count() const { return owner_.count(); }
+  int admit(std::string operation, std::string fingerprint) {
+    return static_cast<int>(owner_.admit(std::move(operation), std::move(fingerprint)));
+  }
+  id_t generation(std::string operation) const { return owner_.generation(operation); }
+  std::string fingerprint(std::string operation, id_t generation) const {
+    auto value = owner_.fingerprint(operation, generation);
+    if(!value) throw std::invalid_argument("operation identity is not recorded");
+    return std::string(*value);
+  }
+  bool forget_unsubmitted(std::string operation, id_t generation) { return owner_.forget_unsubmitted(operation, generation); }
+};
 class OutputReservations {
   ::pal::shell::service::OutputReservations owner_;
 public:
@@ -167,6 +185,7 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     portal::py_backend::module_t module(result, portal::py_backend::ref_policy::borrowed);
     portal::exports::Runtime::register_all(ctx, module);
     portal::exports::OutputReservations::register_all(ctx, module);
+    portal::exports::OperationIndex::register_all(ctx, module);
     using Signature =
         void(portal::object_param<portal::export_classes::Runtime, portal::export_t>, portal::callable_param<portal::import_symbols::notify, portal::import_t>);
     portal::export_connect<Signature>(ctx, module, [](portal::pal_shell::Runtime& runtime, auto& callback) {

@@ -127,6 +127,12 @@ install(TARGETS pal-shell-privileged RUNTIME DESTINATION libexec COMPONENT nativ
 endif()
 
 if(BUILD_TESTING)
+  add_executable(shell_operation_index_test tests/operation_index.cpp)
+  target_include_directories(shell_operation_index_test PRIVATE .)
+  if(NOT MSVC)
+    target_compile_options(shell_operation_index_test PRIVATE -fno-exceptions)
+  endif()
+  add_test(NAME shell_operation_index COMMAND shell_operation_index_test)
   add_executable(shell_output_reservations_test tests/output_reservations.cpp)
   target_include_directories(shell_output_reservations_test PRIVATE .)
   if(NOT MSVC)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from dataclasses import dataclass, field
+from enum import IntEnum
 import hashlib
 import hmac
 import itertools
@@ -69,10 +70,20 @@ class WorkerConfig:
             raise ValueError('Invalid shutdown policy')
 
 
+class OperationAdmission(IntEnum):
+    # Stable ABI values of native OperationIndex::Admission.
+    CREATED = 0
+    REPLAY = 1
+    CONFLICT = 2
+    CAPACITY = 3
+    INVALID = 4
+
+
 @dataclass
 class Operation:
     operation_id: str
-    fingerprint: str
+    _index: object = field(repr=False)
+    _generation: int = field(repr=False)
     method: str
     args: dict
     state: str = 'pending'
@@ -84,6 +95,10 @@ class Operation:
     auth_consumed: bool = False
     auth_available: bool = False
     approval_signature: str = ''
+
+    @property
+    def fingerprint(self):
+        return self._index.fingerprint(self.operation_id, self._generation)
 
     def snapshot(self):
         return {'operation_id': self.operation_id, 'state': self.state,
@@ -119,12 +134,13 @@ class Worker:
         self.loop = asyncio.get_running_loop()
         self.runtime = native.Runtime(32)
         if (native.API_VERSION != 2 or not hasattr(self.runtime, "watch")
-                or not hasattr(native, "OutputReservations")
+                or not hasattr(native, "OutputReservations") or not hasattr(native, "OperationIndex")
                 or getattr(native, 'PRIVILEGE_GATE_VERSION', 0) != 1):
             self.runtime.close()
             raise RemoteError("native_incompatible", "Worker requires the matching native extension with privilege admission")
         self.sequence = itertools.count(1)
         self.pending = {}
+        self.operation_index = native.OperationIndex(config.operation_limit)
         self.operations: dict[str, Operation] = {}
         from .files import WorkerFiles
         self.files = WorkerFiles(self)
@@ -356,16 +372,31 @@ class Worker:
     def _record(self, operation_id, method, args):
         operation_id = text(operation_id, 'operation_id', limit=128)
         fingerprint = digest([method, args])
-        previous = self.operations.get(operation_id)
-        if previous:
-            if previous.fingerprint != fingerprint:
-                raise RemoteError('operation_conflict', 'Operation ID already has different arguments')
-            return previous, False
-        if len(self.operations) >= self.config.operation_limit:
+        # Native index owns admission and the retained fingerprint. Python
+        # records below hold only the still-unmigrated result/approval payload.
+        admission = self.operation_index.admit(operation_id, fingerprint)
+        if admission == OperationAdmission.REPLAY:
+            return self.operations[operation_id], False
+        if admission == OperationAdmission.CONFLICT:
+            raise RemoteError('operation_conflict', 'Operation ID already has different arguments')
+        if admission == OperationAdmission.CAPACITY:
             raise RemoteError('operation_capacity', 'Operation journal full; existing records remain queryable')
-        op = Operation(operation_id, fingerprint, method, dict(args))
-        self.operations[operation_id] = op
+        if admission != OperationAdmission.CREATED:
+            raise RemoteError('invalid_request', 'Invalid operation identity or fingerprint')
+        generation = self.operation_index.generation(operation_id)
+        try:
+            op = Operation(operation_id, self.operation_index, generation, method, dict(args))
+            self.operations[operation_id] = op
+        except BaseException:
+            # No task has been scheduled; rollback only this fresh admission.
+            self.operation_index.forget_unsubmitted(operation_id, generation)
+            raise
         return op, True
+
+    def _forget_unsubmitted(self, operation_id):
+        op = self.operations.get(operation_id)
+        if op is not None and self.operation_index.forget_unsubmitted(operation_id, op._generation):
+            self.operations.pop(operation_id)
 
     def _finish(self, op, result=None, error=None):
         # Native execution owns its input by the first result, even if the child
