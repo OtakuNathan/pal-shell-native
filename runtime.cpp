@@ -19,6 +19,8 @@
 #ifdef PAL_SHELL_GENERATED_CLOCK
 #include "native/domain/engine_ingress.hpp"
 #include "native/io/async_output_chunk.hpp"
+#include "native/io/async_inline_read.hpp"
+#include "native/domain/notice_pump.hpp"
 #include <lease/lease.hpp>
 #else
 #include "native/io/output_chunk_oracle.hpp"
@@ -88,6 +90,12 @@ using ::pal::shell::contract::control_status_name;
 
 struct Engine::Impl {
   static thread_local Impl* delivering;
+  struct Snapshot {
+    Event event;
+#ifdef PAL_SHELL_GENERATED_CLOCK
+    std::optional<::pal::shell::io::InlineSources> read;
+#endif
+  };
   struct Session;
   struct ProcessAwaitable;
   struct Poll {
@@ -112,7 +120,11 @@ struct Engine::Impl {
     id_t generation = 0;
     Timer* next = nullptr;
   };
-  struct WaitJob { Impl* owner; SessionIdentity id; pid_t pid; };
+  struct WaitJob {
+    Impl* owner;
+    SessionIdentity id;
+    pid_t pid;
+  };
   using ExitStatus = ::pal::shell::domain::ExitStatus;
   struct Session {
     Impl* owner;
@@ -224,7 +236,8 @@ struct Engine::Impl {
       session->awaitable = this;
       std::optional<std::string> failure;
       try {
-        if(auto output_failure = session->owner->spawn(session.view())) failure = std::visit([](const auto& error) { return std::string(error.diagnostic()); }, *output_failure);
+        if(auto output_failure = session->owner->spawn(session.view()))
+          failure = std::visit([](const auto& error) { return std::string(error.diagnostic()); }, *output_failure);
       } catch(const std::exception& e) {
         // Remaining allocator/process/library exception boundary.
         failure = e.what();
@@ -269,11 +282,13 @@ struct Engine::Impl {
                              ff::await<ProcessAwaitable>(static_cast<UvExecutor*>(nullptr)) | ff::end());
 
   uv_loop_t loop{};
-  UvExecutor* executor = nullptr;    // Constructed and closed on its owning loop thread.
+  UvExecutor* executor = nullptr;     // Constructed and closed on its owning loop thread.
   std::optional<Blueprint> blueprint; // Engine-owned; retained through reactor drain/join.
 #ifdef PAL_SHELL_GENERATED_CLOCK
   using ChunkBlueprint = decltype(::pal::shell::io::output_chunk_blueprint(nullptr));
   std::optional<ChunkBlueprint> chunk_blueprint;
+  using InlineBlueprint = decltype(::pal::shell::io::inline_read_blueprint(nullptr));
+  std::optional<InlineBlueprint> inline_blueprint;
   unsigned active_chunk_reads = 0;
   struct ChunkReceiver {
     using value_type = ::pal::shell::io::OutputChunkResult;
@@ -284,8 +299,8 @@ struct Engine::Impl {
     void emplace(value_type&& result) noexcept {
       require_lifecycle_transition(owner->active_chunk_reads > 0);
       --owner->active_chunk_reads;
-      auto receipt = result.has_value() ? ::pal::shell::io::consume_output_chunk(std::move(result).value()) :
-          ::pal::shell::io::OutputChunkReceipt{{}, UV_ENOMEM};
+      auto receipt =
+          result.has_value() ? ::pal::shell::io::consume_output_chunk(std::move(result).value()) : ::pal::shell::io::OutputChunkReceipt{{}, UV_ENOMEM};
       if(receipt.error) owner->fail(request.value(), "output_unavailable: retained output cannot currently be read");
       else {
         Event event;
@@ -298,6 +313,11 @@ struct Engine::Impl {
       }
       owner->maybe_shutdown();
     }
+  };
+  struct InlineReceiver {
+    using value_type = ::pal::shell::io::InlineReadResult;
+    Impl* owner; // Notification pump/FF physical drain precedes Impl destruction.
+    void emplace(value_type&& result) noexcept { owner->inline_completed(std::move(result)); }
   };
 #endif
   using BlueprintView = decltype(ff::runner_impl::borrow_blueprint(static_cast<Blueprint*>(nullptr)));
@@ -332,6 +352,21 @@ struct Engine::Impl {
   static constexpr unsigned ingress_capacity = 256;
   static constexpr unsigned executor_capacity = 1024;
   std::atomic<unsigned> queued{0};
+#ifdef PAL_SHELL_GENERATED_CLOCK
+  static constexpr unsigned response_capacity = ingress_capacity + 1;
+  std::atomic<unsigned> response_count{0};
+  std::array<std::optional<RequestIdentity>, response_capacity> response_pending{};
+  // At most one unsolicited wake/terminal per accepted control/launch plus
+  // the 32 existing sessions and shutdown. The fixed ring reserves ample
+  // room beyond the 257 outstanding response credits; no producer waits.
+  struct Notice {
+    Snapshot snapshot;
+    bool response;
+  };
+  std::array<std::optional<Notice>, 1024> notices{};
+  std::size_t notice_head = 0, notice_count = 0;
+  ::pal::shell::domain::NoticePump notice_pump;
+#endif
   std::atomic<int> notification_errors{0};
   std::function<void(const Event&)> notifier;
   std::map<SessionIdentity, SessionEntry> sessions;
@@ -398,6 +433,7 @@ struct Engine::Impl {
     blueprint.emplace(std::move(bp));
 #ifdef PAL_SHELL_GENERATED_CLOCK
     chunk_blueprint.emplace(::pal::shell::io::output_chunk_blueprint(executor));
+    inline_blueprint.emplace(::pal::shell::io::inline_read_blueprint(executor));
 #endif
     // No fallible startup work after publication. Runtime invariant failures
     // are not an alternate initialization result.
@@ -422,22 +458,130 @@ struct Engine::Impl {
     startup.ready.wait();
     if(!std::holds_alternative<std::monostate>(startup.outcome)) {
       reactor.join();
-      if(auto failure = std::get_if<LoopInitFailure>(&startup.outcome))
-        return EngineInitFailure{EngineInitStage::loop, failure->code};
-      if(auto failure = std::get_if<ExecutorInitFailure>(&startup.outcome))
-        return EngineInitFailure{EngineInitStage::executor, failure->code};
+      if(auto failure = std::get_if<LoopInitFailure>(&startup.outcome)) return EngineInitFailure{EngineInitStage::loop, failure->code};
+      if(auto failure = std::get_if<ExecutorInitFailure>(&startup.outcome)) return EngineInitFailure{EngineInitStage::executor, failure->code};
       require_lifecycle_transition(false);
     }
     return std::nullopt;
   }
-  ~Impl() { if(reactor.joinable()) shutdown(); }
+  ~Impl() {
+    if(reactor.joinable()) shutdown();
+  }
 
-  void emit(Event event) {
+  void notify(const Event& event) {
     delivering = this;
     try {
       if(notifier) notifier(event);
     } catch(...) { ++notification_errors; }
     delivering = nullptr;
+  }
+#ifdef PAL_SHELL_GENERATED_CLOCK
+  bool reserve_response() noexcept {
+    auto count = response_count.load(std::memory_order_relaxed);
+    while(count < response_capacity)
+      if(response_count.compare_exchange_weak(count, count + 1, std::memory_order_relaxed)) return true;
+    return false;
+  }
+  void begin_response(RequestIdentity request) noexcept {
+    for(auto& slot : response_pending)
+      if(!slot) {
+        slot = request;
+        return;
+      }
+    require_lifecycle_transition(false);
+  }
+  bool take_response(const Event& event) noexcept {
+    if(!event.request && (event.event_kind == "terminal" || event.event_kind == "wait_expired")) return false;
+    for(auto& slot : response_pending)
+      if(slot == RequestIdentity{event.request}) {
+        slot.reset();
+        return true;
+      }
+    require_lifecycle_transition(false);
+    return false;
+  }
+  void release_response() noexcept { require_lifecycle_transition(response_count.fetch_sub(1, std::memory_order_relaxed) > 0); }
+  void inline_completed(::pal::shell::io::InlineReadResult result) noexcept {
+    require_lifecycle_transition(notice_count && notices[notice_head]->snapshot.read.has_value());
+    auto& notice = *notices[notice_head];
+    auto& event = notice.snapshot.event;
+    if(result.has_error()) event.observation_error = "inline OOM";
+    else {
+      auto receipt = ::pal::shell::io::consume_inline_read(std::move(result).value());
+      if(receipt.failure) {
+        const auto failure = *receipt.failure;
+        try {
+          event.observation_error = failure.error_stream ? "stderr inline observation: " : "stdout inline observation: ";
+#ifdef _WIN32
+          event.observation_error += uv_strerror(failure.code);
+#else
+          event.observation_error += std::error_code(-failure.code, std::generic_category()).message();
+#endif
+        } catch(...) { event.observation_error = "inline IO error"; }
+      } else {
+        event.stdout_bytes = std::move(receipt.out);
+        event.stderr_bytes = std::move(receipt.err);
+        event.inline_output = true;
+      }
+    }
+    notice.snapshot.read.reset();
+    using State = ::pal::shell::domain::NoticePump::State;
+    if(notice_pump.state() == State::Submitting) require_lifecycle_transition(notice_pump.inline_done());
+    else {
+      require_lifecycle_transition(notice_pump.async_done());
+      pump_notices();
+      maybe_shutdown();
+    }
+  }
+  void pump_notices() noexcept {
+    using State = ::pal::shell::domain::NoticePump::State;
+    require_lifecycle_transition(notice_pump.state() == State::Pumping);
+    while(notice_count) {
+      auto& notice = *notices[notice_head];
+      if(notice.snapshot.read) {
+        try {
+          ::pal::shell::io::InlineReadJob job{&loop, std::move(*notice.snapshot.read)};
+          require_lifecycle_transition(notice_pump.submit());
+          auto runner = ff::make_fast_runner_view(*inline_blueprint, InlineReceiver{this});
+          runner(std::move(job));
+          if(notice_pump.state() == State::Submitting) {
+            require_lifecycle_transition(notice_pump.suspended());
+            return;
+          }
+          require_lifecycle_transition(notice_pump.state() == State::Pumping);
+          continue;
+        } catch(...) {
+          notice.snapshot.read.reset();
+          notice.snapshot.event.observation_error = "inline OOM";
+        }
+      }
+      notify(notice.snapshot.event);
+      if(notice.response) release_response();
+      notices[notice_head].reset();
+      notice_head = (notice_head + 1) % notices.size();
+      --notice_count;
+    }
+    require_lifecycle_transition(notice_pump.empty());
+  }
+#endif
+  void emit(Snapshot snapshot) {
+#ifdef PAL_SHELL_GENERATED_CLOCK
+    require_lifecycle_transition(notice_count < notices.size());
+    const bool response = take_response(snapshot.event);
+    const auto tail = (notice_head + notice_count++) % notices.size();
+    notices[tail].emplace(Notice{std::move(snapshot), response});
+    if(notice_pump.state() == ::pal::shell::domain::NoticePump::State::Idle) {
+      require_lifecycle_transition(notice_pump.kick());
+      pump_notices();
+    }
+#else
+    notify(snapshot.event);
+#endif
+  }
+  void emit(Event event) {
+    Snapshot snapshot;
+    snapshot.event = std::move(event);
+    emit(std::move(snapshot));
   }
   void fail(id_t request, const std::string& error) {
     Event event;
@@ -484,12 +628,19 @@ struct Engine::Impl {
 #endif
     ff::task_wrapper_sbo task([this, request, work = std::move(work)]() mutable noexcept {
       queued.fetch_sub(1, std::memory_order_relaxed);
+#ifdef PAL_SHELL_GENERATED_CLOCK
+      begin_response(RequestIdentity{request});
+#endif
       try {
         work();
       } catch(const std::exception& e) { fail(request, e.what()); }
     });
 #ifdef PAL_SHELL_GENERATED_CLOCK
-    if(!reserve_request()) return PostAdmission::capacity;
+    if(!reserve_response()) return PostAdmission::capacity;
+    if(!reserve_request()) {
+      release_response();
+      return PostAdmission::capacity;
+    }
     // The public request boundary is always asynchronous. An owner callback
     // may submit another event without recursive notifier delivery.
     const bool dispatched = executor->try_dispatch_batch(&task, 1) == 1;
@@ -499,6 +650,9 @@ struct Engine::Impl {
 #endif
     if(!dispatched) {
       queued.fetch_sub(1, std::memory_order_relaxed);
+#ifdef PAL_SHELL_GENERATED_CLOCK
+      release_response();
+#endif
       return PostAdmission::executor_closed;
     }
     return PostAdmission::accepted;
@@ -602,9 +756,10 @@ struct Engine::Impl {
     require_lifecycle_transition(next.has_value());
     session->event_sequence = *next;
   }
-  Event snapshot(SessionView s, RequestIdentity request, bool initial = false) {
+  Snapshot snapshot(SessionView s, RequestIdentity request, bool initial = false) {
     auto ro = s.read();
-    Event event;
+    Snapshot result;
+    auto& event = result.event;
     event.request = request.value();
     event.session = initial && ro->result.finished() ? 0 : ro->id.value();
     event.tty = ro->tty;
@@ -646,6 +801,26 @@ struct Engine::Impl {
       const auto limit = static_cast<std::uint64_t>(std::max(ro->inline_limit, 0));
       if(event.stdout_total && event.stderr_total &&
          (ro->inline_limit < 0 || (*event.stdout_total <= limit && *event.stderr_total <= limit - *event.stdout_total))) {
+#ifdef PAL_SHELL_GENERATED_CLOCK
+        if(!*event.stdout_total && !*event.stderr_total) event.inline_output = true;
+        else {
+          const auto duplicate = [&](bool error_stream, std::uint64_t length) -> std::optional<::pal::shell::io::InlineDescriptor> {
+            if(!length) return ::pal::shell::io::InlineDescriptor{};
+            ::pal::shell::io::InlineDuplicate opened = ::pal::shell::io::inline_length_valid(length)
+                                                           ? ro->files->duplicate_reader(error_stream)
+                                                           : ::pal::shell::io::InlineDuplicate{std::error_code(EOVERFLOW, std::generic_category())};
+            if(auto failure = std::get_if<std::error_code>(&opened)) {
+              event.observation_error = error_stream ? "stderr inline observation: " : "stdout inline observation: ";
+              event.observation_error += failure->message();
+              return std::nullopt;
+            }
+            return std::get<::pal::shell::io::InlineDescriptor>(std::move(opened));
+          };
+          if(auto out = duplicate(false, *event.stdout_total))
+            if(auto err = duplicate(true, *event.stderr_total))
+              result.read.emplace(::pal::shell::io::InlineSources{std::move(*out), std::move(*err), *event.stdout_total, *event.stderr_total});
+        }
+#else
         auto out = ro->files->read(false, *event.stdout_total);
         if(!out.complete()) {
           event.observation_error = "stdout inline observation: " + std::error_code(out.error, std::generic_category()).message();
@@ -661,6 +836,7 @@ struct Engine::Impl {
         }
         // On read failure leave exact totals/paths and the process result
         // untouched. No partial read is published as complete inline data.
+#endif
       }
     }
     if(ro->result.finished() && ro->exit_status) {
@@ -668,7 +844,7 @@ struct Engine::Impl {
       event.returncode = ro->exit_status->returncode;
       event.signal = ro->exit_status->signal;
     }
-    return event;
+    return result;
   }
   static void close_poll(Poll* poll) {
     if(!poll) return;
@@ -731,7 +907,7 @@ struct Engine::Impl {
           if(kind == TimerKind::watch && !session->result.exit_seen() && session->lifecycle.fire(owner->now(), t->generation)) {
             advance_observation(session.view());
             auto event = owner->snapshot(session.view(), RequestIdentity{});
-            event.event_kind = "wait_expired";
+            event.event.event_kind = "wait_expired";
             owner->emit(std::move(event));
           }
           close_timer(t);
@@ -903,11 +1079,13 @@ struct Engine::Impl {
     s->controller.cancel(true);
     settle(s);
   }
-  using SpawnError = std::variant<::pal::shell::io::ThreadStartFailure, EngineClockOutcome, ::pal::shell::io::OutputCreateFailure, ::pal::shell::io::TimerCreateFailure
+  using SpawnError =
+      std::variant<::pal::shell::io::ThreadStartFailure, EngineClockOutcome, ::pal::shell::io::OutputCreateFailure, ::pal::shell::io::TimerCreateFailure
 #ifndef _WIN32
-                                 , ::pal::shell::io::WaitStatusFailure, SpawnFailure, InputCreateFailure, ::pal::shell::io::PollCreateFailure
+                   ,
+                   ::pal::shell::io::WaitStatusFailure, SpawnFailure, InputCreateFailure, ::pal::shell::io::PollCreateFailure
 #endif
-                                 >;
+                   >;
   std::optional<SpawnError> spawn(SessionView s) {
     auto output = OutputFiles::create(output_dir, s->inline_limit != 0);
     if(auto failure = std::get_if<::pal::shell::io::OutputCreateFailure>(&output)) return *failure;
@@ -927,8 +1105,8 @@ struct Engine::Impl {
     Child child =
         spawn_child(s->shell, s->command, s->cwd, s->tty, s->files->out, s->files->err, s->capture.limited(), s->allow_privilege, input ? input->fd() : -1);
 #else
-    auto outcome = spawn_child_outcome(s->shell, s->command, s->cwd, s->tty, s->files->out, s->files->err,
-                                       s->capture.limited(), s->allow_privilege, input ? input->fd() : -1);
+    auto outcome = spawn_child_outcome(s->shell, s->command, s->cwd, s->tty, s->files->out, s->files->err, s->capture.limited(), s->allow_privilege,
+                                       input ? input->fd() : -1);
     if(auto failure = std::get_if<SpawnFailure>(&outcome)) return *failure;
     Child child = std::get<Child>(outcome);
 #endif
@@ -974,32 +1152,40 @@ struct Engine::Impl {
       if(child.error >= 0) s->errors = poll(s, std::exchange(child.error, -1), true);
 #endif
       if(auto failure = timer(s, TimerKind::wait, s->wait_ms, s->initial_request, true)) {
-        if(auto cleanup = rollback()) return cleanup; return *failure;
+        if(auto cleanup = rollback()) return cleanup;
+        return *failure;
       }
       // Process setup still has its existing rollback/exception boundary.
       auto clock_start = s->lifecycle.start(now(), s->timeout_ms);
-      if(!clock_start.applied()) { if(auto cleanup = rollback()) return cleanup; return clock_start; }
-      if(s->timeout_ms) if(auto failure = timer(s, TimerKind::deadline, s->timeout_ms)) {
-        if(auto cleanup = rollback()) return cleanup; return *failure;
+      if(!clock_start.applied()) {
+        if(auto cleanup = rollback()) return cleanup;
+        return clock_start;
       }
+      if(s->timeout_ms)
+        if(auto failure = timer(s, TimerKind::deadline, s->timeout_ms)) {
+          if(auto cleanup = rollback()) return cleanup;
+          return *failure;
+        }
       s->wait_job = WaitJob{this, s->id, s->pid};
-      auto thread_failure = s->waiter.start([](void* state) {
-        // Immutable dispatch values live in the retained registry entry until
-        // physical join. The waiter never accesses mutable Session state.
-        const auto job = *static_cast<const WaitJob*>(state);
-        auto* owner = job.owner;
-        const auto id = job.id;
-        const auto pid = job.pid;
-        const int error = observe_exit(pid);
-        owner->executor->dispatch(ff::task_wrapper_sbo([owner, id, error]() noexcept {
-          auto s = owner->live_session(id);
-          s->waiter.join();
-          if(error) s->error = "waitid failed: " + std::to_string(error);
-          require_lifecycle_transition(s->result.observed_exit());
-          signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL);
-          owner->settle(s.view());
-        }));
-      }, &s->wait_job);
+      auto thread_failure = s->waiter.start(
+          [](void* state) {
+            // Immutable dispatch values live in the retained registry entry until
+            // physical join. The waiter never accesses mutable Session state.
+            const auto job = *static_cast<const WaitJob*>(state);
+            auto* owner = job.owner;
+            const auto id = job.id;
+            const auto pid = job.pid;
+            const int error = observe_exit(pid);
+            owner->executor->dispatch(ff::task_wrapper_sbo([owner, id, error]() noexcept {
+              auto s = owner->live_session(id);
+              s->waiter.join();
+              if(error) s->error = "waitid failed: " + std::to_string(error);
+              require_lifecycle_transition(s->result.observed_exit());
+              signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL);
+              owner->settle(s.view());
+            }));
+          },
+          &s->wait_job);
       if(thread_failure) {
         if(auto cleanup = rollback()) return cleanup;
         return *thread_failure;
@@ -1016,8 +1202,7 @@ struct Engine::Impl {
     cancel_timer(s, TimerKind::watch);
     s->stop_cause = ::pal::shell::domain::first_stop_cause(s->stop_cause, StopCause::cancelled);
     signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGTERM);
-    if(timer(s, TimerKind::kill, 1000))
-      signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL);
+    if(timer(s, TimerKind::kill, 1000)) signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL);
   }
   void settle(SessionView s) {
     if(s->result.settled() || !s->result.exit_seen() || s->output || s->errors) return;
@@ -1061,7 +1246,7 @@ struct Engine::Impl {
     if(!initial_delivered) emit(snapshot(s, s->initial_request, true));
     if(s->exposed) {
       auto event = snapshot(s, RequestIdentity{});
-      event.event_kind = "terminal";
+      event.event.event_kind = "terminal";
       emit(std::move(event));
     }
     completed.push_back(s->id);
@@ -1091,20 +1276,24 @@ struct Engine::Impl {
     const SessionJob job{this, s->id};
     // Registry ownership lasts through FlowComplete; FF resets its cancel
     // handler before calling Receiver. Continuations only borrow this owner.
-    ff::flow_runner<Blueprint, Receiver, ff::flow_controller*, BlueprintView> runner(
-        ff::runner_impl::borrow_blueprint(&*blueprint), &s->controller, Receiver{job});
+    ff::flow_runner<Blueprint, Receiver, ff::flow_controller*, BlueprintView> runner(ff::runner_impl::borrow_blueprint(&*blueprint), &s->controller,
+                                                                                     Receiver{job});
     require_lifecycle_transition(sessions.try_emplace(job.id, std::move(s)).second);
     require_lifecycle_transition(runner(job));
   }
   void maybe_shutdown() {
     if(!stopping) return;
 #ifdef PAL_SHELL_GENERATED_CLOCK
-    if(active_chunk_reads) return;
+    if(active_chunk_reads || notice_count || response_count.load(std::memory_order_relaxed)) return;
+    if(notice_pump.state() == ::pal::shell::domain::NoticePump::State::Closed) return;
 #endif
     for(auto& item : sessions)
       if(!item.second.read()->result.finished()) return;
     while(!sessions.empty()) retire_session(sessions.begin()->first);
     completed.clear();
+#ifdef PAL_SHELL_GENERATED_CLOCK
+    require_lifecycle_transition(notice_pump.stop());
+#endif
     executor->close();
   }
   struct ActiveIds {
@@ -1184,27 +1373,25 @@ EngineBindOutcome Engine::try_bind(std::function<void(const Event&)> notifier) {
 #endif
   return EngineBindOutcome::bound;
 }
-EngineAdmission Engine::try_launch(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms, int inline_limit,
-                    id_t output_limit, bool allow_privilege, std::optional<std::string> stdin_text) {
+EngineAdmission Engine::try_launch(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms,
+                                   int inline_limit, id_t output_limit, bool allow_privilege, std::optional<std::string> stdin_text) {
   using namespace ::pal::shell::domain;
   if(allow_privilege && tty && !stdin_text) return LaunchAdmission::privilege_pty_conflict;
   // Validate bytes before the Windows path adapter can allocate or decode them.
-  auto admission = admit_launch(shell, command, cwd, tty, stdin_text.has_value(),
-                                wait_ms, timeout_ms, inline_limit, true);
+  auto admission = admit_launch(shell, command, cwd, tty, stdin_text.has_value(), wait_ms, timeout_ms, inline_limit, true);
   if(admission == LaunchAdmission::accepted) {
 #ifdef _WIN32
     const bool absolute = std::filesystem::u8path(shell).is_absolute();
 #else
     const bool absolute = shell.front() == '/';
 #endif
-    admission = admit_launch(shell, command, cwd, tty, stdin_text.has_value(),
-                             wait_ms, timeout_ms, inline_limit, absolute);
+    admission = admit_launch(shell, command, cwd, tty, stdin_text.has_value(), wait_ms, timeout_ms, inline_limit, absolute);
   }
   if(admission != LaunchAdmission::accepted) return admission;
   auto allocated = impl_->allocate_id();
   if(!allocated) return ::pal::shell::contract::LaunchResourceFailure::identity_exhausted;
-  auto session = std::unique_ptr<Impl::Session>(new(std::nothrow) Impl::Session(
-      impl_.get(), SessionIdentity{*allocated}, RequestIdentity{request}, output_limit));
+  auto session =
+      std::unique_ptr<Impl::Session>(new(std::nothrow) Impl::Session(impl_.get(), SessionIdentity{*allocated}, RequestIdentity{request}, output_limit));
   if(!session) return ::pal::shell::contract::LaunchResourceFailure::allocation;
   session->shell = std::move(shell);
   session->command = std::move(command);
@@ -1226,8 +1413,7 @@ EngineAdmission Engine::try_read(id_t request, id_t id, int wait_ms) {
     auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
     if(!session) return;
     if(session->result.finished()) impl_->emit(impl_->snapshot(session.view(), RequestIdentity{request}));
-    else if(auto failure = impl_->timer(session.view(), Impl::TimerKind::wait, wait_ms, RequestIdentity{request}))
-      impl_->fail(request, failure->diagnostic());
+    else if(auto failure = impl_->timer(session.view(), Impl::TimerKind::wait, wait_ms, RequestIdentity{request})) impl_->fail(request, failure->diagnostic());
   });
 }
 EngineAdmission Engine::try_watch(id_t request, id_t id, int wait_ms, int extend_by_ms) {
@@ -1242,12 +1428,16 @@ EngineAdmission Engine::try_watch(id_t request, id_t id, int wait_ms, int extend
       return;
     }
     impl_->cancel_timer(s.view(), Impl::TimerKind::watch);
-    if(extend_by_ms) if(auto failure = impl_->reset_deadline(s.view())) {
-      impl_->request_stop(s.view()); impl_->fail(request, failure->diagnostic()); return;
-    }
+    if(extend_by_ms)
+      if(auto failure = impl_->reset_deadline(s.view())) {
+        impl_->request_stop(s.view());
+        impl_->fail(request, failure->diagnostic());
+        return;
+      }
     if(auto failure = impl_->timer(s.view(), Impl::TimerKind::watch, wait_ms)) {
       Impl::require_lifecycle_transition(s->lifecycle.unwatch().applied());
-      impl_->fail(request, failure->diagnostic()); return;
+      impl_->fail(request, failure->diagnostic());
+      return;
     }
     impl_->emit(impl_->snapshot(s.view(), RequestIdentity{request}));
   });
@@ -1264,7 +1454,9 @@ EngineAdmission Engine::try_extend(id_t request, id_t id, int extend_by_ms) {
       return;
     }
     if(auto failure = impl_->reset_deadline(s.view())) {
-      impl_->request_stop(s.view()); impl_->fail(request, failure->diagnostic()); return;
+      impl_->request_stop(s.view());
+      impl_->fail(request, failure->diagnostic());
+      return;
     }
     impl_->emit(impl_->snapshot(s.view(), RequestIdentity{request}));
   });
@@ -1297,7 +1489,7 @@ EngineAdmission Engine::try_write(id_t request, id_t id, std::string input) {
       return;
     }
     auto event = impl_->snapshot(session.view(), RequestIdentity{request});
-    event.status = control_status_name(ControlStatus::input_accepted);
+    event.event.status = control_status_name(ControlStatus::input_accepted);
     impl_->emit(std::move(event));
   });
 }
@@ -1395,8 +1587,8 @@ EngineAdmission Engine::try_read_output_chunk(id_t request, id_t id, bool error_
     }
     ::pal::shell::io::OutputChunkJob job{&impl_->loop, std::move(path), offset, static_cast<std::size_t>(length)};
     ++impl_->active_chunk_reads;
-    auto runner = ff::make_fast_runner_view(*impl_->chunk_blueprint,
-        Impl::ChunkReceiver{impl_.get(), RequestIdentity{request}, OutputIdentity{id}, error_stream});
+    auto runner =
+        ff::make_fast_runner_view(*impl_->chunk_blueprint, Impl::ChunkReceiver{impl_.get(), RequestIdentity{request}, OutputIdentity{id}, error_stream});
     runner(std::move(job));
 #else
     auto receipt = ::pal::shell::io::read_chunk_oracle(path, offset, static_cast<std::size_t>(length));
@@ -1437,7 +1629,7 @@ EngineAdmission Engine::try_cancel_request(id_t request, id_t target) {
         auto* next = timer->next;
         if(timer->kind == Impl::TimerKind::wait && timer->request == RequestIdentity{target} && !timer->initial) {
           auto event = impl_->snapshot(session.view(), RequestIdentity{target});
-          event.status = control_status_name(ControlStatus::wait_cancelled);
+          event.event.status = control_status_name(ControlStatus::wait_cancelled);
           impl_->emit(std::move(event));
           Impl::close_timer(timer);
         }
@@ -1484,11 +1676,15 @@ int Engine::callback_errors() const { return impl_->notification_errors.load(); 
 
 const char* pal::shell::contract::EngineInitFailure::diagnostic() const noexcept {
   switch(stage) {
-  case EngineInitStage::invalid_capacity: return "completed capacity must be 1..32";
-  case EngineInitStage::allocation: return "std::bad_alloc";
-  case EngineInitStage::loop: return "uv_loop_init failed";
+  case EngineInitStage::invalid_capacity:
+    return "completed capacity must be 1..32";
+  case EngineInitStage::allocation:
+    return "std::bad_alloc";
+  case EngineInitStage::loop:
+    return "uv_loop_init failed";
   case EngineInitStage::thread:
-  case EngineInitStage::executor: return uv_strerror(code);
+  case EngineInitStage::executor:
+    return uv_strerror(code);
   }
   std::terminate();
 }

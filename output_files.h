@@ -4,6 +4,7 @@
 #include "native/io/output_size.hpp"
 #include "native/io/output_create.hpp"
 #include "native/io/output_release.hpp"
+#include "native/io/inline_sources.hpp"
 #include <utility>
 #include <cstdio>
 #include <memory>
@@ -91,6 +92,9 @@ public:
   [[nodiscard]] static ::pal::shell::io::OutputSizeResult size(int fd) noexcept { return ::pal::shell::io::size_output(fd); }
   [[nodiscard]] ::pal::shell::io::OutputReadReceipt read(bool error, std::uint64_t length) const {
     return ::pal::shell::io::read_output(error ? err : out, length);
+  }
+  [[nodiscard]] ::pal::shell::io::InlineDuplicate duplicate_reader(bool error) const noexcept {
+    return ::pal::shell::io::duplicate_inline_descriptor(error ? err : out);
   }
   [[nodiscard]] ::pal::shell::io::OutputWriteReceipt append(std::span<const char> bytes, bool error = false) noexcept {
     return ::pal::shell::io::append_output(error ? err : out, bytes);

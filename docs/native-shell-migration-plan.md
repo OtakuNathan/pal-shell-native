@@ -1922,3 +1922,65 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   inline read、capture append/size observation、Host materialization，
   Python 协调/手写 FFI 与共用 Native File authority 仍有工作。
   Phase 4/5/6 仍未完成。
+
+### Engine snapshot inline read 与有界通知排空
+
+- 默认 generated Engine 的 `snapshot` 只冻结原有 process/clock/status、
+  measured totals、paths 和 returncode；inline prefix 改为 FF `via +
+  awaitable` 的 libuv read/close。stdout/stderr 逐段读取，每次提交最多
+  256KiB，保持旧 inline_limit（含 -1）、精确 prefix 与空 stream fast
+  path。显式 legacy oracle 仍运行原同步 read 实现。
+- 非空 stream 在冻结时取得独立、不可继承的 read descriptor，之后可
+  与原 Session/OutputFiles 独立退役。POSIX 使用 positioned read，不
+  改写 capture/writer offset；Windows duplicate 源为原独立 read handle，
+  同一通知 pump 串行读取，仍未做 Windows 构建/运行验收。跨 callback
+  的可变 I/O state/buffer 权限只通过随拥有 job 移动的独占 Lease；UV
+  路由指针仅在 backend physical completion scope 内有效。
+- 新通知 pump 保持所有原快照/请求回执/控制回执/背景通知的 FIFO。
+  读取等待期间 owner 继续处理进程、deadline、其他请求和资源退役；
+  旧 running snapshot 不会在新 terminal 之后才通知。Submitting 的
+  inline completion 继续当前 pump frame，异步 completion 才重新
+  进入 drain，避免连续 immediate failure 形成递归栈。
+- 发布 queue 保持256项，另有257个 outstanding response credits，保留
+  至实际 native notifier 返回；它们覆盖在途 wait/timer 与尚未交付
+  的响应。无 credit 时返回原 typed capacity admission，不等待 owner。
+  native owner 用固定槽记录已接纳 response（包括 request 0 的显式
+  请求），unsolicited terminal/wait_expired 不消费请求 credit。固定
+  1024项 notice ring 覆盖这些响应、每个已接纳 watch/launch 的额外
+  背景通知与32个已有 session/shutdown 通知，没有无界 deque 或新
+  应用层 mutex/CV/Future。既有 Python Future/pending ABI 仍是后续债务。
+- read/short-read/close/FF awaitable acquisition 失败只写 observation
+  error，保留真实 process error、returncode、totals 与路径，不发布
+  部分 stdout/stderr。描述符关闭失败消费一次 ownership，不重试数字
+  fd；只有异步 close 未提交才用同步 disposal form。shutdown 等待
+  notice/response 与 read scope 排空后才关闭 executor。
+- inline read 和 notice pump topology 都由 Jacquard 生成，checked-in
+  TLA relation 与 emitter 对拍；guard model 分别验证 backend 仍持有
+  request 时不可释放 descriptor/发布 receipt，以及 inline completion
+  不递归进入新 drain。去掉对应约束的 mutant 均必须出现 counterexample；
+  未将这些有限模型当成整个 FF/runtime/file system 的形式化证明。
+- passive exception-disabled fixture 实际读取跨256KiB的 binary stdout/
+  stderr、空 stream 与短读；验证 duplicate CLOEXEC、原 writer offset
+  不变、最终 fd 已关闭；注入 stdout/stderr/partial read、close submission/
+  receipt 故障，耗尽真实 FF pool 并拒绝 backing allocation 验证创建
+  失败的 owning cleanup。原 runtime read fault fixture 改为实际
+  `uv_fs_read` partial + EIO，继续验证 stdout/stderr 故障不改 exit 7。
+- 实际 Engine fixture 用私有 FIFO 放行子进程，暂停一个已经完成
+  backend 的 inline read callback。期间 owner 仍终止该进程、启动
+  独立 exit 9 进程并释放原文件；另253项响应获接纳、147项有界拒绝
+  （已有4个 response credits），在 close 进入 physical join 后才
+  恢复读取。随后旧 running、terminal、release 回执按原顺序恰好通知
+  一次，所有先前复制的 descriptor 即使原文件删除仍可完成读取。
+- 默认 Release 完整 CTest99/99（含新增 guarded TLC），Worker218 passed /
+  2 skipped、Host275 passed / 1 skipped（154.54s）。checked Release 与
+  Debug ASan/UBSan 的 passive/read-fault/Engine 三项均通过；显式 oracle
+  backend/lifecycle24项通过，工作区 component install 的 backend20项
+  通过。compact clang-format 与 diff 检查通过；现有 Portal __module__
+  warnings 保留。未做生产激活或跨平台发布。
+- checked Valgrind passive 与实际 Engine fixture 均0 errors，definite /
+  indirect / possible lost 均0；各200 bytes / 2 blocks still reachable，
+  对应 Lease process-lifetime root registry 与空 hash buckets，未使用
+  suppression，不宣称整个进程退出0 bytes。
+- capture append、size observation、部分平台 OS 边界仍同步，Host
+  materialization、Python 协调/手写 FFI 及共用 Native File authority
+  尚未清账；本批没有完成 Phase 4/5/6。

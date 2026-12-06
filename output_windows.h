@@ -4,6 +4,7 @@
 #include "native/io/output_size.hpp"
 #include "native/io/output_create.hpp"
 #include "native/io/output_release.hpp"
+#include "native/io/inline_sources.hpp"
 #include <utility>
 #include <cstdio>
 #include <memory>
@@ -126,6 +127,11 @@ public:
     const int descriptor = error ? err_read_ : out_read_;
     if(length && descriptor < 0) return {{}, EBADF};
     return ::pal::shell::io::read_output(descriptor, length);
+  }
+  [[nodiscard]] ::pal::shell::io::InlineDuplicate duplicate_reader(bool error) const noexcept {
+    // The single notification pump serializes these readers. Their shared
+    // read position never aliases the independent capture/writer handle.
+    return ::pal::shell::io::duplicate_inline_descriptor(error ? err_read_ : out_read_);
   }
   [[nodiscard]] ::pal::shell::io::OutputWriteReceipt append(std::span<const char> bytes, bool error = false) noexcept {
     return ::pal::shell::io::append_output(error ? err : out, bytes);

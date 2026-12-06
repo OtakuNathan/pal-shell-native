@@ -10,6 +10,7 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <uv.h>
 
 namespace {
 constexpr std::string_view fixture = "inline-fixture";
@@ -23,25 +24,25 @@ std::atomic<unsigned> faults{0};
     }                                                                                                                                                          \
   } while(false)
 }
-extern "C" ssize_t __real_pread(int, void*, size_t, off_t);
-extern "C" ssize_t __wrap_pread(int fd, void* data, size_t size, off_t offset) {
+extern "C" int __real_uv_fs_read(uv_loop_t*, uv_fs_t*, uv_file, const uv_buf_t[], unsigned, std::int64_t, uv_fs_cb);
+extern "C" int __wrap_uv_fs_read(uv_loop_t* loop, uv_fs_t* request, uv_file fd, const uv_buf_t buffers[], unsigned count, std::int64_t offset,
+                                 uv_fs_cb callback) {
   const auto pending = pending_fd.load(std::memory_order_relaxed);
   if(pending >= 0 && fd == pending && offset == 3) {
     pending_fd.store(-1, std::memory_order_relaxed);
     ++faults;
-    errno = EIO;
-    return -1;
+    return UV_EIO;
   }
-  if(faults.load(std::memory_order_relaxed) == 0 && size == fixture.size() && offset == 0) {
+  if(faults.load(std::memory_order_relaxed) == 0 && count == 1 && buffers[0].len == fixture.size() && offset == 0) {
     struct stat status{};
     if(fstat(fd, &status) == 0 && S_ISREG(status.st_mode) && status.st_size == static_cast<off_t>(fixture.size())) {
-      auto count = __real_pread(fd, data, 3, 0);
-      CHECK(count == 3 && std::string_view(static_cast<const char*>(data), 3) == fixture.substr(0, 3));
       pending_fd.store(fd, std::memory_order_relaxed);
-      return count;
+      auto partial = buffers[0];
+      partial.len = 3;
+      return __real_uv_fs_read(loop, request, fd, &partial, 1, offset, callback);
     }
   }
-  return __real_pread(fd, data, size, offset);
+  return __real_uv_fs_read(loop, request, fd, buffers, count, offset, callback);
 }
 
 void run_case(bool stderr_case) {
@@ -69,11 +70,11 @@ void run_case(bool stderr_case) {
   int fd = open((stderr_case ? received.stderr_path : received.stdout_path).c_str(), O_RDONLY | O_CLOEXEC);
   CHECK(fd >= 0);
   char bytes[32]{};
-  CHECK(__real_pread(fd, bytes, fixture.size(), 0) == static_cast<ssize_t>(fixture.size()));
+  CHECK(pread(fd, bytes, fixture.size(), 0) == static_cast<ssize_t>(fixture.size()));
   CHECK(std::string_view(bytes, fixture.size()) == fixture && close(fd) == 0);
   if(stderr_case) {
     fd = open(received.stdout_path.c_str(), O_RDONLY | O_CLOEXEC);
-    CHECK(fd >= 0 && __real_pread(fd, bytes, 6, 0) == 6);
+    CHECK(fd >= 0 && pread(fd, bytes, 6, 0) == 6);
     CHECK(std::string_view(bytes, 6) == "stable" && close(fd) == 0);
   }
   engine.close();
