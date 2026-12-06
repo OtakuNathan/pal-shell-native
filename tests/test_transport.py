@@ -88,6 +88,38 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.client=await self.connect()
         self.assertEqual((await self.client.request('metadata'))['runtime_epoch'],epoch)
 
+    async def test_connection_close_survives_cancelled_caller_and_shared_drain(self):
+        from unittest.mock import patch
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.client.channel.close
+        calls = []
+        async def blocked():
+            calls.append(True)
+            entered.set()
+            await release.wait()
+            await original()
+        pending = asyncio.create_task(self.client.request('events', {'after': 0, 'wait_ms': 300000}))
+        await asyncio.sleep(.02)
+        with patch.object(self.client.channel, 'close', blocked):
+            first = asyncio.create_task(self.client.close())
+            await entered.wait()
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            second = asyncio.create_task(self.client.close())
+            try:
+                await asyncio.sleep(0)
+                self.assertFalse(second.done())
+                self.assertTrue(self.client.closed)
+            finally:
+                release.set()
+                await second
+        self.assertEqual(len(calls), 1)
+        with self.assertRaises(RemoteError):
+            await pending
+        self.assertEqual(self.client.pending, {})
+        self.assertIsNone(self.client.channel)
+
     async def test_multiple_connections_share_executor(self):
         second=await self.connect()
         try:

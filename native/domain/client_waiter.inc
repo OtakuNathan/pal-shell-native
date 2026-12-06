@@ -1,0 +1,12 @@
+BEGIN_MACHINE(ShellClientWaiter)
+ STATE(Awaiting)
+ STATE(Completed)
+ STATE(Retired)
+ EVENT(Complete)
+ EVENT(Retire)
+ INIT(Awaiting)
+ TERMINAL(Retired)
+ ON(Awaiting, Complete, Completed)
+ ON(Awaiting, Retire, Retired)
+ ON(Completed, Retire, Retired)
+END_MACHINE

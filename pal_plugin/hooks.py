@@ -68,6 +68,7 @@ try:
     from pal_shell_worker import PROTOCOL_VERSION
     from pal_shell_worker.files import FILE_PROTOCOL_VERSION
     if (PROTOCOL_VERSION != 3 or FILE_PROTOCOL_VERSION != 1 or not callable(_pal_shell_rpc.channel_request)
+            or getattr(_pal_shell_rpc, "CLIENT_REQUEST_VERSION", 0) != 1
             or (dependency is not None and not Path(_pal_shell_rpc.__file__).resolve().is_relative_to(dependency))):
         raise RuntimeError('wrong bundled Hub dependencies')
 finally:

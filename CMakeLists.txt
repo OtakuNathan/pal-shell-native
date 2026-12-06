@@ -101,6 +101,7 @@ target_include_directories(_pal_shell_host PRIVATE . "${portal_SOURCE_DIR}")
 set_target_properties(_pal_shell_host PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 install(TARGETS _pal_shell_host LIBRARY DESTINATION . COMPONENT native)
 Python3_add_library(_pal_shell_rpc MODULE WITH_SOABI rpc_module.cpp)
+target_link_libraries(_pal_shell_rpc PRIVATE pal-shell-worker-state)
 target_include_directories(_pal_shell_rpc PRIVATE . "${ff_SOURCE_DIR}" "${portal_SOURCE_DIR}")
 target_link_libraries(_pal_shell_rpc PRIVATE uv_a Threads::Threads ${CMAKE_DL_LIBS})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -142,6 +143,15 @@ install(TARGETS pal-shell-privileged RUNTIME DESTINATION libexec COMPONENT nativ
 endif()
 
 if(BUILD_TESTING)
+  add_executable(shell_client_waiter_emit "${jacquard_SOURCE_DIR}/tools/emit_tla.cpp")
+  target_compile_definitions(shell_client_waiter_emit PRIVATE SM_DEF="native/domain/client_waiter.inc")
+  target_link_libraries(shell_client_waiter_emit PRIVATE pal-shell-worker-state)
+  add_executable(shell_client_requests_test tests/client_requests.cpp)
+  target_link_libraries(shell_client_requests_test PRIVATE pal-shell-worker-state)
+  if(NOT MSVC)
+    target_compile_options(shell_client_requests_test PRIVATE -fno-exceptions)
+  endif()
+  add_test(NAME shell_client_requests COMMAND shell_client_requests_test)
   add_executable(shell_slot_permit_emit "${jacquard_SOURCE_DIR}/tools/emit_tla.cpp")
   target_compile_definitions(shell_slot_permit_emit PRIVATE SM_DEF="native/domain/slot_permit.inc")
   target_link_libraries(shell_slot_permit_emit PRIVATE pal-shell-worker-state)
@@ -572,6 +582,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_session_clock_relation.py"
       "$<TARGET_FILE:shell_session_clock_emit>" "${CMAKE_CURRENT_SOURCE_DIR}/spec/session")
     if(PAL_SHELL_TLA_JAR)
+      add_test(NAME shell_client_waiter_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_client_waiter_emit>" "${PAL_SHELL_TLA_JAR}" ShellClientWaiter OnlyCurrent)
+      set_tests_properties(shell_client_waiter_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_slot_permit_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_slot_permit_emit>" "${PAL_SHELL_TLA_JAR}" ShellSlotPermit OnlyCurrent)

@@ -15,6 +15,9 @@ from .protocol import RemoteError, auth_message, decode, encode
 class Connection:
     def __init__(self, path, *, client_id, private_key, worker_id, epoch=None, executor=None):
         from .transport import Executor
+        if getattr(wire, 'CLIENT_REQUEST_VERSION', None) != 1:
+            raise RemoteError('native_incompatible', 'Install matching native RPC client owner')
+        self._requests = wire.ClientRequests()
         self.path = str(path)
         self.client_id, self.key, self.worker_id = client_id, private_key, worker_id
         self.epoch = epoch
@@ -22,10 +25,19 @@ class Connection:
         self.owns_executor = executor is None
         self.channel = None
         self.socket = None
-        self.reader = None
-        self.closed = False
-        self.pending = {}
-        self.sequence = 0
+        self._close_task = None
+
+    @property
+    def closed(self):
+        return self._requests.closed
+
+    @property
+    def pending(self):
+        return self._requests.pending()
+
+    @property
+    def sequence(self):
+        return self._requests.sequence
 
     async def connect(self):
         from .transport import Channel
@@ -38,7 +50,8 @@ class Connection:
             await asyncio.wait_for(asyncio.get_running_loop().sock_connect(sock, self.path), 5)
             self.channel = Channel(self.executor, sock)
             self.channel.on_response = self._response
-            self.reader = asyncio.create_task(self._receive())
+            self.channel.on_frame = self._frame
+            self.channel.on_closed = self._lost
             hello = await self._exchange('hello', {}, 5000, legacy=True)
             if hello.get('protocol_version') != PROTOCOL_VERSION:
                 raise RemoteError('protocol_mismatch', 'Install matching protocol-v3 worker and client')
@@ -55,81 +68,77 @@ class Connection:
         return self
 
     def _response(self, identifier, frame, error):
-        future = self.pending.get(identifier)
-        if future is None or future.done():
+        if self._requests.classify(identifier) != 0:
             return
         if error:
             effect = 'not_started' if 'before send' in error else 'unknown'
-            future.set_exception(RemoteError('transport_timeout' if 'timed out' in error else 'transport_lost', error, effect=effect))
+            self._requests.settle(identifier, RemoteError('transport_timeout' if 'timed out' in error else 'transport_lost', error, effect=effect), True)
             return
         try:
-            future.set_result(decode(wire.response_payload(frame)))
+            self._requests.settle(identifier, decode(wire.response_payload(frame)))
         except (RuntimeError, ValueError) as exc:
-            future.set_exception(RemoteError('invalid_response', str(exc), effect='unknown'))
+            self._requests.settle(identifier, RemoteError('invalid_response', str(exc), effect='unknown'), True)
 
-    async def _receive(self):
-        failure = RemoteError('transport_lost', 'RPC connection closed before confirmation', effect='unknown')
+    def _frame(self, envelope):
+        from .transport import Channel
         try:
-            while True:
-                identifier, frame = await self.channel.receive()
-                future = self.pending.get(identifier)
-                if future is None:  # Timed-out/cancelled response, never reassign it.
-                    if identifier > self.sequence:
-                        raise RemoteError('invalid_response', 'Unexpected RPC request ID', effect='unknown')
-                    continue
-                if future.done():
-                    raise RemoteError('invalid_response', 'Duplicate RPC response', effect='unknown')
-                future.set_result(decode(wire.response_payload(frame)))
+            identifier, frame = Channel.parse_frame(envelope)
+            state = self._requests.classify(identifier)
+            if state == 2:  # Expired requests never receive another request's response.
+                return
+            if state == 3:
+                raise RemoteError('invalid_response', 'Unexpected RPC request ID', effect='unknown')
+            if state == 1:
+                raise RemoteError('invalid_response', 'Duplicate RPC response', effect='unknown')
+            self._requests.settle(identifier, decode(wire.response_payload(frame)))
         except RemoteError as exc:
-            failure = exc
+            self._requests.fail_all(exc)
         except (RuntimeError, ValueError) as exc:
-            failure = RemoteError('invalid_response', str(exc), effect='unknown')
-        finally:
-            self.closed = True
-            for future in tuple(self.pending.values()):
-                if not future.done():
-                    future.set_exception(failure)
+            self._requests.fail_all(RemoteError('invalid_response', str(exc), effect='unknown'))
+
+    def _lost(self, error):
+        self._requests.fail_all(RemoteError('transport_lost', error or 'RPC connection closed before confirmation', effect='unknown'))
 
     async def _exchange(self, method, params, timeout, *, legacy=False):
-        if self.closed or self.channel is None or self.channel.closed:
+        channel = self.channel
+        if self.closed or channel is None or channel.closed:
             raise RemoteError('backend_unavailable', 'RPC connection is closed')
-        if len(self.pending) >= 32:
-            raise RemoteError('transport_capacity', 'RPC in-flight request limit reached')
-        self.sequence += 1
-        identifier = 0 if legacy else self.sequence
-        future = asyncio.get_running_loop().create_future()
-        self.pending[identifier] = future
         try:
-            self.channel.request(identifier, wire.pack(encode({'method': method, 'params': params})), timeout)
+            identifier, generation, future = self._requests.begin(asyncio.get_running_loop(), legacy)
+        except RuntimeError as exc:
+            raise RemoteError('transport_capacity', str(exc)) from exc
+        try:
+            channel.request(identifier, wire.pack(encode({'method': method, 'params': params})), timeout)
             try:
                 response = await future
             except asyncio.CancelledError:
-                self.channel.cancel(identifier)
+                channel.cancel(identifier)
                 raise
             if not response.get('ok'):
                 error = response['error']
                 raise RemoteError(error['code'], error['message'], effect=error.get('effect', 'unknown'), operation_id=error.get('operation_id', ''))
             return response['result']
         finally:
-            self.pending.pop(identifier, None)
-            if not future.done():
-                future.cancel()
+            self._requests.finish(identifier, generation)
 
     async def request(self, method, params=None, *, timeout_ms=35000):
         return await self._exchange(method, {**(params or {}), 'runtime_epoch': self.epoch}, timeout_ms)
 
-    async def close(self):
-        self.closed = True
+    async def _finish_close(self):
         if self.channel:
             await self.channel.close()
             self.channel = None
         elif self.socket:
             self.socket.close()
-        if self.reader:
-            await asyncio.gather(self.reader, return_exceptions=True)
-            self.reader = None
+        self._lost('RPC connection closed before confirmation')
         if self.owns_executor:
             await self.executor.close()
+
+    async def close(self):
+        self._requests.retire()
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._finish_close())
+        await asyncio.shield(self._close_task)
 
 
 def load_private_key(path):

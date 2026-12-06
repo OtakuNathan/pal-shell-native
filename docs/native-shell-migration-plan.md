@@ -1,6 +1,6 @@
 # Shell Native 第二阶段：Native 微内核迁移计划
 
-状态：Phase 0 的依赖升级与 Phase 1 第一项 SessionClock 已在独立 development worktree 验证，实验 Engine 已接入生成 clock；完整 Phase 1–7 未完成。基线 Shell Native 0.9.1 commit 466dda61；已与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
+状态：独立 development worktree 已完成多批 Engine、Worker journal/output、Host route/gate、Slot admission 和 native RPC lifetime 迁移，最新证据见文末施工记录。Phase 4/5 仍有 Python ownership，Phase 6 的单一 Native File authority 尚未完成；完整 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，当时与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
 
 ## 1. 现状盘点
 
@@ -1646,3 +1646,52 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
 - 连接建立/重连 lock、FdLease、Connection 的 pending Future/reader 和
   Slot teardown 仍有 Python ownership。此增量未完成整个 Phase 4；也
   不将其视为 Phase 5 delivery 或 Phase 6 Native File authority 的完成。
+
+### Native Connection waiter ownership and response dispatch
+
+- 实际 Connection 的 pending Future dict、request sequence 与 closed 权威
+  迁入 native/service/ClientRequests；每个 record 独占一个 owning Python
+  Future 引用，32项容量计入已完成但尚未退出 exchange scope 的请求。
+  普通 wire ID 单调且溢出拒绝；legacy ID 0 另带不复用 generation，
+  旧 finally 只能 finish 原 generation，不能移除下一轮 hello/auth waiter。
+- Jacquard ClientWaiter 明确 Awaiting/Completed/Retired；native owner 检查
+  once-only completion、cancelled/done Future、expired/unexpected ID，
+  close 用固定32项 identity snapshot 结算未完成 Future，重复通知保留
+  已确认结果/异常。finish 先摘除 record，再调用 Python cancel，避免
+  cleanup 回调重入仍可操作旧身份。纯 owner 用 typed admission，ABI
+  保留 Python/C++ allocation exception 翻译，不宣称整个 RPC 无异常。
+- _pal_shell_rpc.ClientRequests 为 GC-aware heap type，tp_traverse 访问
+  Future/type，tp_clear 先摘除 owner 指针再释放引用；Future callback
+  捕获 owner 的环可被收集。正常业务变更校验 CPython thread-state ID
+  归属，其他线程不能 settle/finish/retire/fail_all；GC 引用遍历/释放
+  是解释器生命周期边界，不把 GIL 当成业务 lane 授权。
+- 移除 Connection 独立 reader Task。Channel 在原 asyncio owner loop
+  分发 raw frame/closed/native response 通知；Future 表/序列不再放回
+  Python。Worker/askpass 的 queue receive adapter 保持原接口，协议版本、
+  nonce/Ed25519 验证、MsgPack、RemoteError 翻译仍在现有可信边界。
+  pending/sequence 只提供兼容观测视图，不可修改 native 权威。
+- Connection close 与既有 Channel/Executor 一样共用 shielded drain；
+  caller 取消不取消真实关闭。exchange 保留对应 Channel 局部引用，
+  close 清空 Connection.channel 后的 cancel 不访问 None。ABI capability
+  CLIENT_REQUEST_VERSION=1 加入 package hooks、Hub startup 和 client。
+- native -fno-exceptions fixture 覆盖32项边界、completed 占位、legacy
+  generation、重复/stale finish、exact uint64 exhaustion、close 和清空。
+  Python 验证 Future cycle GC、heap-type refcount、跨线程拒绝、重复/
+  异常/expired frame、native callback 一次性结算、shared close/cancel。
+  冻结 df6d491 Connection 为独立 oracle，七类正常/取消/timeout/capacity/
+  duplicate/unexpected/disconnect 调度逐点比较结果、错误/effect、pending
+  IDs、sequence、close 和 send/cancel log，最终轨迹一致。
+- ShellClientWaiter generated relation drift、TypeOK/NoStuck、generation
+  guard 正例及移除 guard 的 mutant counterexample 通过。该有限模型
+  证明 topology/identity guard；CPython GC 和真实 wire 行为另由测试
+  验证，不把模型扩展成完整跨进程交付或关闭证明。
+- modern/legacy Release 构建通过；完整 modern CTest 81/81 通过，
+  最后 ABI thread-affinity 增量后 owner/model 专项再次通过。最终
+  Worker 全集206 passed / 2 skipped，Host 全集274 passed / 1 skipped
+  （155.72s）；工作区 prefix 安装后 owner/transport 26 passed / 1 skipped。
+  native owner Valgrind 0 errors，73 allocations 全释放、退出0 bytes；
+  这条证据针对纯 native fixture，不是整个 CPython/Worker 进程的内存
+  退出声明。Portal __module__ warnings 仍存在；未做生产安装或激活。
+- Channel/Loop shared lifetime、Slot connection/reconnect/FdLease、Host
+  receipt/observation orchestration 仍有后续工作；Phase 6 的单一 Native
+  File authority 也未完成。本批只收口实际 client waiter ownership。

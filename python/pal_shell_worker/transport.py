@@ -30,6 +30,8 @@ class Channel:
         self.error = ''
         self._close_task = None
         self.on_response = None
+        self.on_frame = None
+        self.on_closed = None
         self.accepted = accepted
         self.stopped = self.loop.create_future()
         self.native = wire.channel_open(executor.native, sock.fileno(), self._event, accepted is not None)
@@ -52,11 +54,15 @@ class Channel:
                 self.stopped.set_result(None)
             if not self.frames.full():
                 self.frames.put_nowait(None)
+            if self.on_closed:
+                self.on_closed(error)
         elif kind == 'response':
             if self.on_response:
                 self.on_response(struct.unpack('!Q', data[:8])[0], data[8:], error)
         elif not self.closed:
-            if self.frames.full():
+            if self.on_frame:
+                self.on_frame(data)
+            elif self.frames.full():
                 wire.channel_close(self.native)
             else:
                 self.frames.put_nowait(data)
@@ -90,6 +96,10 @@ class Channel:
         frame = await self.frames.get()
         if frame is None:
             raise RemoteError('transport_lost', self.error, effect='unknown')
+        return self.parse_frame(frame)
+
+    @staticmethod
+    def parse_frame(frame):
         # Only hello/authentication and the Mac askpass one-shot use legacy frames.
         if frame[:4] in (b'DRPC', b'DRPR'):
             return 0, frame

@@ -20,6 +20,7 @@
 #include <stdexcept>
 
 #include "rpc_transport.h"
+#include "native/bindings/client_requests.hpp"
 
 namespace {
 namespace ff = flux_foundry;
@@ -230,4 +231,8 @@ PyMethodDef methods[] = {
 };
 PyModuleDef definition = {PyModuleDef_HEAD_INIT, "_pal_shell_rpc", "Portal shell RPC and FF/libuv exchange", -1, methods};
 }
-PyMODINIT_FUNC PyInit__pal_shell_rpc() { return PyModule_Create(&definition); }
+PyMODINIT_FUNC PyInit__pal_shell_rpc() {
+    auto* module = PyModule_Create(&definition);
+    if(module && shell_client::register_type(module)) { Py_DECREF(module); return nullptr; }
+    return module;
+}
