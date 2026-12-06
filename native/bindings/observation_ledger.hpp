@@ -6,10 +6,12 @@
 namespace portal::pal_shell {
 class ObservationLedger;
 using ObservationInput = ::pal::shell::domain::ObservationSnapshotInput;
+using SessionPatch = ::pal::shell::service::SessionPatch;
+using SessionRead = ::pal::shell::service::ObservationLedger::PolicyRead;
 struct ObservationReply : ::pal::shell::service::ObservationLedger::Reply {
   using Core = ::pal::shell::service::ObservationLedger;
   ObservationLedger* publication = nullptr; // Mandatory Portal route, pinned by its receiver for this synchronous conversion only.
-  enum class Compensation { event, claim, capture };
+  enum class Compensation { event, claim, capture, session };
   Compensation compensation = Compensation::event;
   ObservationReply(Core::Reply value) : Core::Reply(value) {}
   ObservationReply(Core::Code code) : Core::Reply{code} {}
@@ -34,6 +36,37 @@ public:
   // Python callback or loan escapes a turn; the GIL is not its owner authority.
   explicit ObservationLedger(bool) {}
   ObservationLedger(ObservationLedger const&) = delete;
+  ObservationReply session_prepare(std::string key, SessionPatch patch) {
+    auto reply = write([&](Core& core) { return core.session_prepare(std::move(key), std::move(patch)); });
+    if(reply.code == Core::Code::ok) {
+      reply.publication = this;
+      reply.compensation = ObservationReply::Compensation::session;
+    }
+    return reply;
+  }
+  int session_publish(std::uint64_t stamp) {
+    return static_cast<int>(write([=](Core& core) { return core.session_publish(stamp); }).code);
+  }
+  int session_discard(std::uint64_t stamp) {
+    return static_cast<int>(write([=](Core& core) { return core.session_discard(stamp); }).code);
+  }
+  int session_update(std::uint64_t stamp, SessionPatch patch) {
+    return static_cast<int>(write([&](Core& core) { return core.session_update(stamp, std::move(patch)); }).code);
+  }
+  int session_erase(std::uint64_t stamp) {
+    return static_cast<int>(write([=](Core& core) { return core.session_erase(stamp); }).code);
+  }
+  int session_unset(std::uint64_t stamp, std::string name) {
+    return static_cast<int>(write([&](Core& core) { return core.session_unset(stamp, name); }).code);
+  }
+  ObservationReply session_work(bool filtered, std::uint64_t target) const {
+    return read([=](Core const& core) { return core.session_work(filtered, target); });
+  }
+  SessionRead session_get(std::uint64_t stamp, std::string name) const {
+    if(std::this_thread::get_id() != thread_) return {{Core::Code::wrong_owner}, {}};
+    auto reader = writer_.borrow_ro();
+    return reader.read([&](Core const& core) { return core.session_get(stamp, name); });
+  }
   ObservationReply capture(std::string session, ObservationInput input) {
     auto result = write([&](Core& core) { return core.capture(std::move(session), std::move(input)); });
     if(result.code == Core::Code::ok) {
@@ -51,9 +84,13 @@ public:
   int matches_snapshot(std::string session, ObservationInput input) const {
     return static_cast<int>(read([&](Core const& core) { return core.matches_snapshot(session, std::move(input)); }).code);
   }
-  ObservationReply offer(std::string session, std::string key, std::string identity, std::uint64_t event, std::uint64_t revision, std::uint64_t out,
-                         std::uint64_t err) {
-    auto result = write([&](Core& core) { return core.offer(std::move(session), std::move(key), std::move(identity), event, revision, out, err); });
+  ObservationReply offer(std::string session, std::string key, std::string identity, std::uint64_t revision, ObservationInput input) {
+    auto result = write([&](Core& core) {
+      auto projection = ::pal::shell::domain::observation_projection(input);
+      if(!projection) return Core::Reply{Core::Code::invalid};
+      return core.offer(std::move(session), std::move(key), std::move(identity), input.order.sequence.value(), revision, input.order.bytes.stdout_bytes.value(),
+                        input.order.bytes.stderr_bytes.value(), input.order.watch.value(), input.order.terminal);
+    });
     if(result.code == Core::Code::ok && result.generation) result.publication = this;
     return result;
   }

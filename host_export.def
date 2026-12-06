@@ -1,5 +1,29 @@
 BEGIN_CLASS(pal_shell, ObservationLedger)
     DECL_CONSTRUCTOR(bool)
+    BEGIN_MEMBER_CALLABLE_GROUP(session_prepare)
+        DECL_MEMBER_FUNCTION(pal_shell::ObservationReply, std::string, pal_shell::SessionPatch)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(session_publish)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(session_discard)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(session_update)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t, pal_shell::SessionPatch)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(session_get)
+        DECL_MEMBER_FUNCTION(pal_shell::SessionRead, pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(session_erase)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(session_unset)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(session_work)
+        DECL_MEMBER_FUNCTION(pal_shell::ObservationReply, bool, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(capture)
         DECL_MEMBER_FUNCTION(pal_shell::ObservationReply, std::string, pal_shell::ObservationInput)
     END_MEMBER_CALLABLE_GROUP
@@ -13,7 +37,7 @@ BEGIN_CLASS(pal_shell, ObservationLedger)
         DECL_MEMBER_FUNCTION(int, std::string, pal_shell::ObservationInput)
     END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(offer)
-        DECL_MEMBER_FUNCTION(pal_shell::ObservationReply, std::string, std::string, std::string, pal_shell::id_t, pal_shell::id_t, pal_shell::id_t, pal_shell::id_t)
+        DECL_MEMBER_FUNCTION(pal_shell::ObservationReply, std::string, std::string, std::string, pal_shell::id_t, pal_shell::ObservationInput)
     END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(prepared)
         DECL_MEMBER_FUNCTION(int, pal_shell::id_t)

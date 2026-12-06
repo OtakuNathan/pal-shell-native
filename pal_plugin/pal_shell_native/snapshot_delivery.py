@@ -94,12 +94,13 @@ def _preview(ref, spans, allowance):
 
 
 async def materialize_delivery(owner, event, *, runtime, turn_id, call_id, budget, offsets=None):
+    # Capture owning byte cursors before I/O can retire the live session handle.
+    offsets = dict(offsets or {})
     limit = runtime._resolve_char_limit(budget) if runtime is not None and budget is not None else None
     total = sum(event.get(s + "_total", 0) for s in _STREAMS)
     if limit is None or total <= limit:
         return await owner.shell.materialize(event)
     paths = await owner.shell.materialize(event, load_output=False)
-    offsets = dict(offsets or {})
     if any(paths.get(s + "_total") and not paths.get(s + "_path") and s + "_bytes" not in paths for s in _STREAMS):
         paths = await owner.shell.materialize(event)
     # UTF-8 uses at most four bytes per character. Decode only a bounded interval

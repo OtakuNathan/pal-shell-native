@@ -1,6 +1,7 @@
 #pragma once
 #include "native/domain/observation_delivery.hpp"
 #include "native/domain/observation_snapshot.hpp"
+#include "native/service/session_policy.hpp"
 #include <array>
 #include <algorithm>
 #include <memory>
@@ -20,6 +21,8 @@ public:
     Id value = 0, generation = 0;
   };
   static constexpr std::size_t capacity = 4096;
+  using Policies = SessionPolicies<Reply, Code, capacity>;
+  using PolicyRead = typename Policies::Read;
 
 private:
   struct Coverage {
@@ -33,6 +36,8 @@ private:
     domain::ObservationCapture capture;
     domain::ObservationDelivery delivery;
     std::optional<domain::ObservationClaim> claim;
+    Id observed_watch = 0;
+    bool observed_terminal = false;
     Node(Id number, std::size_t scope, std::string key, domain::ObservationCapture facts) noexcept
         : id(number), coverage(scope), identity(std::move(key)), capture(facts), delivery(facts) {}
   };
@@ -54,6 +59,7 @@ private:
   std::array<std::unique_ptr<Coverage>, capacity> coverage_{};
   std::array<std::unique_ptr<Node>, capacity> nodes_{};
   std::array<std::unique_ptr<SnapshotOwner>, capacity> snapshots_{};
+  Policies policies_;
   Id next_ = 1;
   bool closed_ = false;
   Node* find(Id id) noexcept {
@@ -88,6 +94,20 @@ private:
 public:
   ObservationLedger() = default;
   ObservationLedger(ObservationLedger const&) = delete;
+  Reply session_prepare(std::string key, SessionPatch patch) noexcept {
+    if(closed_) return {Code::closed};
+    if(!next_) return {Code::exhausted};
+    auto reply = policies_.prepare(std::move(key), std::move(patch), next_);
+    if(reply.code == Code::ok) ++next_;
+    return reply;
+  }
+  Reply session_publish(Id stamp) noexcept { return closed_ ? Reply{Code::closed} : policies_.publish(stamp); }
+  Reply session_discard(Id stamp) noexcept { return closed_ ? Reply{Code::closed} : policies_.discard(stamp); }
+  PolicyRead session_get(Id stamp, std::string_view field) const noexcept { return closed_ ? PolicyRead{{Code::closed}, {}} : policies_.get(stamp, field); }
+  Reply session_update(Id stamp, SessionPatch patch) noexcept { return closed_ ? Reply{Code::closed} : policies_.update(stamp, std::move(patch)); }
+  Reply session_erase(Id stamp) noexcept { return closed_ ? Reply{Code::closed} : policies_.erase(stamp); }
+  Reply session_unset(Id stamp, std::string_view field) noexcept { return closed_ ? Reply{Code::closed} : policies_.unset(stamp, field); }
+  Reply session_work(bool filtered, Id target) const noexcept { return closed_ ? Reply{Code::closed} : policies_.work(filtered, target); }
   Reply capture(std::string session, domain::ObservationSnapshotInput input) noexcept {
     if(closed_) return {Code::closed};
     if(!valid(session)) return {Code::invalid};
@@ -157,7 +177,7 @@ public:
       if(owner && owner->session == session && owner->current) return {owner->current->projection == *projection ? Code::ok : Code::refused};
     return {Code::missing};
   }
-  Reply offer(std::string session, std::string key, std::string identity, Id event, Id revision, Id out, Id err) noexcept {
+  Reply offer(std::string session, std::string key, std::string identity, Id event, Id revision, Id out, Id err, Id watch = 0, bool terminal = false) noexcept {
     if(closed_) return {Code::closed};
     if(!valid(identity) || !revision) return {Code::invalid};
     auto entry = scope(std::move(session), std::move(key));
@@ -190,6 +210,8 @@ public:
     if(!next_) return {Code::exhausted};
     auto node = std::unique_ptr<Node>(new(std::nothrow) Node(next_, entry.value, std::move(identity), capture));
     if(!node) return {Code::full};
+    node->observed_watch = watch;
+    node->observed_terminal = terminal;
     const auto id = next_++;
     nodes_[empty] = std::move(node);
     rollback.created = nullptr;
@@ -209,6 +231,7 @@ public:
     if(!node) return {Code::missing};
     auto state = node->delivery.state();
     auto const& scope = *coverage_[node->coverage];
+    if(!policies_.allows(scope.session, node->observed_watch, node->observed_terminal)) return {Code::refused};
     if(scope.frontier && *scope.frontier >= node->capture.event.value()) return {Code::covered};
     if(state != State::Pending && state != State::Prepared && !(claimed && state == State::Claimed)) return {Code::refused};
     if(ready && state == State::Pending) return {Code::refused};
@@ -308,6 +331,7 @@ public:
     for(auto& node : nodes_) node.reset();
     for(auto& scope : coverage_) scope.reset();
     for(auto& owner : snapshots_) owner.reset();
+    policies_.clear();
     return {};
   }
 };

@@ -2827,3 +2827,46 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   canonicalization, Windows async notification, real-process performance/memory
   attribution and final combined acceptance. No full suite, activation, push or
   release was performed; Phase 4/5/6 remain open.
+
+### Native session policy and delivered byte cursors
+
+- The resident observation Lease owner now retains committed/transient/watch
+  policy, watch generation, latest status, terminal delivery, output failure,
+  target and independent stdout/stderr delivered cursors. Actual native claim
+  admission checks this policy, including stale watch and terminal/terminating
+  status. Session work and completion-blocker queries use native records.
+  Lower watch generations and terminal regressions cannot partly update a
+  record; delivered cursors merge monotonically in C++.
+- `SessionContexts` preserves the host's mapping interface while storing only
+  owning host payloads and stamped native handles for these policy fields.
+  The schema comes from the C++ Portal module, now requiring
+  `OBSERVATION_LEDGER_VERSION=3`. Replacement installs the host DTO before
+  publishing the native candidate; failed host/Portal publication discards
+  that exact candidate and preserves the previous record. Retired handles
+  cannot read or update replacement sessions. Snapshot materialization copies
+  owning byte cursors before awaiting I/O, so session retirement cannot leave
+  an asynchronous read using a live policy view.
+- `session-policy-final-focused.log`: 16 selected host cases pass, covering
+  policy views/publication, Portal, production claim/unwatch/nonblocking release,
+  remote transient delivery and Bunshin controls. `session-policy-owner-focused.log`:
+  28 observation-owner cases pass. `session-policy-lifetime-focused.log`: two
+  focused checks pass for retirement during materialization and foreign-thread
+  access to the new Portal methods. Existing builtin-type deprecation warnings
+  remain. An initial test collection failed because `tests/pal_host_support`
+  was missing from PYTHONPATH; the corrected selected run passed.
+- Three focused CTests pass (`session-policy-final-cpp.log`): the native
+  exception-disabled driver, real Portal publication-failure fixture and
+  session-policy guarded TLC check. The C++ driver exercises 128 concrete claim
+  policy combinations. The new guard model EXTENDS Jacquard-generated
+  `ShellObservationDelivery`; safe and bypass-policy mutant checks pass their
+  expected outcomes. Its boolean `current` abstraction does not prove arbitrary
+  counter/status values or runtime scheduling. ASan/UBSan pass; unsuppressed
+  native Memcheck reports zero errors and zero remaining blocks, with 12,704
+  allocations/frees (`session-policy-valgrind.log`). This is not whole-process
+  memory acceptance.
+- These remain bounded synchronous host-thread metadata turns under the real
+  Lease owner. FF scheduling of refresh/prepare/ACK/waiters, pending-output and
+  host-resource ownership, remaining router/transport coordination, caller-side
+  file path canonicalization, Windows notification and final paired acceptance
+  remain open. The explicit role reference profile remains separate. No full
+  suite, activation, push or release was performed; Phase 4/5/6 are incomplete.

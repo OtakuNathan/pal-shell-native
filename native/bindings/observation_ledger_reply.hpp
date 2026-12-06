@@ -11,6 +11,7 @@ template <> struct py_backend::converter<pal_shell::ObservationReply> {
     if(!result && value.publication) {
       if(value.compensation == pal_shell::ObservationReply::Compensation::claim) (void)value.publication->release(value.value, value.generation);
       else if(value.compensation == pal_shell::ObservationReply::Compensation::capture) (void)value.publication->discard_capture(value.value);
+      else if(value.compensation == pal_shell::ObservationReply::Compensation::session) (void)value.publication->session_discard(value.value);
       else (void)value.publication->retire(value.value);
     }
     return result;

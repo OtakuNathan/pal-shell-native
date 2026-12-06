@@ -1024,6 +1024,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_observation_capture_emit>" "${PAL_SHELL_TLA_JAR}" ShellObservationCapture NativeRequiresDTO)
       set_tests_properties(shell_observation_capture_tlc PROPERTIES TIMEOUT 120)
+      add_test(NAME shell_session_policy_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_observation_delivery_emit>" "${PAL_SHELL_TLA_JAR}" ShellObservationDelivery ClaimRequiresPolicy ShellSessionPolicyGuards)
+      set_tests_properties(shell_session_policy_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_session_result_gate_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_session_result_gate_emit>" "${PAL_SHELL_TLA_JAR}" ShellSessionResultGate OnlyJoinedFacts)

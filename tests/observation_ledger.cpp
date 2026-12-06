@@ -77,9 +77,57 @@ static void snapshots() {
   CHECK(owner->close().code == Code::ok);
   CHECK(owner->publish_capture(recovered.value).code == Code::closed);
 }
+static void policy_matrix() {
+  namespace s = pal::shell::service;
+  auto owner = std::make_unique<Ledger>();
+  std::uint64_t sequence = 0;
+  for(unsigned flags = 0; flags < 32; ++flags)
+    for(bool retained_terminal : {false, true})
+      for(bool observed_terminal : {false, true}) {
+        s::SessionPatch input;
+        auto flag = [&](s::SessionField field, bool value) {
+          auto i = static_cast<std::size_t>(field);
+          input.present[i] = true;
+          input.values[i] = s::SessionValue::flag(value);
+        };
+        flag(s::SessionField::committed, flags & 1);
+        flag(s::SessionField::transient, flags & 2);
+        flag(s::SessionField::watching, flags & 4);
+        flag(s::SessionField::output_failure, flags & 8);
+        auto watch = static_cast<std::size_t>(s::SessionField::watch);
+        input.present[watch] = true;
+        input.values[watch].kind = s::SessionValue::Kind::number;
+        input.values[watch].number = bool(flags & 16);
+        auto status = static_cast<std::size_t>(s::SessionField::status);
+        input.present[status] = true;
+        input.values[status].kind = s::SessionValue::Kind::text;
+        std::string_view state = retained_terminal ? "exited" : "running";
+        input.values[status].size = state.size();
+        std::memcpy(input.values[status].text.data(), state.data(), state.size());
+        auto prepared = owner->session_prepare("7", input);
+        CHECK(prepared.code == Code::ok && owner->session_publish(prepared.value).code == Code::ok);
+        ++sequence;
+        auto offered = owner->offer("7", "epoch:7", std::to_string(sequence), sequence, 1, 4, 0, 0, observed_terminal);
+        CHECK(offered.code == Code::ok && owner->prepared(offered.value).code == Code::ok);
+        bool expected = (flags & 1) && !(flags & 2) && (flags & 4) && !(flags & 8) && !(flags & 16) && (!retained_terminal || observed_terminal);
+        auto claim = owner->claim(offered.value);
+        CHECK((claim.code == Code::ok) == expected);
+        CHECK(owner->retire(offered.value).code == Code::ok);
+      }
+  CHECK(owner->close().code == Code::ok);
+}
 int main() {
+  policy_matrix();
   snapshots();
   auto ledger = std::make_unique<Ledger>();
+  pal::shell::service::SessionPatch policy;
+  policy.present[static_cast<std::size_t>(pal::shell::service::SessionField::committed)] = true;
+  policy.values[static_cast<std::size_t>(pal::shell::service::SessionField::committed)] = pal::shell::service::SessionValue::flag(true);
+  for(auto key : {"7", "8"}) {
+    auto session = ledger->session_prepare(key, policy);
+    CHECK(session.code == Code::ok);
+    CHECK(ledger->session_publish(session.value).code == Code::ok);
+  }
   auto one = ledger->offer("7", "epoch:7", "one", 0, 1, 4, 0);
   CHECK(one.code == Code::ok);
   CHECK(ledger->offer("7", "epoch:7", "one", 0, 8, 4, 0).value == one.value);

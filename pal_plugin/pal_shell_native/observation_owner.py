@@ -109,12 +109,12 @@ class ObservationOwner:
     def eligible(self, sid, *, ready=False, claimed=False):
         event = self.pending.get(sid)
         session = self.owner.sessions.get(sid)
-        if event is None or session is None or session.get('transient') or not session.get('committed'):
-            return False
-        if not observation_is_current(event.result, session) or sid in self.failures:
+        if event is None or session is None:
             return False
         if self.ledger is not None:
             return self.ledger.eligible(event, ready=ready, claimed=claimed)
+        if session.get('transient') or not session.get('committed') or not observation_is_current(event.result, session) or sid in self.failures:
+            return False
         if self.covered.get(session_key(event.result), -1) >= event.result.get('event_sequence', 0):
             return False
         if not claimed and sid in self.claims:
@@ -330,8 +330,8 @@ class ObservationOwner:
             self.covered[key] = max(self.covered.get(key, -1), event.result.get('event_sequence', 0))
         session = self.owner.sessions.get(event.session_id)
         if session and output_delivered:
-            session['output_offsets'] = {stream: max(session.get('output_offsets', {}).get(stream, 0),
-                event.result.get(stream + '_total', 0)) for stream in ('stdout', 'stderr')}
+            session['output_offsets'] = {stream: (event.result.get(stream + '_total', 0) if self.ledger is not None else
+                max(session.get('output_offsets', {}).get(stream, 0), event.result.get(stream + '_total', 0))) for stream in ('stdout', 'stderr')}
             if event.result['status'] in TERMINAL:
                 session['terminal_delivered'] = True
         self.retire(event)

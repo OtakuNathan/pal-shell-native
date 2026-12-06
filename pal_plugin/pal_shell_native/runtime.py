@@ -56,22 +56,27 @@ class NativeShellOwner:
         self.approvals = ShellApprovals(self)
         from .observation_owner import ObservationOwner
         self.observations = ObservationOwner(self, resident=resident)
+        if self.observations.ledger is not None:
+            from .session_contexts import SessionContexts
+            self.sessions = SessionContexts(self.observations.ledger)
 
     @property
     def completion_blocked(self):
         return self.completion_blocked_for(None)
 
     def completion_blocked_for(self, target):
-        return bool(any(not s.get('terminal_delivered') and not s.get('output_failure_reported') and
+        sessions_blocked = (self.observations.ledger.session_work(target) & 2 if self.observations.ledger is not None else
+                    any(not s.get('terminal_delivered') and not s.get('output_failure_reported') and
                         s.get('watching', True)
-                        for s in self.sessions.values() if target is None or s.get('target', 0) == target)
+                        for s in self.sessions.values() if target is None or s.get('target', 0) == target))
+        return bool(sessions_blocked
                     or any(not p.delivered for p in self.pending.values() if target is None or p.result.get('target', 0) == target)
                     or (target in (None, 0) and self._shell is not None and self._shell._foreground))
 
     @property
     def has_work(self):
-        observed_work = any(s.get("watching", True) or s.get("latest_status") not in TERMINAL
-                            for s in self.sessions.values())
+        observed_work = (self.observations.ledger.session_work() & 1 if self.observations.ledger is not None else
+            any(s.get("watching", True) or s.get("latest_status") not in TERMINAL for s in self.sessions.values()))
         return bool(observed_work or self.pending or self.files.has_work or (self._shell is not None
                     and (self._shell._foreground or self._shell.execution_work))
                     or (self.local_engine is not None and (self.local_engine.inflight or self.local_engine.awaiting_admission)))
@@ -224,8 +229,8 @@ class NativeShellOwner:
         if session is not None:
             session.pop("output_failure_reported", None)
             self.observations.failures.pop(sid, None)
-            session["output_offsets"] = {stream: max(session.get("output_offsets", {}).get(stream, 0), pending.result.get(stream + "_total", 0))
-                                         for stream in ("stdout", "stderr")}
+            session["output_offsets"] = {stream: (pending.result.get(stream + "_total", 0) if self.observations.ledger is not None else
+                max(session.get("output_offsets", {}).get(stream, 0), pending.result.get(stream + "_total", 0))) for stream in ("stdout", "stderr")}
             self.observations.note_tool_delivery(call_id, pending.result, turn_id=pending.turn_id)
         if pending.result["status"] in TERMINAL:
             from .adapter import Completion
