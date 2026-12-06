@@ -2,6 +2,19 @@ BEGIN_CALLABLE_GROUP(connect)
     DECL_CALLABLE(void, OBJECT(Runtime), CALLABLE(notify))
 END_CALLABLE_GROUP
 
+#ifdef PAL_SHELL_FILE_LOGICAL
+BEGIN_CLASS(pal_shell, FileAuthority)
+    DECL_CONSTRUCTOR(unsigned)
+    BEGIN_MEMBER_CALLABLE_GROUP(status)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(close)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+#include "live/execution_logical.def"
+END_CLASS
+#endif
+
 BEGIN_CLASS(pal_shell, Runtime)
     DECL_CONSTRUCTOR(unsigned)
     BEGIN_MEMBER_CALLABLE_GROUP(owner_version)

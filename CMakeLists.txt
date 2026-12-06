@@ -406,6 +406,41 @@ endif()
 # The domain is enabled by default. Legacy remains a deliberately selected
 # behavior oracle; it is never a runtime fallback when native startup fails.
 if(PAL_SHELL_NATIVE_DOMAIN)
+  set(SHELL_FILE_NATIVE "${CMAKE_CURRENT_SOURCE_DIR}/python/pal_shell_worker/_file_core/native")
+  add_library(pal-shell-file-logical INTERFACE)
+  target_include_directories(pal-shell-file-logical INTERFACE . "${SHELL_FILE_NATIVE}" "${SHELL_FILE_NATIVE}/execution"
+    "${ff_SOURCE_DIR}" "${PAL_SHELL_JACQUARD_ROOT}/include" "${PAL_SHELL_LEASE_ROOT}")
+  target_link_libraries(pal-shell-file-logical INTERFACE uv_a Threads::Threads)
+  target_link_libraries(_pal_shell_runtime PRIVATE pal-shell-file-logical)
+  target_compile_definitions(_pal_shell_runtime PRIVATE PAL_SHELL_FILE_LOGICAL=1)
+  if(BUILD_TESTING)
+    add_executable(shell_shared_file_core_test "${SHELL_FILE_NATIVE}/tests/logical_state_driver.cpp")
+    target_link_libraries(shell_shared_file_core_test PRIVATE pal-shell-file-logical)
+    if(NOT MSVC)
+      target_compile_options(shell_shared_file_core_test PRIVATE -fno-exceptions)
+      target_compile_definitions(shell_shared_file_core_test PRIVATE PAL_NATIVE_REQUIRE_NO_EXCEPTIONS=1)
+    endif()
+    add_test(NAME shell_shared_file_core COMMAND shell_shared_file_core_test)
+    add_test(NAME shell_native_file_authority COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_file_authority.py")
+    set_tests_properties(shell_native_file_authority PROPERTIES ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:_pal_shell_runtime>:${CMAKE_CURRENT_SOURCE_DIR}/python" TIMEOUT 60)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_executable(shell_file_logical_lane_test tests/file_logical_lane.cpp)
+      target_link_libraries(shell_file_logical_lane_test PRIVATE pal-shell-file-logical)
+      target_link_options(shell_file_logical_lane_test PRIVATE -Wl,--wrap=_ZnamRKSt9nothrow_t
+        -Wl,--wrap=_ZnamSt11align_val_tRKSt9nothrow_t
+        -Wl,--wrap=uv_thread_create -Wl,--wrap=uv_loop_init -Wl,--wrap=uv_loop_close -Wl,--wrap=uv_async_init)
+      add_test(NAME shell_file_logical_lane COMMAND shell_file_logical_lane_test)
+      set_tests_properties(shell_file_logical_lane PROPERTIES TIMEOUT 30)
+    endif()
+    foreach(machine IN ITEMS lifetime restore)
+      add_executable(shell_file_${machine}_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+      target_compile_definitions(shell_file_${machine}_emit PRIVATE SM_DEF="logical_${machine}_phase.inc")
+      target_link_libraries(shell_file_${machine}_emit PRIVATE pal-shell-file-logical)
+    endforeach()
+    add_executable(shell_file_logical_lane_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_file_logical_lane_emit PRIVATE SM_DEF="native/domain/file_logical_lane.inc")
+    target_link_libraries(shell_file_logical_lane_emit PRIVATE pal-shell-file-logical)
+  endif()
   if(PAL_SHELL_GENERATED_CLOCK)
     # Engine still has legacy exception/CPython boundaries; the pure domain
     # driver separately proves the same reducer builds with exceptions off.
@@ -770,6 +805,13 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       add_test(NAME shell_inline_read_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_inline_read_emit>" "${PAL_SHELL_TLA_JAR}" ShellInlineRead PhysicalSnapshot)
+      add_test(NAME shell_shared_file_models COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_file_models.py"
+        "${PAL_SHELL_TLA_JAR}" "$<TARGET_FILE:shell_file_lifetime_emit>" "$<TARGET_FILE:shell_file_restore_emit>")
+      set_tests_properties(shell_shared_file_models PROPERTIES TIMEOUT 180)
+      add_test(NAME shell_file_logical_lane_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_file_logical_lane_emit>" "${PAL_SHELL_TLA_JAR}" ShellFileLogicalLane JoinedQuiescent)
+      set_tests_properties(shell_file_logical_lane_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_notice_pump_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_notice_pump_emit>" "${PAL_SHELL_TLA_JAR}" ShellNoticePump NoRecursiveDrain)

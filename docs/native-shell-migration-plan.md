@@ -1,6 +1,6 @@
 # Shell Native 第二阶段：Native 微内核迁移计划
 
-状态：独立 development worktree 已完成多批 Engine、Worker journal/output、Host route/gate、Slot admission 和 native RPC lifetime 迁移，最新证据见文末施工记录。Phase 4/5 仍有 Python ownership，Phase 6 的单一 Native File authority 尚未完成；完整 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，当时与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
+状态：独立 development worktree 已完成多批 Engine、Worker journal/output、Host route/gate、Slot admission、native RPC lifetime 和共享原生 file grant 迁移，最新证据见文末施工记录。Phase 4/5 仍有 Python ownership，Phase 6 的 file registry 和文件 I/O 尚未收口；完整 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，当时与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
 
 当前默认构建已启用 generated Engine owner/clock、Lease 和 FF 本地输入/输出；旧 Engine 只作为显式 `PAL_SHELL_LEGACY_ORACLE=ON` oracle。默认构建切换不代表剩余 Python 协调和 Phase 4/5/6 已验收。
 
@@ -1984,3 +1984,58 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
 - capture append、size observation、部分平台 OS 边界仍同步，Host
   materialization、Python 协调/手写 FFI 及共用 Native File authority
   尚未清账；本批没有完成 Phase 4/5/6。
+
+### Pal 与 standalone Worker 共用原生 file grant authority
+
+- Pal development commit `c0a3e79500869d160b27167bf3ca19eb6d0b7b1f`
+  将现有 logical/file grant reducer、Lease OwnerCell、Portal `.def`、
+  converter、方法体及 lifetime/restore Jacquard 模型加入同一 exporter。
+  Shell 编译导出的原文，以 SOURCE.json 的逐文件 SHA256 对拍；只重写
+  Python adapter 的 import，不在 Shell 派生第二份文件授权策略。
+- 默认 Worker 的 FileRegistry 为每个 scope/candidate 显式创建共享
+  NativeLogicalState，真实 grant、snapshot、result retention、可见性、
+  retired lifetime 与一用 restore 均由独立 FF lane 上的 Lease cells
+  管理。Portal 在进入 lane 前将 Python 参数转换成 owning typed values，
+  GIL 在同步 ABI 等待期间释放；owner 不调用 Python、不等待调用线程。
+  `FILE_LOGICAL_VERSION=1` 是实际模块能力，默认 build/wheel gate 必须
+  创建并关闭真实 owner。只有显式 legacy oracle 使用 Python grant。
+- ABI 最多32项 stamped receipts，FF owner 移交结果后由原调用方消费。
+  close 先关闭 admission，待所有已接纳调用消费收据后才发布唯一的
+  final task，清退 StorePool、关闭 executor 并 physical join。同步
+  ABI caller 的 bounded semaphore 与冷 startup/join latch 是明确
+  边界；没有增加 application mutex/CV/Future 或 owner polling。
+- 启动容量、reply allocation、thread、loop、executor 失败返回 typed
+  状态并清理已建立资源。共享旧 STL core 若在已接纳命令中异常，lane
+  进入 generated Quarantined，返回 indeterminate，拒绝后续授权，
+  不将其当成功空 grant、可重试写或 Python fallback。原数字状态0–7
+  保持不变，8/9/10 为 allocation/indeterminate/unavailable。真实共享
+  core fixture 用 `-fno-exceptions` 编译运行；整个 linked service 尚非
+  exception-disabled，旧 STL allocation fault 合同仍有工作。
+- FileRegistry 显式清退被替换/验证失败的候选 store；close 拒绝新工作，
+  等真实 Python file handler 退出，再清退 store 和原生 lane。Task
+  cancellation 不冒充线程已返回；清理失败保留 backend 供明确重试。
+  Worker 初始化失败回收已建立 Runtime，file close 错误也执行 RPC
+  cleanup。registry 的 Python revision/staged-proof maps、RLock、
+  文件 CAS stripes、read/edit/write 与线程池仍是未迁移责任。
+- 真实默认构建完整 CTest104/104，Worker224 passed / 2 skipped，
+  Host275 passed / 1 skipped（159.87s）。另有2项 Pal/Shell 双 DSO
+  导入顺序测试通过，验证 resident checked 与 standalone 模块的原生
+  authority 独立存活。Worker 新测覆盖450步 reference parity、严格
+  Portal 参数、8线程 owning receipts、候选失败/退役、真实授权 edit、
+  late file work 拒绝及关闭与实际 handler join。
+- Pal 实际 checked resident 重建成功，logical/file suites198项、
+  增补后的 registry18项、architecture/typing ownership129项通过。
+  checked lane/core/Portal3项、Debug ASan/UBSan lane/core2项通过。
+  共享 lifetime/restore 4个 TLC models 与 emitted relation 对拍通过；
+  新 lane 的 guarded model 通过，移除 caller-drain guard 的 mutant
+  必须违反 JoinedQuiescent，不把有限模型当完整系统证明。
+- checked Valgrind lane 与共享 core 均0 errors，definite/indirect/
+  possible lost 均0；各200 bytes / 2 blocks still reachable，来自
+  Lease process-lifetime root registry 与空 hash buckets，无 suppression。
+  现有 Portal __module__ warnings 保留，未生产激活或跨平台发布。
+- Pal/Shell 已建立可复核的本地配套源，CI/release 的 Pal ref 仍待对应
+  commit 发布后按原 release 合同更新。本批没有完成 Phase 4/5/6，
+  后续继续清理 Python 协调/手写 FFI 与剩余 file registry/I/O ownership。
+- 工作区独立 native component install 后，真实 owner profile 检查与
+  file Worker/authority11项通过；显式 oracle 重建后 owner=0 与原 file
+  Worker5项通过。这里只验收本机 component，尚未执行跨平台 wheel 发布。

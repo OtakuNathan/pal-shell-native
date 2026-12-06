@@ -6,6 +6,11 @@ runtime = native.Runtime(1)
 try:
     actual = runtime.owner_version()
     assert actual == int(sys.argv[1]), (native.__file__, actual, sys.argv[1])
+    if actual == 1:
+        assert native.FILE_LOGICAL_VERSION == 1, native.__file__
+        owner = native.FileAuthority(1)
+        assert owner.status() == 0
+        assert owner.close() == 0
 finally:
     runtime.close()
 print('Engine owner version:', actual)

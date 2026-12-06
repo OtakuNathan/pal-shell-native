@@ -77,6 +77,9 @@ class FileWorkerTests(unittest.IsolatedAsyncioTestCase):
         path = self.root / 'source.txt'
         path.write_bytes(b'\xef\xbb\xbfhello\r\nworld\r\n')
         await self.sync(['read'])
+        if self.worker.runtime.owner_version() == 1:
+            from pal_shell_worker._file_core.native_logical_state import NativeLogicalState
+            self.assertIsInstance(self.worker.files.registry.scopes['test'].backend, NativeLogicalState)
         oid, result = await self.execute('read', {'file_path': str(path), 'limit': 1}, 'read')
         args = {'file_path': str(path), 'edits': [{'old_string': 'hello', 'new_string': 'greetings'}]}
         _, denied = await self.execute('edit', args)

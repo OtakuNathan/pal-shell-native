@@ -1,4 +1,7 @@
 #include "runtime.h"
+#ifdef PAL_SHELL_FILE_LOGICAL
+#include "native/bindings/file_authority.hpp"
+#endif
 #include "native/service/output_reservations.hpp"
 #include "native/service/operation_index.hpp"
 #include "native/service/worker_events.hpp"
@@ -198,6 +201,9 @@ private:
 #define PORTAL_EXPORT_DEF "export.def"
 #include "portal/portal.h"
 #include "portal/backends/python.h"
+#ifdef PAL_SHELL_FILE_LOGICAL
+#include "live/execution_logical_converters.hpp"
+#endif
 
 namespace portal {
 template <> struct py_backend::converter<pal_shell::id_t> {
@@ -328,6 +334,15 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     Py_DECREF(result);
     return nullptr;
   }
+#ifdef PAL_SHELL_FILE_LOGICAL
+  constexpr int file_logical_version = 1;
+#else
+  constexpr int file_logical_version = 0; // Explicit legacy oracle has no Lease domain.
+#endif
+  if(PyModule_AddIntConstant(result, "FILE_LOGICAL_VERSION", file_logical_version) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
   try {
     // Generated callables borrow their export context. Keep registration
     // metadata for the process lifetime, like a static extension type; do
@@ -337,6 +352,9 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     auto& ctx = *registration;
     portal::py_backend::module_t module(result, portal::py_backend::ref_policy::borrowed);
     portal::exports::Runtime::register_all(ctx, module);
+#ifdef PAL_SHELL_FILE_LOGICAL
+    portal::exports::FileAuthority::register_all(ctx, module);
+#endif
     portal::exports::OutputReservations::register_all(ctx, module);
     portal::exports::OperationIndex::register_all(ctx, module);
     portal::exports::WorkerEvents::register_all(ctx, module);

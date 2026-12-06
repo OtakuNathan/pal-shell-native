@@ -8,6 +8,7 @@ import json
 from uuid import uuid4
 
 from ._file_core.file_registry import FileRegistry, FileRegistryError
+from ._file_core.native_logical_state import NativeLogicalState
 from .protocol import RemoteError, integer, text
 
 FILE_PROTOCOL_VERSION = 1
@@ -19,8 +20,34 @@ class WorkerFiles:
     def __init__(self, worker):
         import _pal_shell_runtime as native
         self.worker = worker
-        self.registry = FileRegistry(capacity=worker.config.operation_limit)
         self.transfers = native.FileTransfers(worker.config.retained_limit)
+        self.logical_owner = None
+        if getattr(native, 'FILE_LOGICAL_VERSION', 0) == 1:
+            owner = native.FileAuthority(32)
+            try:
+                self.registry = FileRegistry(capacity=worker.config.operation_limit,
+                    backend_factory=lambda: NativeLogicalState(owner))
+            except BaseException:
+                owner.close()
+                raise
+            self.logical_owner = owner
+        elif worker.runtime.owner_version() == 0:
+            # Only the explicitly compiled legacy oracle uses Python grants.
+            self.registry = FileRegistry(capacity=worker.config.operation_limit)
+        else:
+            raise RemoteError('native_incompatible', 'Worker requires matching native shared file authority')
+
+    async def close(self):
+        # The registry lock is existing compatibility debt, but is also the
+        # physical join of an already-dispatched Python file operation. A
+        # cancelled asyncio Task does not prove that its worker returned.
+        try:
+            await asyncio.to_thread(self.registry.close)
+        finally:
+            if self.logical_owner is not None:
+                code = self.logical_owner.close()
+                if code:
+                    raise RemoteError('file_authority_close_failed', f'Native file authority retirement failed ({code})', effect='unknown')
 
     @property
     def reserved(self):

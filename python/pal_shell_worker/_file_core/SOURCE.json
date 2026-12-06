@@ -1,14 +1,33 @@
 {
-  "pal_revision": "b856de61eac9aafbc013801c2594e9f2feb3e157",
+  "pal_revision": "c0a3e79500869d160b27167bf3ca19eb6d0b7b1f",
   "source_sha256": {
+    "experiments/native_core/detail/blocking_replies.hpp": "5dbbd4ee6976e22cab8a144534b4f1597f7b75b9a7a11a9a5510a7041c35f07d",
+    "experiments/native_core/execution/logical_delivery.hpp": "c5d55784b911c4cbd458f6fd62e77f9e4f6044b1872989b784b4c90f50c63440",
+    "experiments/native_core/execution/logical_lifetime_phase.inc": "fe6b0682718ce3435250d87ad61664210d2e74a9423b0d48d9c42cef7d24da04",
+    "experiments/native_core/execution/logical_restore_phase.inc": "7f0b0aad5115437101d7c6456e27afd4ada421d1da05755b9122b5e13478b0fd",
+    "experiments/native_core/execution/logical_state.hpp": "7859e4bb3b871a326a297fb19d37944130b00f600ee10e90585d16ce20c9403d",
+    "experiments/native_core/execution/owner_cell.hpp": "d171ae4d0d58f9e2149110e4c08d2bc8a9b141ab765c008ea86ddf7c316592e0",
+    "experiments/native_core/live/execution_logical.def": "73b5303711b450acf6d04aa0c4f35aabf53c76bfbb672e01beb809917a17bbed",
+    "experiments/native_core/live/execution_logical_converters.hpp": "1e2e62f62bc4a6021fd38b1320a0132e93eb286b846b5e9e93f4374d4a90ebf2",
+    "experiments/native_core/live/execution_logical_methods.inc": "1ea56ad845a15b6c9332ccc1cb6a1cc0c7b4cc720ec5d4854ac9a30fac4b8076",
+    "experiments/native_core/spec/LogicalLifetimePhase.cfg": "dac9a88c859bef2c83148e492d10265bcf727406c9b41a15b25c530596a886c5",
+    "experiments/native_core/spec/LogicalLifetimePhase.tla": "4efa0c9fb4e7ecff10b5df75184436d98daadb9aec88ec42715ffb15d27dc046",
+    "experiments/native_core/spec/LogicalLifetimeSafety.cfg": "bfa284f1e2ca69689f2fdb31087018f0bdfc82d8378c594fe879b72d132df0fc",
+    "experiments/native_core/spec/LogicalLifetimeSafety.tla": "277828bbdc15188f6ad9a607c19206565954afd10002c5fdd56ffbdddd633858",
+    "experiments/native_core/spec/LogicalRestorePhase.cfg": "dac9a88c859bef2c83148e492d10265bcf727406c9b41a15b25c530596a886c5",
+    "experiments/native_core/spec/LogicalRestorePhase.tla": "76e78e56819ddb764847de0242498d712a82ebfd057d632078848de85c981aa0",
+    "experiments/native_core/spec/LogicalRestoreSafety.cfg": "aa5b4a35ea5599c213611e23b5b011c00074b0b0dd921e1dac21c77489f08feb",
+    "experiments/native_core/spec/LogicalRestoreSafety.tla": "e56d0faa316c14a35c9e7f092ccba554152a9e6027c2a1b68b3115a575d5e590",
     "src/pal/execution/file_core_contracts.py": "138d84b8de2df8fd461d4d19ecc0a972aea4aea047c8c33831ecf1dca0faaeb7",
     "src/pal/execution/file_edit.py": "c74ccf5db607d478e9d81d09ce56638e422e48c8dbe2c174ccca0f7c9645897a",
     "src/pal/execution/file_read.py": "ecfba7348de39c121507f7715d6c83de5e30272904ce2d5e0fc0de0ef01d3bde",
-    "src/pal/execution/file_registry.py": "1b255731047851ad20b6767b529d2d9813dc4471e6e07ab3bc6b4acf0a4eed17",
+    "src/pal/execution/file_registry.py": "1aa9dde53e68edc4e2a38dfb00c6dd9345a055012b0c0a73338daa3b8bf86419",
     "src/pal/execution/file_state.py": "2ced174013e9c07423e17c9a90273202df1c43e50fd4e6ef2e2b8c5ce848b249",
     "src/pal/execution/file_tool_contracts.py": "c5cf3ae546c69aac41d88bd9339e97c6b99a1e820d9df688a557eba6917d2d18",
     "src/pal/execution/file_write.py": "796d946940d0b6a6b0016e9517712895333e8281d90e312c8c48e7fdee8a5b7a",
+    "src/pal/execution/native_logical_state.py": "5ab3cfd3eb23f004daad1aa2684c5227d5964c54f67f79c95d45e1b565d38d46",
     "src/pal/execution/session_state.py": "693682f5500125239b9b73cdc900dcf9da8c275b97052ac8e6a85af11546980e",
-    "src/pal/foundation/diagnostics.py": "6b79e53b8b761a1a6246c52806c0fc9d0a273f11e671ee99de445058a77e4a05"
+    "src/pal/foundation/diagnostics.py": "6b79e53b8b761a1a6246c52806c0fc9d0a273f11e671ee99de445058a77e4a05",
+    "tests/isolated_demo/developer/logical_state_driver.cpp": "c41152bb15cf4c42923ead1d8c5fd0c04d723556c00e3313770f084c09a7c551"
   }
 }

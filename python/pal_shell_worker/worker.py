@@ -257,7 +257,11 @@ class Worker:
         self.operation_index = native.OperationIndex(config.operation_limit)
         self.operations: dict[str, Operation] = {}
         from .files import WorkerFiles
-        self.files = WorkerFiles(self)
+        try:
+            self.files = WorkerFiles(self)
+        except BaseException:
+            self.runtime.close()
+            raise
         self.outputs = WorkerOutputs()
         self.events = WorkerEvents()
         self.changed = asyncio.Event()
@@ -323,14 +327,17 @@ class Worker:
         for future in self.pending.values():
             if not future.done():
                 future.set_exception(RemoteError('worker_closed', 'Worker stopped', effect='unknown'))
-        await self.rpc_executor.close()
-        path = self.config.socket_path
         try:
-            s = path.lstat()
-            if (s.st_dev, s.st_ino) == self.socket_identity:
-                path.unlink()
-        except FileNotFoundError:
-            pass
+            await self.files.close()
+        finally:
+            await self.rpc_executor.close()
+            path = self.config.socket_path
+            try:
+                s = path.lstat()
+                if (s.st_dev, s.st_ino) == self.socket_identity:
+                    path.unlink()
+            except FileNotFoundError:
+                pass
 
     def _task(self, coroutine):
         task = asyncio.create_task(coroutine)

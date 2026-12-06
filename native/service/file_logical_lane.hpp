@@ -1,0 +1,202 @@
+#pragma once
+#include "logical_state.hpp"
+#include "detail/blocking_replies.hpp"
+#include "native/io/owner_thread.hpp"
+#include "native/domain/file_logical_lane.hpp"
+#include <executor/uv_executor.h>
+#include <utility/close_gate.h>
+#include <atomic>
+#include <cstdio>
+#include <latch>
+#include <optional>
+#include <utility>
+namespace pal::shell::service {
+namespace file_logical = ::pal::native_v1::execution::logical;
+// The shared Pal reducer is mutated only by this FF owner. The synchronous
+// Portal compatibility caller waits on a lane-owned stamped receipt; the
+// owner never waits, invokes Python, or borrows the caller's stack.
+class FileLogicalLane final {
+  using Code = file_logical::Code;
+  using Phase = domain::FileLogicalLanePhase;
+  using Executor = flux_foundry::uv_executor;
+  using ReplyPool = ::pal::native_v1::detail::BlockingReplies<32, 1024>;
+  using Cell = ::pal::native_v1::execution::OwnerCell<file_logical::StorePool>;
+
+public:
+  enum class InitStage { none, capacity, replies, thread, loop, executor, authority };
+  struct InitFailure {
+    InitStage stage;
+    int code;
+  };
+
+private:
+  ReplyPool replies_;
+  uv_loop_t loop_{};
+  std::optional<Executor> executor_;
+  std::optional<Cell> stores_;
+  io::OwnerThread thread_;
+  uv_thread_t owner_thread_{};
+  std::latch ready_{1}, joined_{1};
+  flux_foundry::detail::close_gate callers_;
+  std::atomic<bool> joining_{false}, scheduled_{false}, running_{false};
+  std::atomic<Code> health_{Code::closed}; // Inspection only; phase_ owns admission on the lane.
+  Code init_ = Code::allocation_failed, close_ = Code::ok;
+  InitFailure failure_{InitStage::replies, 0};
+  Phase phase_;
+  static void require(bool value) noexcept {
+    if(!value) std::terminate();
+  }
+  bool on_owner() const noexcept {
+    if(!running_.load(std::memory_order_acquire)) return false;
+    auto caller = uv_thread_self();
+    return uv_thread_equal(&caller, &owner_thread_) != 0;
+  }
+  void run() noexcept {
+    owner_thread_ = uv_thread_self();
+    if(const int code = uv_loop_init(&loop_)) {
+      init_ = Code::unavailable;
+      failure_ = {InitStage::loop, code};
+      ready_.count_down();
+      return;
+    }
+    try {
+      executor_.emplace(std::nothrow, &loop_, 128);
+      if(executor_->error()) {
+        init_ = Code::unavailable;
+        failure_ = {InitStage::executor, executor_->error()};
+      } else {
+        failure_ = {InitStage::authority, 0};
+        stores_.emplace();
+      }
+    } catch(const std::bad_alloc&) { failure_ = {executor_ ? InitStage::authority : InitStage::executor, 0}; }
+    if(!stores_) {
+      if(executor_) executor_->close();
+      uv_run(&loop_, UV_RUN_DEFAULT);
+      executor_.reset();
+      require(uv_loop_close(&loop_) == 0);
+      ready_.count_down();
+      return;
+    }
+    init_ = Code::ok;
+    failure_ = {InitStage::none, 0};
+    health_.store(Code::ok, std::memory_order_release);
+    running_.store(true, std::memory_order_release);
+    ready_.count_down();
+    uv_run(&loop_, UV_RUN_DEFAULT);
+    stores_.reset();
+    executor_.reset();
+    require(uv_loop_close(&loop_) == 0);
+    running_.store(false, std::memory_order_release);
+  }
+  void schedule_close() noexcept {
+    // request_close(true) holds the final publication ticket. Only after
+    // all callers have consumed their receipts may one producer touch the
+    // executor for the final close task. No poll/sleep or owner wait.
+    if(!callers_.closing() || callers_.pending() != 1 || scheduled_.exchange(true)) return;
+    Executor::task_t task([this]() noexcept {
+      require(phase_.close());
+      close_ = stores_->write([](file_logical::StorePool& pool) noexcept { return pool.close_all(); });
+      require(phase_.join());
+      health_.store(Code::closed, std::memory_order_release);
+      callers_.release();
+      executor_->close();
+    });
+    require(executor_->try_dispatch_batch(&task, 1) == 1);
+  }
+  void finish_call() noexcept {
+    callers_.release();
+    schedule_close();
+  }
+
+public:
+  explicit FileLogicalLane(unsigned capacity = 32) noexcept : replies_(capacity && capacity <= 32 ? capacity : 0) {
+    if(!capacity || capacity > 32) {
+      init_ = Code::invalid;
+      failure_ = {InitStage::capacity, 0};
+      return;
+    }
+    if(!replies_) return;
+    if(auto failure = thread_.start([](void* value) { static_cast<FileLogicalLane*>(value)->run(); }, this)) {
+      init_ = Code::unavailable;
+      failure_ = {InitStage::thread, failure->code};
+      return;
+    }
+    ready_.wait();
+  }
+  FileLogicalLane(const FileLogicalLane&) = delete;
+  FileLogicalLane& operator=(const FileLogicalLane&) = delete;
+  ~FileLogicalLane() {
+    if(const auto code = close(); code != Code::ok) std::fprintf(stderr, "shared file authority retirement unconfirmed: %d\n", static_cast<int>(code));
+  }
+  Code status() const noexcept { return init_ == Code::ok ? health_.load(std::memory_order_acquire) : init_; }
+  InitFailure init_failure() const noexcept { return failure_; }
+  file_logical::Receipt<file_logical::StoreNumber> logical_create() noexcept {
+    return call<file_logical::Receipt<file_logical::StoreNumber>>([](file_logical::StorePool& pool) { return pool.create(); });
+  }
+  file_logical::Status logical_retire(file_logical::StoreNumber id) noexcept {
+    return call<file_logical::Status>([id](file_logical::StorePool& pool) { return pool.retire(id); });
+  }
+  template <class R, class F> R logical_call(file_logical::StoreNumber id, F function) noexcept {
+    return call<R>([id, function = std::move(function)](file_logical::StorePool& pool) mutable { return pool.apply<R>(id, std::move(function)); });
+  }
+  template <class R, class F> R logical_read(file_logical::StoreNumber id, F function) noexcept {
+    return call<R>([id, function = std::move(function)](file_logical::StorePool& pool) mutable { return pool.inspect<R>(id, std::move(function)); });
+  }
+  template <class R, class F> R call(F function) noexcept {
+    if(init_ != Code::ok) return {init_};
+    if(on_owner()) return {Code::invalid};
+    if(!callers_.try_acquire()) return {Code::closed};
+    struct Scope {
+      FileLogicalLane* owner;
+      ~Scope() { owner->finish_call(); }
+    } scope{this};
+    auto ticket = replies_.try_reserve();
+    if(!ticket) return {Code::full};
+    try {
+      Executor::task_t task([this, ticket = *ticket, function = std::move(function)]() mutable noexcept {
+        if(phase_.state() == Phase::State::Quarantined) {
+          replies_.complete(ticket, R{Code::indeterminate});
+          return;
+        }
+        require(phase_.state() == Phase::State::Open);
+        try {
+          auto result = stores_->write(std::move(function));
+          replies_.complete(ticket, std::move(result));
+        } catch(...) {
+          // Existing STL/Lease allocation boundary in the shared reducer.
+          // An unknown partial mutation is quarantined, never reported as a
+          // successful empty grant, a retryable write, or a Python fallback.
+          require(phase_.fault());
+          health_.store(Code::indeterminate, std::memory_order_release);
+          replies_.complete(ticket, R{Code::indeterminate});
+        }
+      });
+      if(executor_->try_dispatch_batch(&task, 1) != 1) {
+        replies_.refuse(*ticket);
+        return {Code::full};
+      }
+    } catch(const std::bad_alloc&) {
+      replies_.refuse(*ticket);
+      return {Code::allocation_failed};
+    }
+    return replies_.template take<R>(*ticket);
+  }
+  Code close() noexcept {
+    if(on_owner()) return Code::invalid;
+    if(joining_.exchange(true)) {
+      joined_.wait();
+      return close_;
+    }
+    if(thread_.joinable()) {
+      if(init_ == Code::ok) {
+        require(callers_.request_close(true));
+        schedule_close();
+      }
+      thread_.join();
+      if(init_ == Code::ok) require(callers_.drained());
+    }
+    joined_.count_down();
+    return close_;
+  }
+};
+}
