@@ -460,6 +460,17 @@ if(PAL_SHELL_NATIVE_DOMAIN)
     endif()
     add_test(NAME shell_shared_file_text COMMAND shell_shared_file_text_test)
     set_tests_properties(shell_shared_file_text PROPERTIES TIMEOUT 30)
+    add_executable(shell_shared_file_mutation_test "${SHELL_FILE_NATIVE}/tests/file_mutation_driver.cpp")
+    target_link_libraries(shell_shared_file_mutation_test PRIVATE pal-shell-file-logical)
+    if(NOT MSVC)
+      target_compile_options(shell_shared_file_mutation_test PRIVATE -fno-exceptions)
+      target_compile_definitions(shell_shared_file_mutation_test PRIVATE PAL_NATIVE_REQUIRE_NO_EXCEPTIONS=1)
+    endif()
+    add_test(NAME shell_shared_file_mutation COMMAND shell_shared_file_mutation_test)
+    set_tests_properties(shell_shared_file_mutation PROPERTIES TIMEOUT 30)
+    add_executable(shell_file_mutation_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_file_mutation_emit PRIVATE SM_DEF="file_mutation_phase.inc")
+    target_link_libraries(shell_file_mutation_emit PRIVATE pal-shell-file-logical)
     add_executable(shell_file_read_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
     target_compile_definitions(shell_file_read_emit PRIVATE SM_DEF="file_read_phase.inc")
     target_link_libraries(shell_file_read_emit PRIVATE pal-shell-file-logical)
@@ -920,6 +931,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
         "${SHELL_FILE_NATIVE}/tests/file_read_models.py" "${PAL_SHELL_TLA_JAR}" "${SHELL_FILE_NATIVE}/spec"
         "$<TARGET_FILE:shell_file_read_emit>")
       set_tests_properties(shell_file_read_models PROPERTIES TIMEOUT 180)
+      add_test(NAME shell_file_mutation_models COMMAND "${Python3_EXECUTABLE}"
+        "${SHELL_FILE_NATIVE}/tests/file_mutation_models.py" "${PAL_SHELL_TLA_JAR}" "${SHELL_FILE_NATIVE}/spec"
+        "$<TARGET_FILE:shell_file_mutation_emit>")
+      set_tests_properties(shell_file_mutation_models PROPERTIES TIMEOUT 180)
       add_test(NAME shell_file_cancel_models COMMAND "${Python3_EXECUTABLE}"
         "${SHELL_FILE_NATIVE}/tests/file_cancel_models.py" "${PAL_SHELL_TLA_JAR}" "${SHELL_FILE_NATIVE}/spec"
         "$<TARGET_FILE:shell_file_commit_emit>")

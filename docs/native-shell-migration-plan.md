@@ -2422,3 +2422,42 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   Phase 6 接通后再统一全量。不再每个小增量反复跑完整 CTest、Worker、
   Host 或 Pal 全量。仍保留必要的故障/取消/physical join 检查与源码
   generated-relation 对拍；按完整业务链推进，减少临时兼容桥接。
+
+### Shared native mutation execution — ordinary write/edit
+
+- Pal authoritative source `830aea30` + `dbcceab6` + `1dbe1dd4` now owns
+  ordinary mutation observation/digest, exact visible-grant authorization,
+  text planning, revision/liveness admission, physical CAS and snapshot
+  publication. Pal and standalone Worker use one exported service. Python
+  validates tool inputs/resolves paths and presents the returned result.
+- Owning nothrow buffers move observe → plan → CAS → result. Three physical
+  jobs reuse the existing libuv/FF awaitable, owner uv_executor and the same
+  FF cancellation controller. No additional executor, app mutex/CV/Future or
+  independent cancellation arbiter was introduced.
+- The FF registry reserves one of 64 effect slots per scope before mutation.
+  Completion stores fixed-size physical facts before Portal presentation;
+  finish transfers the operation identity without allocation. Exact scoped
+  effect query survives presentation failure and pending synchronization;
+  explicit retirement removes it and forbids replay. Full receipt retention
+  refuses admission before effects; reads do not consume an effect slot.
+- `FileMutationPhase` C++ and base TLA come from Jacquard. Guard-model TLC
+  checks physical join, known applied facts, current admission and publication;
+  early-receipt, lost-applied and stale-admission mutants fail as expected.
+- Focused evidence only: 4 file C++ drivers with `-fno-exceptions`; 17 resident
+  mutation/cancellation/parity tests; 7 standalone Worker file tests; 2 DSO
+  import-order checks; final native receipt/cancel cases 3 passed. The mutation
+  lifecycle fixture passed ASan+UBSan and unsuppressed Valgrind (zero access
+  errors; zero definite/indirect/possible loss; 200 bytes Lease registry still
+  reachable; zero suppressions). Changed Python wire modules passed strict
+  mypy. Logs: `file-mutation-*` in Pal build/ and Shell build/modern/.
+- Real Release whole-registry write, hot cache, fsync included, 10 warmups +
+  100 samples (p50/p95 us): 1,024 bytes reference 232/243 vs native 235/263;
+  65,536 bytes 503/537 vs 1,162/1,997; 1,000,000 bytes 4,446/4,528 vs
+  17,931/19,575. Large-buffer scalar hashing/scans remain a performance gate;
+  this batch makes no general speedup claim.
+- Remaining: protected host-helper calls still take the compatibility
+  orchestration path; native intent/physical helper receipts need joining.
+  Worker execute/sync/close still use the Python synchronous scope adapter
+  and to_thread. Queued cancellation, exception-disabled linked service,
+  whole-process memory attribution, Phase 4/5 ownership and final paired
+  acceptance remain open. No full suite rerun, activation, push or release.

@@ -11,6 +11,7 @@ from pathlib import Path
 from .contracts import CapabilityResult
 if TYPE_CHECKING:
     from .native_file_text import Request as TextRequest, Reply as TextReply
+    from .native_file_mutation import Mutation
 
 from .session_state import (
     DEFAULT_RESULT_RETENTION_USER_TURNS, FileDeliveryManifest, FileGrant, FileResultLease,
@@ -214,6 +215,14 @@ class NativeLogicalState:
         from .native_file_text import NativeTextBinding
         def invoke() -> tuple[int, TextReply | None]:
             return cast(NativeTextBinding, self._binding).file_registry_text(request)
+        return self.run_file_operation(invoke) if native_file_observation_port.get() is None else invoke()
+
+    def mutate_file(self, path: Path, *, session: str, content: str = '', edits: list[Any] | None = None,
+                    visible: frozenset[str] | None = None) -> Mutation | CapabilityResult:
+        from .file_state import native_file_observation_port
+        from .native_file_mutation import NativeMutationBinding, mutate
+        def invoke() -> Mutation | CapabilityResult:
+            return mutate(cast(NativeMutationBinding, self._binding), self._store, path, session=session, content=content, edits=edits, visible=visible)
         return self.run_file_operation(invoke) if native_file_observation_port.get() is None else invoke()
 
     def close(self) -> None:

@@ -9,12 +9,13 @@ from .native_file_commit import NativeCommitBinding, NativeFileCommit
 from .native_file_io import NativeFileIo, NativeIoBinding
 from .native_file_read import NativeReadBinding
 from .native_file_text import NativeTextBinding
+from .native_file_mutation import NativeMutationBinding
 from .native_logical_state import _status
 
 T = TypeVar('T')
 
 
-class NativeFileOperationBinding(NativeCommitBinding, NativeIoBinding, NativeReadBinding, NativeTextBinding, Protocol):
+class NativeFileOperationBinding(NativeCommitBinding, NativeIoBinding, NativeReadBinding, NativeTextBinding, NativeMutationBinding, Protocol):
     def file_registry_scope(self, body: Callable[[], None]) -> tuple[int, bool | None]: ...
 
 
@@ -28,6 +29,9 @@ class NativeFileOperations:
             raise RuntimeError('native file mutation plan capability required')
         if not callable(getattr(binding, 'file_registry_cancel', None)):
             raise RuntimeError('native file cancellation capability required')
+        for capability in ('file_registry_mutation', 'file_registry_effect'):
+            if not callable(getattr(binding, capability, None)):
+                raise RuntimeError(f'native file service capability required: {capability}')
         self._binding = binding
         self._commit = NativeFileCommit(binding)
         self._io = NativeFileIo(binding)

@@ -6,6 +6,7 @@
 #include "file_io_awaitable.hpp"
 #include "file_read_service.hpp"
 #include "file_text_awaitable.hpp"
+#include "file_mutation_service.hpp"
 #include "detail/blocking_replies.hpp"
 #include "native/io/owner_thread.hpp"
 #include "native/domain/file_logical_lane.hpp"
@@ -228,6 +229,39 @@ public:
         });
       };
       read::start(&loop_, std::move(request), std::move(check), std::move(authorize), std::move(publish), std::move(sink), control);
+    });
+  }
+  file_logical::Receipt<::pal::native_v1::execution::file_mutation::Result>
+  file_registry_mutation(::pal::native_v1::execution::file_mutation::Request request) noexcept {
+    namespace mutation = ::pal::native_v1::execution::file_mutation;
+    using R = file_logical::Receipt<mutation::Result>;
+    return file_scope_call<R>([this, request = std::move(request), control = file_registry_controller()](auto sink) mutable noexcept {
+      auto authorize = [this](mutation::Context& value) {
+        return stores_->read([&](file_logical::StorePool const& pool) {
+          return pool.inspect<file_logical::Status>(value.request.store, [&](file_logical::Store const& store) { return mutation::authorize(store, value); });
+        });
+      };
+      auto admit = [this](mutation::Context& value) {
+        return stores_->read([&](file_logical::StorePool const& pool) {
+          return pool.inspect<file_logical::Status>(value.request.store, [&](file_logical::Store const& store) { return mutation::admit(store, value); });
+        });
+      };
+      auto publish = [this](mutation::Context& value) {
+        return stores_->write([&](file_logical::StorePool& pool) {
+          return pool.apply<file_logical::Status>(value.request.store, [&](file_logical::Store& store) { return mutation::publish(store, value); });
+        });
+      };
+      auto retained = [this, sink = std::move(sink)](R output) mutable noexcept {
+        if(output.value.context && output.value.context->effect.work_started) {
+          auto const& result = *output.value.context;
+          registry_->write([&](file_registry::Registry& registry) noexcept {
+            return registry.retain_effect(result.request.store, {result.effect, static_cast<std::uint64_t>(result.failure), result.owner_code,
+                                                                 result.plan.after_digest, result.plan.total});
+          });
+        }
+        sink(std::move(output));
+      };
+      mutation::start(&loop_, std::move(request), std::move(authorize), std::move(admit), std::move(publish), std::move(retained), control);
     });
   }
   template <class R, class Start> R file_scope_call(Start start) noexcept {
