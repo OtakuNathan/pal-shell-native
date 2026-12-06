@@ -4,6 +4,7 @@
 #include "file_registry_scope.hpp"
 #include "file_commit_awaitable.hpp"
 #include "file_io_awaitable.hpp"
+#include "file_read_service.hpp"
 #include "detail/blocking_replies.hpp"
 #include "native/io/owner_thread.hpp"
 #include "native/domain/file_logical_lane.hpp"
@@ -189,17 +190,51 @@ public:
   template <class Operation> file_logical::Receipt<typename Operation::Result> file_backend_call(typename Operation::Request request) noexcept {
     namespace backend = ::pal::native_v1::execution::file_backend;
     using R = file_logical::Receipt<typename Operation::Result>;
+    return file_scope_call<R>([this, request = std::move(request)](auto sink) mutable noexcept {
+      backend::start<Operation>(&loop_, std::move(request), backend::Receiver<Operation, decltype(sink)>{std::move(sink)});
+    });
+  }
+  file_logical::Receipt<::pal::native_v1::execution::file_read::Result>
+  file_registry_read_view(::pal::native_v1::execution::file_read::Request request) noexcept {
+    namespace read = ::pal::native_v1::execution::file_read;
+    using R = file_logical::Receipt<read::Result>;
+    return file_scope_call<R>([this, request = std::move(request)](auto sink) mutable noexcept {
+      auto check = [this](read::Request const& request) {
+        return stores_
+            ->read([&](file_logical::StorePool const& pool) {
+              return pool.inspect<file_logical::Status>(request.store, [&](file_logical::Store const& store) {
+                auto code = read::preflight(store, request);
+                return file_logical::Status{code, code == Code::ok};
+              });
+            })
+            .code;
+      };
+      auto authorize = [this](read::Source const& source) {
+        return stores_->read([&](file_logical::StorePool const& pool) {
+          return pool.inspect<file_logical::Receipt<read::Authorization>>(source.request.store,
+                                                                          [&](file_logical::Store const& store) { return read::authorize(store, source); });
+        });
+      };
+      auto publish = [this](read::Result const& result) {
+        return stores_->write([&](file_logical::StorePool& pool) {
+          return pool.apply<file_logical::Status>(result.source.request.store, [&](file_logical::Store& store) { return read::publish(store, result); });
+        });
+      };
+      read::start(&loop_, std::move(request), std::move(check), std::move(authorize), std::move(publish), std::move(sink));
+    });
+  }
+  template <class R, class Start> R file_scope_call(Start start) noexcept {
     if(!file_scope_ || !file_scope_->inside()) return {Code::invalid};
     auto receipt = replies_.try_reserve();
     if(!receipt) return {Code::full};
     try {
-      Executor::task_t task([this, ticket = *receipt, request = std::move(request)]() mutable noexcept {
+      Executor::task_t task([this, ticket = *receipt, start = std::move(start)]() mutable noexcept {
         if(phase_.state() == Phase::State::Quarantined) {
           replies_.complete(ticket, R{Code::indeterminate});
           return;
         }
         auto sink = [this, ticket](R result) noexcept { replies_.complete(ticket, std::move(result)); };
-        backend::start<Operation>(&loop_, std::move(request), backend::Receiver<Operation, decltype(sink)>{std::move(sink)});
+        start(std::move(sink));
       });
       if(executor_->try_dispatch_batch(&task, 1) != 1) {
         replies_.refuse(*receipt);

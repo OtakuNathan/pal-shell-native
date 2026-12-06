@@ -206,6 +206,7 @@ private:
 #include "live/execution_file_registry_converters.hpp"
 #include "live/execution_file_commit_converters.hpp"
 #include "live/execution_file_io_converters.hpp"
+#include "live/execution_file_read_converters.hpp"
 namespace portal::pal_shell {
 #define PAL_FILE_SCOPE_CLASS FileAuthority
 #include "live/execution_file_scope_binding.inc"
@@ -360,6 +361,10 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     return nullptr;
   }
   if(PyModule_AddIntConstant(result, "FILE_IO_VERSION", file_logical_version) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  if(PyModule_AddIntConstant(result, "FILE_READ_VERSION", file_logical_version) < 0) {
     Py_DECREF(result);
     return nullptr;
   }

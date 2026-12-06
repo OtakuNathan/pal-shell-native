@@ -26,24 +26,38 @@ import _pal_shell_runtime as shell
 from pal.foundation.native_lifecycle_gate import native_lifecycle_gate
 from pal.execution.native_logical_state import native_logical_state
 from pal_shell_worker._file_core.native_logical_state import NativeLogicalState
+from pathlib import Path
+from tempfile import TemporaryDirectory
 gate = native_lifecycle_gate(resident, registry=True, workers=True)
 owner = shell.FileAuthority(2)
 one = native_logical_state(resident, gate)
 two = NativeLogicalState(owner)
+directory = TemporaryDirectory()
+path = Path(directory.name) / 'source'
+path.write_bytes('\\ufeffhello\\r\\n世界\\n'.encode())
+def read(state):
+    return state.read_file_view(path, session='scope', offset=1, blocks=((1, 10),), multi=False,
+        defer=False, cache_visible=None, display_visible=None)
 try:
     assert one.begin_input(execution_lifetime_id='scope', input_id='pal').current_user_turn == 1
     assert two.context('scope').current_user_turn == 0
     assert two.begin_input(execution_lifetime_id='scope', input_id='shell').current_user_turn == 1
     assert one.begin_input(execution_lifetime_id='scope', input_id='pal-next').current_user_turn == 2
     assert two.context('scope').current_user_turn == 1
+    pal_read, shell_read = read(one), read(two)
+    assert pal_read.status == shell_read.status == 'ok'
+    assert pal_read.text == shell_read.text
+    assert pal_read.context_delivery == shell_read.context_delivery
     one.close()
     gate.close()
     assert two.begin_input(execution_lifetime_id='scope', input_id='shell-next').current_user_turn == 2
+    assert read(two).text == shell_read.text
 finally:
     one.close()
     two.close()
     gate.close()
     assert owner.close() == 0
+    directory.cleanup()
 '''
     result = subprocess.run([sys.executable, '-c', script, first], capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stdout + result.stderr

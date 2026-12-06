@@ -1,6 +1,6 @@
 # Shell Native 第二阶段：Native 微内核迁移计划
 
-状态：独立 development worktree 已完成多批 Engine、Worker journal/output、Host route/gate、Slot admission、native RPC lifetime、共享原生 file grant、registry scope 和 CAS 提交迁移，最新证据见文末施工记录。Phase 4/5 仍有 Python ownership，Phase 6 的剩余文件 I/O、算法和 Host 边界尚未收口；完整 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，当时与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
+状态：独立 development worktree 已完成多批 Engine、Worker journal/output、Host route/gate、Slot admission、native RPC lifetime、共享原生 file grant、registry scope 和 CAS 提交迁移，最新证据见文末施工记录。Phase 4/5 仍有 Python ownership，Phase 6 的剩余文件算法和 Host 边界尚未收口；完整 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，当时与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
 
 当前默认构建已启用 generated Engine owner/clock、Lease 和 FF 本地输入/输出；旧 Engine 只作为显式 `PAL_SHELL_LEGACY_ORACLE=ON` oracle。默认构建切换不代表剩余 Python 协调和 Phase 4/5/6 已验收。
 
@@ -2229,3 +2229,59 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   linked service 尚未 exception-disabled，Windows 仍待实际验收。
   未激活、remote push 或发布，CI Pal ref 仍等配套 commit 发布后更新；
   Phase 4/5/6 尚未结束。
+
+
+### 原生 read-view：摘要、范围、呈现与授权发布
+
+- 配套 Pal `0701944a`，完整 revision 见导出的 SOURCE.json。compact 分支是唯一
+  权威源码；同一 read-view 服务同时用于 resident local capability 与
+  Worker registry。默认 Worker 要求 `FILE_READ_VERSION=1`，能力缺失
+  明确拒绝。Python 只做输入校验、既有路径边界适配和结果 DTO 解码；
+  hashlib、splitlines、范围合并、可见性判断及行号/交付 spans 均由原生
+  实现承担。显式 reference backend 保留原实现，不作为运行失败 fallback。
+- 一次 Portal 请求包含两段拥有式 FF via/awaitable backend 工作：读取、
+  SHA-256 和 Unicode 行索引；真实 owner 按实际 digest 查询授权后再
+  呈现。每段复用共享 libuv physical completion relation。稳定 State
+  和 Lease writer 跨工作保留；Store loan 只在 owner 同步命令内存在，
+  不跨 suspension 保存引用。完整调用沿用 scope caller pin。
+- FileReadPhase.inc 是状态/转移的唯一来源，C++ relation 和基础 TLA+
+  均由 Jacquard 生成。FileReadGuards 只 EXTENDS 生成的 Next，补运行时
+  revision、physical join、失败发布和生命周期约束；没有第二套手写
+  transition table。generated/safe 模型通过，去掉 revision、join、失败
+  receipt 等待或 Store 存活条件的4个 mutant 各产生预期反例。失败可
+  在 backend 工作中进入 Refused，但 receipt 仍等待真实物理回调。
+- Store 新增不可回绕 revision，授权后并发变更或退役会拒绝发布，结果
+  不带 delivery spans。完整读取快照先准备 map node 再提交，无分配
+  地更新授权状态；deferred read 只失效真正过时的证据，不提前授予
+  read grant。现有交付 ACK 仍是实际授予可见性的边界。
+- 实际 FF fixture 注入 source/render/line-index allocation 与 GNU STL
+  publication node allocation 故障，均不改变 Store revision；随后成功
+  请求证明 bounded reply credit 回收。扣住第二个物理回调，分别检查
+  revision 变化、Store 退役、close 等待；此时 owner 仍能处理查询。
+  纯 backend 实际以 `-fno-exceptions` 构建；不由此声称整个 linked
+  Runtime 已 exception-disabled。
+- 39项原生读取测试含100组 seeded Unicode/范围对拍，覆盖 BOM、全部
+  splitlines 边界、CRLF、astral Unicode、NUL、部分可见性、超大 offset、
+  退役及错误；禁止 Python hash/coverage 算法后现代路径仍通过。
+  双 DSO 的两种 import order 都实际执行 read-view，关掉 Pal owner 后
+  Shell owner 继续读取。共享 SHA primitive 原 edge C++ 与19项 verifier
+  回归通过。
+- 最终默认 CTest116/116、Worker227 passed / 2 skipped、Host277 passed /
+  1 skipped（162.06s，含 packaged native host round）通过。strict mypy
+  107文件、architecture/typing129项通过。checked FF fixture、ASan/
+  UBSan2项通过；未加 suppression 的 Valgrind 为0 errors，definite/
+  indirect/possible lost 均0，200 bytes / 2 blocks Lease registry reachable。
+  独立 native component 真实 profile、14项 file suites 和显式 oracle
+  6项通过。Pal checked 实际模块专项242项通过，含真实 Runtime 启动、
+  工具轮次和关闭；同期 history/model 声明变化已通过重建实际 artifact
+  对齐并复验，保留原验收条件。
+- 本地 hot-cache 单行全 registry read，10次 warmup 后100次采样，
+  1 KiB/64 KiB/1 MiB 的 reference p50 为101/194/1635 us，native 为
+  110/496/6400 us。小文件减少了往返，大文件仍慢，需要进一步 profile；
+  不声称整体提速。完整 Runtime DSO ELF text 为1,313,524 bytes，含其余
+  Runtime 组件。export 现在仅在内容变化时重写文件，避免无关 manifest
+  更新触发整个原生模块重新编译。
+- edit/write 算法、同步 ABI caller 等待及线程池适配、Host protected
+  file 边界、其他 Python Future/手写 FFI ownership 仍需迁移。混合
+  STL/Lease exception 边界、Windows 和完整发布验收仍在清单；Phase
+  4/5/6 尚未完成。本批没有激活、remote push 或发布。
