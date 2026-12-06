@@ -7,16 +7,21 @@ import _pal_shell_host as native
 
 
 def test_native_observation_ledger_rejects_foreign_thread_reads_and_writes():
-    assert native.OBSERVATION_LEDGER_VERSION == 4
+    assert native.OBSERVATION_LEDGER_VERSION == 5
     ledger = native.ObservationLedger(True)
     replies = []
     thread = threading.Thread(target=lambda: replies.extend((
         ledger.offer('7', 'epoch:7', 'wrong', 1, {'status':'running','event_sequence':1,'stdout_total':4}), ledger.frontier('epoch:7'),
         ledger.session_prepare('7', {'committed': True}), ledger.session_get(1, 'committed'), ledger.session_work(False, 0),
-        ledger.work_begin('7', False, 0), ledger.ready(), ledger.close())))
+        ledger.work_begin('7', False, 0), ledger.ready(),
+        ledger.pending_prepare('call', 'turn', '', {'status': 'exited'}, 8), ledger.pending_flags(1),
+        ledger.pending_mark(1, 1), ledger.pending_reserve(1, 5), ledger.pending_commit(1), ledger.pending_erase(1),
+        ledger.pending_work(False, 0), ledger.pending_matching({'status': 'exited'}, True), ledger.session_scope('7'), ledger.pending_clear(), ledger.close())))
     thread.start()
     thread.join(3)
-    assert not thread.is_alive() and [reply[0] if type(reply) is tuple else reply for reply in replies] == [10] * 8
+    # Commit uses a signed small-integer action receipt; other methods use positive codes.
+    assert not thread.is_alive()
+    assert [abs(reply[0] if type(reply) is tuple else reply) for reply in replies] == [10] * 18
     code, stamp, _ = ledger.session_prepare('7', {'committed': True})
     assert code == 0 and ledger.session_publish(stamp) == 0
     code, handle, _ = ledger.offer('7', 'epoch:7', 'correct', 1, {'status':'running','event_sequence':1,'stdout_total':4})

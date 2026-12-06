@@ -119,6 +119,25 @@ template <class Reply, class Code, std::size_t Capacity> class SessionPolicies f
   }
 
 public:
+  // Tool delivery is one native turn. Host DTO publication is not policy authority.
+  Id session_stamp(std::string_view key) const noexcept {
+    auto* record = session(key);
+    return record ? record->stamp : 0;
+  }
+  void tool_delivery(Id stamp, bool ready, bool state_only, bool failure, bool terminal, Id out, Id err) noexcept {
+    auto* record = find(stamp);
+    if(!record) return;
+    record->values[static_cast<std::size_t>(SessionField::committed)] = SessionValue::flag(true);
+    if(!ready || state_only) return;
+    record->values[static_cast<std::size_t>(SessionField::output_failure)] = failure ? SessionValue::flag(true) : SessionValue{};
+    if(failure) return;
+    if(terminal) record->values[static_cast<std::size_t>(SessionField::terminal_delivered)] = SessionValue::flag(true);
+    auto& offsets = record->values[static_cast<std::size_t>(SessionField::offsets)];
+    offsets.number = std::max(offsets.number, out);
+    offsets.stderr_bytes = std::max(offsets.stderr_bytes, err);
+    offsets.kind = SessionValue::Kind::offsets;
+    offsets.stdout_present = offsets.stderr_present = true;
+  }
   Reply work_begin(std::string_view key, bool preparing, Id node, Id ticket) noexcept {
     auto* record = session(key);
     if(!record) return {Code::missing};

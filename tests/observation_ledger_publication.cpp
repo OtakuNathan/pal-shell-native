@@ -91,6 +91,17 @@ int main() {
     PyErr_Clear();
     CHECK(owner->session_publish(failed_session.value) == 2);
     CHECK(owner->session_get(session.value, "committed").receipt.code == pal::shell::service::ObservationLedger::Code::ok);
+    portal::pal_shell::PendingInput pending_raw;
+    auto pending = owner->pending_prepare("call", "turn", "", pending_raw, 8);
+    CHECK(owner->pending_publish(pending.value) == 0);
+    auto pending_replacement = owner->pending_prepare("call", "turn", "", pending_raw, 9);
+    fail_reply = true;
+    CHECK(Converter::to(context, pending_replacement) == nullptr && PyErr_ExceptionMatches(PyExc_MemoryError));
+    PyErr_Clear();
+    CHECK(owner->pending_publish(pending_replacement.value) == 2);
+    CHECK(owner->pending_flags(pending.value).code == pal::shell::service::ObservationLedger::Code::ok);
+    CHECK(owner->pending_mark(pending.value, 1) == 0 && owner->pending_commit(pending.value) == 4);
+    CHECK(owner->pending_flags(pending.value).code == pal::shell::service::ObservationLedger::Code::missing);
     portal::pal_shell::ObservationInput raw;
     raw.fields[static_cast<std::size_t>(pal::shell::domain::ObservationField::status)].value = std::string("running");
     auto captured = owner->capture("7", raw);

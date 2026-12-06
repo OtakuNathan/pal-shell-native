@@ -36,7 +36,7 @@ class CoverageView:
 class NativeObservationLedger:
     def __init__(self, *, check_state, check_order):
         module = load_host()
-        if getattr(module, 'OBSERVATION_LEDGER_VERSION', 0) != 4:
+        if getattr(module, 'OBSERVATION_LEDGER_VERSION', 0) != 5:
             raise ImportError('matching native observation ledger required')
         self.native = module.ObservationLedger(True)
         self.check_state, self.check_order = check_state, check_order
@@ -196,3 +196,6 @@ class NativeObservationLedger:
 
     def session_work(self, target=None):
         return _checked(self.native.session_work(target is not None, target or 0), accepted=(9,))[1]
+
+    def session_scope(self, sid):
+        return _checked(self.native.session_scope(str(sid)), accepted=(9,))[1]

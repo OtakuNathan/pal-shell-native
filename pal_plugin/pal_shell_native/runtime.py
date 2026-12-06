@@ -58,7 +58,9 @@ class NativeShellOwner:
         self.observations = ObservationOwner(self, resident=resident)
         if self.observations.ledger is not None:
             from .session_contexts import SessionContexts
+            from .pending_outputs import PendingOutputs
             self.sessions = SessionContexts(self.observations.ledger)
+            self.pending = PendingOutputs(self.observations.ledger)
 
     @property
     def completion_blocked(self):
@@ -69,8 +71,9 @@ class NativeShellOwner:
                     any(not s.get('terminal_delivered') and not s.get('output_failure_reported') and
                         s.get('watching', True)
                         for s in self.sessions.values() if target is None or s.get('target', 0) == target))
-        return bool(sessions_blocked
-                    or any(not p.delivered for p in self.pending.values() if target is None or p.result.get('target', 0) == target)
+        pending_blocked = (self.pending.work(target) & 2 if self.observations.ledger is not None else
+            any(not p.delivered for p in self.pending.values() if target is None or p.result.get('target', 0) == target))
+        return bool(sessions_blocked or pending_blocked
                     or (target in (None, 0) and self._shell is not None and self._shell._foreground))
 
     @property
@@ -171,12 +174,18 @@ class NativeShellOwner:
         pending = PendingOutput(result, str(call.meta.get("turn_id") or ""), recovery_of=recovery_of,
                                 borrowed=borrowed)
         self.pending[tool_call.call_id] = pending
+        pending = self.pending[tool_call.call_id]
+        result = pending.result
         try:
             if result.get("target") and raw is None:
-                retained = sum(item.result.get("stdout_total", 0) + item.result.get("stderr_total", 0)
-                               for item in self.pending.values() if item.result.get("target") and item.raw is not None)
-                incoming = result.get("stdout_total", 0) + result.get("stderr_total", 0)
-                if retained + incoming > REMOTE_PENDING_BYTES:
+                if self.observations.ledger is not None:
+                    admitted = self.pending.reserve(tool_call.call_id, REMOTE_PENDING_BYTES)
+                else:
+                    retained = sum(item.result.get("stdout_total", 0) + item.result.get("stderr_total", 0)
+                                   for item in self.pending.values() if item.result.get("target") and item.raw is not None)
+                    incoming = result.get("stdout_total", 0) + result.get("stderr_total", 0)
+                    admitted = retained + incoming <= REMOTE_PENDING_BYTES
+                if not admitted:
                     raise RemoteFailure("output_capacity", "Local output retention capacity is exhausted", effect="applied")
             from .snapshot_delivery import materialize_delivery
             recover = self.observations.recovery.run if self.observations.recovery is not None else retry_read
@@ -191,6 +200,9 @@ class NativeShellOwner:
         return pending.raw
 
     async def commit(self, call_id):
+        if self.observations.ledger is not None:
+            self._commit_native(call_id)
+            return
         pending = self.pending.get(call_id)
         if pending is None:
             return
@@ -241,6 +253,33 @@ class NativeShellOwner:
             # For a live partial snapshot, retire just its recovery ancestry.
             while (retired := self.pending.pop(call_id, None)) is not None:
                 call_id = retired.recovery_of
+        self.notify()
+
+    def _commit_native(self, call_id):
+        receipt = self.pending.commit(call_id)
+        if receipt is None:
+            return
+        action, pending, session_stamp = receipt
+        attached = bool(action & 64)
+        action &= 63
+        if action == 1:  # Borrowed readers never mutate their original owner.
+            return
+        if action == 0:
+            self.notify()
+            return
+        sid = pending.result['session_id']
+        if action in (2, 3):
+            if action == 3 and attached:
+                self.observations.failures[sid] = pending.failure
+            if attached:
+                self.observations.note_tool_state(call_id, pending.result, turn_id=pending.turn_id)
+            return
+        if attached:
+            self.observations.failures.pop(sid, None)
+            self.observations.note_tool_delivery(call_id, pending.result, turn_id=pending.turn_id)
+        if action == 5:
+            from .adapter import Completion
+            self.observations.acknowledge(Completion(sid, pending.turn_id, pending.result), session_stamp=session_stamp)
         self.notify()
 
     async def interrupt(self, turn_id):

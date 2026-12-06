@@ -237,6 +237,7 @@ public:
 #include "native/bindings/observation_ledger_reply.hpp"
 #include "native/bindings/observation_snapshot.hpp"
 #include "native/bindings/session_policy.hpp"
+#include "native/bindings/pending_output.hpp"
 namespace portal {
 template <> struct py_backend::converter<pal_shell::id_t> {
   static PyObject* to(context_t&, pal_shell::id_t value) { return PyLong_FromUnsignedLongLong(value); }
@@ -531,7 +532,7 @@ PyMODINIT_FUNC PyInit__pal_shell_host() {
     Py_DECREF(result);
     return nullptr;
   }
-  if(PyModule_AddIntConstant(result, "OBSERVATION_LEDGER_VERSION", 4) < 0) {
+  if(PyModule_AddIntConstant(result, "OBSERVATION_LEDGER_VERSION", 5) < 0) {
     Py_DECREF(result);
     return nullptr;
   }

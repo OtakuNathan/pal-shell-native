@@ -2,6 +2,7 @@
 #include "native/domain/observation_delivery.hpp"
 #include "native/domain/observation_snapshot.hpp"
 #include "native/service/session_policy.hpp"
+#include "native/service/pending_outputs.hpp"
 #include <array>
 #include <algorithm>
 #include <memory>
@@ -23,6 +24,7 @@ public:
   static constexpr std::size_t capacity = 4096;
   using Policies = SessionPolicies<Reply, Code, capacity>;
   using PolicyRead = typename Policies::Read;
+  using Outputs = PendingOutputs<Reply, Code, capacity>;
 
 private:
   struct Coverage {
@@ -60,6 +62,7 @@ private:
   std::array<std::unique_ptr<Node>, capacity> nodes_{};
   std::array<std::unique_ptr<SnapshotOwner>, capacity> snapshots_{};
   Policies policies_;
+  Outputs outputs_;
   Id next_ = 1;
   bool closed_ = false;
   Node* find(Id id) noexcept {
@@ -94,6 +97,46 @@ private:
 public:
   ObservationLedger() = default;
   ObservationLedger(ObservationLedger const&) = delete;
+  Reply pending_prepare(std::string call, std::string turn, std::string recovery, PendingInput facts, unsigned flags) noexcept {
+    if(closed_) return {Code::closed};
+    if(!next_) return {Code::exhausted};
+    facts.session_stamp = policies_.session_stamp(std::to_string(facts.session));
+    auto reply = outputs_.prepare(next_, std::move(call), std::move(turn), std::move(recovery), std::move(facts), flags);
+    if(reply.code == Code::ok) ++next_;
+    return reply;
+  }
+  Reply pending_publish(Id stamp) noexcept { return closed_ ? Reply{Code::closed} : outputs_.publish(stamp); }
+  Reply pending_discard(Id stamp) noexcept { return closed_ ? Reply{Code::closed} : outputs_.discard(stamp); }
+  Reply pending_flags(Id stamp) const noexcept { return closed_ ? Reply{Code::closed} : outputs_.flags(stamp); }
+  Reply pending_mark(Id stamp, unsigned flag) noexcept { return closed_ ? Reply{Code::closed} : outputs_.mark(stamp, flag); }
+  Reply pending_reserve(Id stamp, Id limit) noexcept { return closed_ ? Reply{Code::closed} : outputs_.reserve(stamp, limit); }
+  Reply pending_erase(Id stamp) noexcept { return closed_ ? Reply{Code::closed} : outputs_.erase(stamp); }
+  Reply pending_clear() noexcept {
+    if(closed_) return {Code::closed};
+    outputs_.clear();
+    return {};
+  }
+  Reply pending_work(bool filtered, Id target) const noexcept { return closed_ ? Reply{Code::closed} : outputs_.work(filtered, target); }
+  Reply pending_matching(PendingInput const& facts, bool retire) noexcept { return closed_ ? Reply{Code::closed} : outputs_.matching(facts, retire); }
+  Reply pending_commit(Id stamp) noexcept {
+    if(closed_) return {Code::closed};
+    bool attached = false;
+    auto reply = outputs_.commit(stamp, [&](Outputs::Record const& entry, PendingAction action) {
+      auto const& facts = entry.facts;
+      const auto session = std::to_string(facts.session);
+      attached = facts.session_stamp && policies_.session_stamp(session) == facts.session_stamp;
+      if(!attached) return Code::ok;
+      if(action == PendingAction::live || action == PendingAction::terminal) {
+        auto covered = cover(session, facts.coverage_epoch + ":" + session, facts.sequence);
+        if(covered.code != Code::ok) return covered.code;
+      }
+      policies_.tool_delivery(facts.session_stamp, action != PendingAction::wait, action == PendingAction::state, action == PendingAction::failure,
+                              facts.terminal, facts.out, facts.err);
+      return Code::ok;
+    });
+    if(reply.code == Code::ok && attached) reply.value |= 64;
+    return reply;
+  }
   Reply work_begin(std::string session, bool preparing, Id node) noexcept {
     if(closed_) return {Code::closed};
     if(!next_) return {Code::exhausted};
@@ -152,6 +195,7 @@ public:
   Reply session_erase(Id stamp) noexcept { return closed_ ? Reply{Code::closed} : policies_.erase(stamp); }
   Reply session_unset(Id stamp, std::string_view field) noexcept { return closed_ ? Reply{Code::closed} : policies_.unset(stamp, field); }
   Reply session_work(bool filtered, Id target) const noexcept { return closed_ ? Reply{Code::closed} : policies_.work(filtered, target); }
+  Reply session_scope(std::string_view key) const noexcept { return closed_ ? Reply{Code::closed} : Reply{Code::ok, policies_.session_stamp(key)}; }
   Reply capture(std::string session, domain::ObservationSnapshotInput input) noexcept {
     if(closed_) return {Code::closed};
     if(!valid(session)) return {Code::invalid};
@@ -376,6 +420,7 @@ public:
     for(auto& scope : coverage_) scope.reset();
     for(auto& owner : snapshots_) owner.reset();
     policies_.clear();
+    outputs_.clear();
     return {};
   }
 };

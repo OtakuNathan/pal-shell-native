@@ -8,10 +8,11 @@ class ObservationLedger;
 using ObservationInput = ::pal::shell::domain::ObservationSnapshotInput;
 using SessionPatch = ::pal::shell::service::SessionPatch;
 using SessionRead = ::pal::shell::service::ObservationLedger::PolicyRead;
+using PendingInput = ::pal::shell::service::PendingInput;
 struct ObservationReply : ::pal::shell::service::ObservationLedger::Reply {
   using Core = ::pal::shell::service::ObservationLedger;
   ObservationLedger* publication = nullptr; // Mandatory Portal route, pinned by its receiver for this synchronous conversion only.
-  enum class Compensation { event, claim, capture, session, work };
+  enum class Compensation { event, claim, capture, session, work, pending };
   Compensation compensation = Compensation::event;
   ObservationReply(Core::Reply value) : Core::Reply(value) {}
   ObservationReply(Core::Code code) : Core::Reply{code} {}
@@ -36,6 +37,50 @@ public:
   // Python callback or loan escapes a turn; the GIL is not its owner authority.
   explicit ObservationLedger(bool) {}
   ObservationLedger(ObservationLedger const&) = delete;
+  ObservationReply pending_prepare(std::string call, std::string turn, std::string recovery, PendingInput input, std::uint64_t flags) {
+    auto reply = write([&](Core& core) {
+      if(flags > 63) return Core::Reply{Core::Code::invalid};
+      return core.pending_prepare(std::move(call), std::move(turn), std::move(recovery), std::move(input), static_cast<unsigned>(flags));
+    });
+    if(reply.code == Core::Code::ok) {
+      reply.publication = this;
+      reply.compensation = ObservationReply::Compensation::pending;
+    }
+    return reply;
+  }
+  int pending_publish(std::uint64_t stamp) {
+    return static_cast<int>(write([=](Core& core) { return core.pending_publish(stamp); }).code);
+  }
+  int pending_discard(std::uint64_t stamp) {
+    return static_cast<int>(write([=](Core& core) { return core.pending_discard(stamp); }).code);
+  }
+  ObservationReply pending_flags(std::uint64_t stamp) const {
+    return read([=](Core const& core) { return core.pending_flags(stamp); });
+  }
+  int pending_mark(std::uint64_t stamp, std::uint64_t flag) {
+    return static_cast<int>(
+        write([=](Core& core) { return flag > 63 ? Core::Reply{Core::Code::invalid} : core.pending_mark(stamp, static_cast<unsigned>(flag)); }).code);
+  }
+  int pending_reserve(std::uint64_t stamp, std::uint64_t limit) {
+    return static_cast<int>(write([=](Core& core) { return core.pending_reserve(stamp, limit); }).code);
+  }
+  int pending_erase(std::uint64_t stamp) {
+    return static_cast<int>(write([=](Core& core) { return core.pending_erase(stamp); }).code);
+  }
+  int pending_clear() {
+    return static_cast<int>(write([](Core& core) { return core.pending_clear(); }).code);
+  }
+  ObservationReply pending_work(bool filtered, std::uint64_t target) const {
+    return read([=](Core const& core) { return core.pending_work(filtered, target); });
+  }
+  ObservationReply pending_matching(PendingInput input, bool retire) {
+    return write([&](Core& core) { return core.pending_matching(input, retire); });
+  }
+  int pending_commit(std::uint64_t stamp) {
+    auto reply = write([=](Core& core) { return core.pending_commit(stamp); });
+    // Small integer receipt uses CPython's cached integers, with no tuple allocation after retirement.
+    return reply.code == Core::Code::ok ? static_cast<int>(reply.value) : -static_cast<int>(reply.code);
+  }
   ObservationReply work_begin(std::string session, bool preparing, std::uint64_t node) {
     auto reply = write([&](Core& core) { return core.work_begin(std::move(session), preparing, node); });
     if(reply.code == Core::Code::ok) {
@@ -81,6 +126,9 @@ public:
   }
   ObservationReply session_work(bool filtered, std::uint64_t target) const {
     return read([=](Core const& core) { return core.session_work(filtered, target); });
+  }
+  ObservationReply session_scope(std::string key) const {
+    return read([&](Core const& core) { return core.session_scope(key); });
   }
   SessionRead session_get(std::uint64_t stamp, std::string name) const {
     if(std::this_thread::get_id() != thread_) return {{Core::Code::wrong_owner}, {}};

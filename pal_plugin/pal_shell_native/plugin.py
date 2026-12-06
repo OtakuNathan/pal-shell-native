@@ -89,7 +89,7 @@ class NativePlugin:
     def start(self, scope):
         from .capabilities import RemoteTargetProvider
         from .lifecycle_owner import LifecycleOwner
-        lifecycle = LifecycleOwner(scope.core_context.port_registry.get('core:core'))
+        lifecycle = LifecycleOwner(scope.core_context.port_registry.get('core:core') if scope is not None else None)
         return ModuleHandle(module_id='remote', tier=MODULE_TIER_DETACHABLE, detachable=True,
                             introspection_provider=RemoteTargetProvider(),
                             execution_extension=NativeExtension(self.runtime_root, lifecycle=lifecycle))

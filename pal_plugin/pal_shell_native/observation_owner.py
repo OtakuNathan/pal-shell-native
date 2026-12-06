@@ -464,12 +464,12 @@ class ObservationOwner:
             return ('output', raw.get('target', 0), raw.get('runtime_epoch'), raw.get('output_id'))
         return event.session_id
 
-    def acknowledge(self, event):
+    def acknowledge(self, event, *, session_stamp=None):
         """Own cleanup after durable delivery, including explicitly abandoned output."""
         if self.closed or self.owner.closed:
             return None
         if self.recovery is not None:
-            return self._native_acknowledge(event)
+            return self._native_acknowledge(event, session_stamp=session_stamp)
         key = self.ack_key(event)
         previous = self.acking.get(key)
         terminal = event.result['status'] in TERMINAL
@@ -516,13 +516,13 @@ class ObservationOwner:
         self.ack_wakeups[key] = wakeup
         return self.acking[key]
 
-    def _native_acknowledge(self, event):
+    def _native_acknowledge(self, event, *, session_stamp=None):
         key = self.ack_key(event)
         terminal = event.result['status'] in TERMINAL
-        if terminal and key not in self.acking and event.session_id not in self.owner.sessions and not any(
-            self.ack_key(Completion(p.result['session_id'], p.turn_id, p.result)) == key
-            for p in self.owner.pending.values()
-        ):
+        scope = lambda: self.ledger.session_scope(event.session_id)
+        if session_stamp is None:
+            session_stamp = scope()
+        if terminal and key not in self.acking and not session_stamp and not self.owner.pending.matching(event.result):
             return None
 
         async def operation():
@@ -543,10 +543,9 @@ class ObservationOwner:
                             discard(event.result)
                         except Exception:
                             LOGGER.exception('shell local cleanup failed identity=%s', self.identity(event))
-                    self.owner.forget_session(event.session_id)
-                    for call_id, pending in tuple(self.owner.pending.items()):
-                        if self.ack_key(Completion(pending.result['session_id'], pending.turn_id, pending.result)) == key:
-                            self.owner.pending.pop(call_id, None)
+                    if session_stamp and scope() == session_stamp:
+                        self.owner.forget_session(event.session_id)
+                    self.owner.pending.matching(event.result, retire=True)
                 if self.acking.get(key) is task:
                     self.acking.pop(key, None)
 

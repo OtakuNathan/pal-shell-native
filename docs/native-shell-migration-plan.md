@@ -2982,3 +2982,65 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   canonicalization, Windows file notification and final combined paired
   acceptance. No full suite, production activation, push or release was
   performed; Phase 4/5/6 remain incomplete.
+
+### Native pending-output admission and delivery decisions
+
+- The resident observation Lease owner now also retains stamped pending-output
+  records: immutable target/epoch/output identity, session incarnation, byte
+  totals, turn/recovery ancestry and prepared/delivered/failure/borrowed policy.
+  Native inventory determines pending work and completion blockers, including
+  when host DTO associations are lost. Host output payloads/failure text remain
+  owning values at the boundary. Replacing a call invalidates its old handle;
+  host/Portal publication failure discards only the unpublished candidate.
+  `OBSERVATION_LEDGER_VERSION=5` is required; the bare `PendingOutput` DTO and
+  explicit role reference implementation retain their existing contracts.
+- Native commit selects wait, borrowed reader, state-only, export failure,
+  live delivery or terminal ACK. It applies committed/failure policy and
+  monotone delivered byte cursors, publishes native event coverage, and retires
+  live/borrowed recovery ancestry in the same owner turn. Borrowed readers do
+  not advance the original owner's coverage or ACK. Failure pruning and terminal
+  retirement compare the entire target/epoch/output identity, fixing the prior
+  output-ID-only failure pruning. An old pending record cannot update a replaced
+  session; asynchronous ACK completion checks its captured native incarnation
+  before forgetting that session. Existing FF recovery owns physical callbacks,
+  retry, cancellation and join; no new application mutex/CV/Future was added.
+- Remote materialization reserves native byte capacity before suspension, so
+  concurrent reads cannot both admit against an empty host raw-result cache.
+  Existing supplied raw output counts against subsequent admission; a refused
+  read's diagnostic does not invent retained bytes. Reservations persist through
+  failed materialization until retirement because validated partial bytes may
+  already exist. Capacity refusal preserves the applied command and original
+  output, without releasing or reexecuting it. This is logical host retention
+  admission, not proof that all physical output/cache ownership has migrated.
+- `pending-output-delivery-focused.log`: 16 selected native view/Portal,
+  observation ACK and real production delivery/watch checks pass.
+  `pending-output-remote-focused.log`: three checks pass, including real
+  local/remote borrowed recovery, honest capacity failure without command replay,
+  and replacement-session isolation. `pending-output-inventory-focused.log`
+  adds three checks for authoritative inventory, foreign-thread rejection and
+  capacity failure. One setdefault/view regression and three observation
+  failure/L1-publication/growing-output checks pass in
+  `pending-output-failure-projection-focused.log` and
+  `pending-output-observation-failure-focused.log`. Groups overlap. Initial
+  focused attempts exposed an incomplete test shell fixture and the prior
+  lifecycle change's unsupported embedded `NativePlugin.start(None)` path;
+  the fixture and same-loop lifecycle capture were corrected, and affected
+  cases passed. Existing builtin-type deprecation warnings remain.
+- Three focused CTests pass in `pending-output-inventory-native-focused.log`:
+  exception-disabled native output decisions, actual Portal receipt failure
+  compensation, and guarded TLC. The C++ driver covers full 4,096-entry inventory,
+  reclamation, stale handles, pending-read capacity, complete identity matching,
+  borrowed/cyclic ancestry, overflow and replaced sessions. Jacquard emits
+  `ShellPendingOutput.tla/.cfg` from `pending_output.inc`; its separate guard
+  checks the bounded commit-to-ACK selector and an expected missing-proof mutant.
+  This model does not prove physical FF ACK, separately authorized observation
+  ACKs, arbitrary pool identities or host scheduling.
+- ASan/UBSan pass (`pending-output-final-sanitized.log`). Unsuppressed native
+  Memcheck reports zero errors and zero blocks remaining, with 4,122 allocations
+  and frees (`pending-output-final-valgrind.log`). The default and explicit
+  legacy-oracle host modules both build. Portal/bootstrap retain their existing
+  exception boundary; whole-resident memory/performance acceptance remains open.
+- Still open: remaining physical output/cache and host-resource ownership,
+  router/transport coordination, caller-side file path canonicalization, Windows
+  notification and final combined paired acceptance. No full suite, activation,
+  push or release was performed; Phase 4/5/6 remain incomplete.

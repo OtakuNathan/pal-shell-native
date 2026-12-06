@@ -13,6 +13,7 @@ template <> struct py_backend::converter<pal_shell::ObservationReply> {
       else if(value.compensation == pal_shell::ObservationReply::Compensation::capture) (void)value.publication->discard_capture(value.value);
       else if(value.compensation == pal_shell::ObservationReply::Compensation::session) (void)value.publication->session_discard(value.value);
       else if(value.compensation == pal_shell::ObservationReply::Compensation::work) (void)value.publication->work_abort(value.value);
+      else if(value.compensation == pal_shell::ObservationReply::Compensation::pending) (void)value.publication->pending_discard(value.value);
       else (void)value.publication->retire(value.value);
     }
     return result;
