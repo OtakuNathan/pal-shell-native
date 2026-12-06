@@ -129,6 +129,15 @@ if(BUILD_TESTING)
   add_executable(session_lifecycle_test tests/session_lifecycle.cpp)
   target_include_directories(session_lifecycle_test PRIVATE .)
   add_test(NAME session_lifecycle COMMAND session_lifecycle_test)
+  if(NOT WIN32 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Built by every profile so the legacy and generated engines run the same races.
+    add_executable(shell_engine_exit_races_test tests/engine_exit_races.cpp)
+    target_include_directories(shell_engine_exit_races_test PRIVATE .)
+    target_link_libraries(shell_engine_exit_races_test PRIVATE pal-shell-engine)
+    target_link_options(shell_engine_exit_races_test PRIVATE -Wl,--wrap=waitid -Wl,--wrap=read)
+    add_test(NAME shell_engine_exit_races COMMAND shell_engine_exit_races_test)
+    set_tests_properties(shell_engine_exit_races PROPERTIES TIMEOUT 120)
+  endif()
 endif()
 
 # The staged domain is built independently from the legacy engine. Published

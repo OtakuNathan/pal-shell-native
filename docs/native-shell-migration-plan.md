@@ -928,3 +928,31 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   271 passed / 1 skipped、legacy 4/4；ASan/UBSan binding
   7/7（Python LSan disabled），Valgrind 0 errors、0 lost
   bytes（Python interpreter still-reachable 403,823 bytes）。未上线。
+
+### 实际 Engine 结算竞争夹具（legacy / generated 同一对拍）
+
+`tests/engine_exit_races.cpp` 直接链接 `pal-shell-engine`，在 legacy
+（pre-migration profile）与 Release generated profile 上运行同一二进制
+语义，并用 `--wrap=waitid/read` 制造确定性窗口；不提交远端命令、不改
+任何 Engine 代码。
+
+- A（20 轮）：子进程已真实退出、waiter 的 `waitid` 观察被扣住时到达
+  cancel。两种实现均只发布一次终态：status `cancelled`、保留真实
+  returncode 3、signal 0、error 为空；越过 1s kill timer 后该 session
+  没有任何其他事件。
+- B（10 轮）：owner lane 被另一个 session 的首次 8192 字节 read 扣住，
+  此时 Y 写满 40,000 字节并退出，exit 观察与可读 pipe 同时排队。两种
+  实现的终态都带完整输出、returncode 6、无截断。
+  早期版本用「大于 pipe 容量的输出」或「孙进程持有 stderr」都被否决：
+  前者因 backpressure 使子进程必须等排空才能退出，窗口不存在；后者在
+  exit 观察时按设计 SIGKILL 整个进程组。无限额命令直接写输出文件、
+  没有管道，故 B 显式使用 output limit。
+- C（5 轮）：终态之后再 cancel 只得到 `cancel_requested`，不会复活。
+- Mutant：去掉 `settle` 的 `s->output || s->errors` 守卫后，generated
+  gate 以 invalid lifecycle transition 拒绝提前结算（fixture 终止）。
+  需要说明的是，只用大输出、不扣 read 的早期 B 版本**没有**拒绝该
+  mutant，因此才改成当前形式。
+- 本机结果：modern CTest 55/55、legacy CTest 5/5；worker 158 passed /
+  2 skipped；host 270 passed / 2 skipped（pal-native-core 当前工作树
+  `1dd8d0f5`，非此前记录的配对 commit）；fixture ASan/UBSan 2/2（含
+  leak检测）、TSan 3/3。未上线，未改 macOS/Windows 路径。
