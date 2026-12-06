@@ -8,6 +8,9 @@
 #include "file_text_awaitable.hpp"
 #include "file_mutation_service.hpp"
 #include "file_helper_intents.hpp"
+#ifndef _WIN32
+#include "file_execution_bindings.hpp"
+#endif
 #include "detail/blocking_replies.hpp"
 #include "native/io/owner_thread.hpp"
 #include "native/domain/file_logical_lane.hpp"
@@ -21,6 +24,9 @@
 namespace pal::shell::service {
 namespace file_logical = ::pal::native_v1::execution::logical;
 namespace file_registry = ::pal::native_v1::execution::file_registry;
+#ifndef _WIN32
+namespace file_execution = ::pal::native_v1::execution::file_execution;
+#endif
 // The shared Pal reducer is mutated only by this FF owner. The synchronous
 // Portal compatibility caller waits on a lane-owned stamped receipt; the
 // owner never waits, invokes Python, or borrows the caller's stack.
@@ -39,6 +45,9 @@ public:
   };
 
 private:
+#ifndef _WIN32
+  template <class> friend struct file_execution::Bindings;
+#endif
   ReplyPool replies_;
   const unsigned capacity_;
   uv_loop_t loop_{};
@@ -47,6 +56,10 @@ private:
   std::optional<::pal::native_v1::execution::OwnerCell<file_registry::Registry>> registry_;
   std::optional<::pal::native_v1::execution::file_scope::Boundary> file_scope_;
   std::optional<::pal::native_v1::execution::OwnerCell<::pal::native_v1::execution::file_mutation::Intents>> file_helpers_;
+#ifndef _WIN32
+  std::optional<file_execution::Service> file_execution_;
+#endif
+  flux_foundry::detail::close_gate reply_callers_;
   io::OwnerThread thread_;
   uv_thread_t owner_thread_{};
   std::latch ready_{1}, joined_{1};
@@ -73,7 +86,7 @@ private:
       return;
     }
     try {
-      executor_.emplace(std::nothrow, &loop_, 128);
+      executor_.emplace(std::nothrow, &loop_, 256);
       if(executor_->error()) {
         init_ = Code::unavailable;
         failure_ = {InitStage::executor, executor_->error()};
@@ -83,9 +96,34 @@ private:
         file_helpers_.emplace();
         registry_.emplace();
         file_scope_.emplace(capacity_);
+#ifndef _WIN32
+        file_execution_.emplace(file_execution::Bindings<FileLogicalLane>::make(
+            {this,
+             [](void* route, file_execution::Ticket task) noexcept {
+               auto* owner = static_cast<FileLogicalLane*>(route);
+               owner->file_execution_->progress(task);
+               owner->file_execution_->pump();
+             },
+             [](void* route) noexcept { static_cast<FileLogicalLane*>(route)->finish_call(); }},
+            &loop_, &*executor_, [](void* route) noexcept { return static_cast<FileLogicalLane*>(route)->status(); },
+            [](void* route) noexcept { return static_cast<FileLogicalLane*>(route)->callers_.try_acquire(); },
+            [](void* route) noexcept { return static_cast<FileLogicalLane*>(route)->reply_callers_.try_acquire(); },
+            [](void* route) noexcept {
+              auto* owner = static_cast<FileLogicalLane*>(route);
+              owner->reply_callers_.release();
+              owner->schedule_close();
+            }));
+#endif
       }
     } catch(const std::bad_alloc&) { failure_ = {executor_ ? InitStage::authority : InitStage::executor, 0}; }
-    if(!stores_ || !registry_ || !file_scope_ || !*file_scope_) {
+    if(!stores_ || !registry_ || !file_scope_ || !*file_scope_
+#ifndef _WIN32
+       || !file_execution_
+#endif
+    ) {
+#ifndef _WIN32
+      file_execution_.reset();
+#endif
       file_scope_.reset();
       registry_.reset();
       file_helpers_.reset();
@@ -103,6 +141,9 @@ private:
     running_.store(true, std::memory_order_release);
     ready_.count_down();
     uv_run(&loop_, UV_RUN_DEFAULT);
+#ifndef _WIN32
+    file_execution_.reset();
+#endif
     file_scope_.reset();
     registry_.reset();
     file_helpers_.reset();
@@ -115,7 +156,11 @@ private:
     // request_close(true) holds the final publication ticket. Only after
     // all callers have consumed their receipts may one producer touch the
     // executor for the final close task. No poll/sleep or owner wait.
-    if(!callers_.closing() || callers_.pending() != 1 || scheduled_.exchange(true)) return;
+    if(!callers_.closing() || callers_.pending() != 1) return;
+    // Completion ingress remains available for already accepted helper work
+    // during close. Close its gate only after all operation pins have joined.
+    if(!reply_callers_.closing()) (void)reply_callers_.request_close(true);
+    if(reply_callers_.pending() != 1 || scheduled_.exchange(true)) return;
     Executor::task_t task([this]() noexcept {
       require(phase_.close());
       close_ = stores_->write([this](file_logical::StorePool& pool) {
@@ -125,6 +170,7 @@ private:
       });
       require(phase_.join());
       health_.store(Code::closed, std::memory_order_release);
+      reply_callers_.release();
       callers_.release();
       executor_->close();
     });
@@ -133,6 +179,13 @@ private:
   void finish_call() noexcept {
     callers_.release();
     schedule_close();
+  }
+
+  template <class F> auto with_file_authority(F function) {
+    return stores_->write([&](file_logical::StorePool& stores) {
+      return registry_->write(
+          [&](file_registry::Registry& registry) { return file_helpers_->write([&](auto& helpers) { return function(stores, registry, helpers); }); });
+    });
   }
 
 public:
@@ -157,6 +210,28 @@ public:
   }
   Code status() const noexcept { return init_ == Code::ok ? health_.load(std::memory_order_acquire) : init_; }
   InitFailure init_failure() const noexcept { return failure_; }
+#ifndef _WIN32
+  file_execution::Submission file_registry_submit(file_execution::Request request) noexcept {
+    if(init_ != Code::ok) return {init_};
+    if(on_owner()) return {Code::invalid};
+    return file_execution_->submit(std::move(request));
+  }
+  file_logical::Receipt<file_execution::Output> file_registry_take(file_execution::Ticket ticket) noexcept {
+    if(init_ != Code::ok) return {init_};
+    return file_execution_->take(ticket);
+  }
+  file_logical::Status file_registry_feedback(file_execution::Feedback input) noexcept {
+    if(init_ != Code::ok) return {init_};
+    return file_execution_->feedback(std::move(input));
+  }
+  file_logical::Status file_registry_cancel(file_registry::Cancel request) noexcept {
+    return call<file_logical::Status>([this, request = std::move(request)](file_logical::StorePool&) {
+      auto result = registry_->write([&](file_registry::Registry& registry) { return registry.cancel(request); });
+      if(result.code == Code::ok && !result.value) result.value = file_execution_->cancel(request);
+      return result;
+    });
+  }
+#endif
   file_logical::Receipt<::pal::native_v1::execution::GateSnapshot> file_scope_snapshot() noexcept {
     return call<file_logical::Receipt<::pal::native_v1::execution::GateSnapshot>>(
         [this](file_logical::StorePool&) { return file_logical::Receipt<::pal::native_v1::execution::GateSnapshot>{Code::ok, file_scope_->snapshot()}; });
@@ -415,6 +490,9 @@ public:
         try {
           auto result = stores_->write(std::move(function));
           replies_.complete(ticket, std::move(result));
+#ifndef _WIN32
+          file_execution_->pump();
+#endif
         } catch(...) {
           // Existing STL/Lease allocation boundary in the shared reducer.
           // An unknown partial mutation is quarantined, never reported as a
@@ -446,6 +524,9 @@ public:
         require(callers_.request_close(true));
         Executor::task_t stop([this]() noexcept {
           file_scope_->stop();
+#ifndef _WIN32
+          file_execution_->stop();
+#endif
           callers_.release();
           schedule_close();
         });

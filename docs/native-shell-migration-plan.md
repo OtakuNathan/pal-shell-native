@@ -2503,3 +2503,46 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   clean. No full suite rerun. Worker to_thread/sync-scope ingress, queued
   cancellation and the remaining Phase 4/5/6 acceptance are still open.
   No activation, push or release.
+
+### Native asynchronous file dispatcher — owner integration checkpoint
+
+- Authoritative Pal checkpoint: `6bd6545d`. The exported shared service now
+  has typed execute/sync/drain requests, FF controls allocated before enqueue,
+  same-scope FIFO admission and independent-scope physical work on the existing
+  FF/libuv backend. `FileLogicalLane` owns it on its existing uv executor;
+  this increment adds no executor thread, Python Future, mutex or CV.
+- A bounded 32-slot shared Lease mailbox retains owning results through an
+  explicit metadata acknowledgement. A successful feedback enqueue is not
+  reported as successful registry completion. Stamped credits prevent stale
+  result reuse. Atomic withdrawal cannot overtake a caller publishing an
+  accepted physical helper receipt; EOF consumes that receipt before dropping
+  presentation interest. Notification handles and physical work join before
+  their owner pins retire. Completion ingress remains available to accepted
+  helper work while the lane closes.
+- Four Jacquard definitions generate the task, notification, retained-slot and
+  owner transition relations and their base TLA modules. Focused TLC checks
+  verify those exact generated relations and guarded physical/poll join,
+  retained-effect and metadata-ack properties for one task and at most two
+  helper continuations. Early-free and lost-effect mutants produce expected
+  counterexamples. These bounds do not prove scheduling fairness or arbitrary
+  C++ payload guards.
+- Focused Linux evidence: `file-execution-focused-tests.log` in `build/modern`
+  records 4/4 passed (native dispatcher, existing lane lifecycle, exception-
+  disabled retained-slot fixture, generated models). The fixture exercises
+  independent scopes, queued FF cancellation, protected helper completion,
+  accepted helper receipt versus EOF, abandonment and lane close. The shared
+  slot fixture also exchanges 2,000 owning payload/ack pairs between threads.
+  `file-execution-sanitized.log` passes ASan/UBSan. Unsuppressed Memcheck in
+  `file-execution-valgrind.log`: 0 errors; 0 definite/indirect/possible loss;
+  568 bytes still reachable in two Lease bookkeeping allocations; 0 suppressed.
+  The standalone retained-slot target builds with `-fno-exceptions`; the
+  compatibility lane and whole linked runtime still use exception boundaries.
+- This is C++ owner integration, not the completed Worker migration. Portal
+  request/result conversion, the shared Python async presentation bridge,
+  synchronous admission before `file_execute` ACK, Worker sync/close draining,
+  and replacement of its file `asyncio.to_thread` calls remain next. The new
+  notification ingress is currently POSIX-only; existing Windows compatibility
+  code is retained behind the platform guard, without a Windows async claim.
+  Phase 4/5 ownership, real Worker acceptance, performance/memory attribution
+  and the final combined acceptance remain open. No production activation,
+  push or release; only focused checks were run in this increment.
