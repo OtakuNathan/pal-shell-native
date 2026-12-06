@@ -165,6 +165,9 @@ class FileWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('bad', self.worker.operations)
 
     async def test_cancelled_file_close_joins_handler_before_retiring_owner(self):
+        if self.worker.files.native_async:
+            await self._native_cancelled_close_drains_original_scope()
+            return
         from unittest.mock import patch
         from pal_shell_worker._file_core.file_read import FileReadTool
 
@@ -216,6 +219,269 @@ class FileWorkerTests(unittest.IsolatedAsyncioTestCase):
                 observer.join(5)
             self.assertFalse(observer.is_alive())
             self.assertFalse(failures, failures)
+
+    async def _native_cancelled_close_drains_original_scope(self):
+        # A held, admitted compatibility frame must also block async drain.
+        # The native lifecycle fixture separately holds physical file work.
+        await self.sync()
+        owner = self.worker.files.logical_owner
+        admission = []
+        code, accepted = owner.file_registry_scope(lambda: admission.append(
+            owner.file_registry_begin(('test', self.revision, 'held', 'read', True))))
+        self.assertEqual((code, accepted), (0, True))
+        self.assertEqual(admission[0][0], 0)
+        ticket = admission[0][1][1]
+        closing = asyncio.create_task(self.worker.files.close())
+        try:
+            await asyncio.sleep(0)
+            self.assertFalse(closing.done())
+            closing.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(closing.done())
+            self.assertEqual(owner.status(), 0)
+        finally:
+            receipts = []
+            owner.file_registry_scope(lambda: receipts.append(owner.file_registry_finish(('test', ticket, None))))
+            self.assertEqual(receipts, [(0, 0)])
+        with self.assertRaises(asyncio.CancelledError):
+            await closing
+        self.assertNotEqual(owner.status(), 0)
+
+    async def test_native_queued_cancel_is_visible_before_file_execute_ack(self):
+        if not self.worker.files.native_async:
+            self.skipTest('Native asynchronous file ingress required')
+        await self.sync()
+        owner = self.worker.files.logical_owner
+        admission = []
+        owner.file_registry_scope(lambda: admission.append(
+            owner.file_registry_begin(('test', self.revision, 'holding', 'read', True))))
+        self.assertEqual(admission[0][0], 0)
+        ticket = admission[0][1][1]
+        path = self.root / 'queued-write.txt'
+        oid = 'queued-file-operation'
+        try:
+            ref = await self.upload({'scope': 'test', 'revision': self.revision, 'action': 'write',
+                'args': {'file_path': str(path), 'content': 'must not be written'}})
+            await self.worker.handle('file_execute', {'operation_id': oid, 'payload': ref})
+            independent = await self.upload({'scope': 'independent', 'revision': 0, 'live': {}, 'pending': []})
+            await self.worker.handle('file_sync', {'payload': independent})
+            other_path = self.root / 'independent.txt'
+            independent = await self.upload({'scope': 'independent', 'revision': 0, 'action': 'write',
+                'args': {'file_path': str(other_path), 'content': 'independent scope progressed'}})
+            await self.worker.handle('file_execute', {'operation_id': 'independent-operation', 'payload': independent})
+            other = await self.query('independent-operation')
+            self.assertEqual(other['status'], 'ok', other)
+            self.assertEqual(other_path.read_text(), 'independent scope progressed')
+            reply = await self.worker.handle('file_cancel', {'operation_id': oid, 'scope': 'test'})
+            self.assertEqual(reply, {'requested': True})
+            result = await self.query(oid)
+            self.assertEqual(result['structured']['error_code'], 'FILE_CANCELLED', result)
+            self.assertEqual(result['effect_receipt']['outcome'], 'not_started', result)
+            self.assertFalse(path.exists())
+        finally:
+            owner.file_registry_scope(lambda: owner.file_registry_finish(('test', ticket, None)))
+
+    async def test_cancelled_native_waiter_retains_original_operation_receipt(self):
+        if not self.worker.files.native_async:
+            self.skipTest('Native asynchronous file ingress required')
+        await self.sync()
+        owner = self.worker.files.logical_owner
+        admission = []
+        owner.file_registry_scope(lambda: admission.append(
+            owner.file_registry_begin(('test', self.revision, 'holding', 'read', True))))
+        ticket = admission[0][1][1]
+        path = self.root / 'cancelled-waiter.txt'
+        oid = 'cancelled-native-waiter'
+        try:
+            tasks_before = set(self.worker.tasks)
+            ref = await self.upload({'scope': 'test', 'revision': self.revision, 'action': 'write',
+                'args': {'file_path': str(path), 'content': 'not applied'}})
+            await self.worker.handle('file_execute', {'operation_id': oid, 'payload': ref})
+            task, = self.worker.tasks - tasks_before
+            await asyncio.sleep(0)  # The accepted waiter reaches sock_recv.
+            task.cancel()
+            result = await self.query(oid)
+            self.assertEqual(result['structured']['error_code'], 'FILE_CANCELLED', result)
+            self.assertEqual(result['effect_receipt']['outcome'], 'not_started', result)
+            self.assertFalse(path.exists())
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        finally:
+            owner.file_registry_scope(lambda: owner.file_registry_finish(('test', ticket, None)))
+
+    async def test_native_async_presentation_failure_keeps_applied_receipt(self):
+        if not self.worker.files.native_async:
+            self.skipTest('Native asynchronous file ingress required')
+        await self.sync()
+        owner = self.worker.files.logical_owner
+        class BrokenPresentation:
+            raised = False
+            def __getattr__(self, name):
+                return getattr(owner, name)
+            def file_registry_take(self, ticket):
+                code, value = owner.file_registry_take(ticket)
+                if code == 0 and value[2] == 2 and not self.raised:
+                    self.raised = True
+                    raise RuntimeError('injected mutation presentation failure')
+                return code, value
+        self.worker.files.registry._native_registry._binding = BrokenPresentation()
+        path = self.root / 'retained-applied.txt'
+        oid, result = await self.execute('write', {'file_path': str(path), 'content': 'applied exactly once'})
+        self.assertEqual(path.read_text(), 'applied exactly once')
+        self.assertEqual(result['structured']['error_code'], 'FILE_PRESENTATION_FAILED', result)
+        self.assertEqual(result['effect_receipt']['outcome'], 'applied', result)
+        self.assertEqual(await self.query(oid), result)
+
+    async def test_native_capacity_refusal_is_not_started_and_drain_keeps_a_credit(self):
+        if not self.worker.files.native_async:
+            self.skipTest('Native asynchronous file ingress required')
+        await self.sync()
+        held = [self.worker.files.registry.submit('test', self.revision, f'credit-{i}', 'write', {}) for i in range(32)]
+        closing = None
+        try:
+            path = self.root / 'capacity-refused.txt'
+            _, result = await self.execute('write', {'file_path': str(path), 'content': 'not admitted'})
+            self.assertEqual(result['structured']['error_code'], 'FILE_ADMISSION_FAILED', result)
+            self.assertEqual(result['effect_receipt']['outcome'], 'not_started', result)
+            self.assertFalse(path.exists())
+            # Draining must remain admissible with all 32 work credits held.
+            closing = asyncio.create_task(self.worker.files.close())
+            await asyncio.sleep(0)
+            self.assertFalse(closing.done())
+        finally:
+            for pending in held:
+                pending._socket.close()
+            if closing is not None:
+                await closing
+
+    async def test_native_helper_metadata_refusal_keeps_confirmed_applied(self):
+        if not self.worker.files.native_async:
+            self.skipTest('Native asynchronous file ingress required')
+        from pal_shell_worker._file_core import file_state
+        await self.sync()
+        owner = self.worker.files.logical_owner
+        class RefusedMetadata:
+            def __getattr__(self, name):
+                return getattr(owner, name)
+            def file_registry_feedback(self, request):
+                return (8, None) if request[1] == 2 else owner.file_registry_feedback(request)
+        self.worker.files.registry._native_registry._binding = RefusedMetadata()
+        path = self.root / 'helper-metadata.txt'
+        token = file_state.file_commit_port.set(lambda target, **fields:
+            file_state._atomic_compare_and_swap_locked(target, **fields))
+        try:
+            _, result = await self.execute('write', {'file_path': str(path), 'content': 'confirmed by helper'})
+        finally:
+            file_state.file_commit_port.reset(token)
+        self.assertEqual(path.read_text(), 'confirmed by helper')
+        self.assertEqual(result['structured']['error_code'], 'FILE_PUBLICATION_FAILED', result)
+        self.assertEqual(result['effect_receipt']['outcome'], 'applied', result)
+        self.assertIsNone(result.get('context_delivery'))
+
+    async def test_native_cancellation_after_consumed_wake_keeps_applied_receipt(self):
+        if not self.worker.files.native_async:
+            self.skipTest('Native asynchronous file ingress required')
+        from unittest.mock import patch
+        await self.sync()
+        path = self.root / 'consumed-wake.txt'
+        loop = asyncio.get_running_loop()
+        receive = loop.sock_recv
+        injected = False
+        async def lose_one_wake(channel, count):
+            nonlocal injected
+            hint = await receive(channel, count)
+            if hint == b'\x01' and not injected:
+                injected = True
+                raise asyncio.CancelledError('wake consumed before waiter resumed')
+            return hint
+        with patch.object(loop, 'sock_recv', lose_one_wake):
+            _, result = await self.execute('write', {'file_path': str(path), 'content': 'confirmed native write'})
+        self.assertTrue(injected)
+        self.assertEqual(result['status'], 'ok', result)
+        self.assertEqual(path.read_text(), 'confirmed native write')
+
+    async def test_native_queued_cancel_precedes_deferred_input_diagnostics(self):
+        if not self.worker.files.native_async:
+            self.skipTest('Native asynchronous file ingress required')
+        await self.sync()
+        owner = self.worker.files.logical_owner
+        admission = []
+        owner.file_registry_scope(lambda: admission.append(
+            owner.file_registry_begin(('test', self.revision, 'holding', 'read', True))))
+        ticket = admission[0][1][1]
+        try:
+            for action in ('read', 'write'):
+                with self.subTest(action=action):
+                    oid = f'cancel-invalid-{action}'
+                    ref = await self.upload({'scope': 'test', 'revision': self.revision, 'action': action, 'args': {}})
+                    await self.worker.handle('file_execute', {'operation_id': oid, 'payload': ref})
+                    self.assertEqual(await self.worker.handle('file_cancel', {'operation_id': oid, 'scope': 'test'}), {'requested': True})
+                    result = await self.query(oid)
+                    self.assertEqual(result['structured']['error_code'], 'FILE_CANCELLED', result)
+                    if action == 'write':
+                        self.assertEqual(result['effect_receipt']['outcome'], 'not_started', result)
+        finally:
+            owner.file_registry_scope(lambda: owner.file_registry_finish(('test', ticket, None)))
+
+    async def test_native_metadata_ack_failure_keeps_applied_partial_edit(self):
+        if not self.worker.files.native_async:
+            self.skipTest('Native asynchronous file ingress required')
+        path = self.root / 'metadata-ack.txt'
+        path.write_text('first\nsecond\n')
+        await self.sync()
+        oid, read = await self.execute('read', {'file_path': str(path)})
+        self.live['read-result'] = {'operation_id': oid, 'manifest': read['context_delivery']}
+        self.revision += 1
+        await self.sync()
+        owner = self.worker.files.logical_owner
+        class FailedAck:
+            physical = False
+            injected = False
+            def __getattr__(self, name):
+                return getattr(owner, name)
+            def file_registry_take(self, ticket):
+                code, value = owner.file_registry_take(ticket)
+                if code == 0:
+                    self.physical |= value[2] == 2
+                    if value[2] == 0 and self.physical and not self.injected:
+                        self.injected = True
+                        return 0, (8, 0, 0, None)
+                return code, value
+        self.worker.files.registry._native_registry._binding = FailedAck()
+        _, result = await self.execute('edit', {'file_path': str(path), 'edits': [
+            {'old_string': 'first', 'new_string': 'changed'}, {'old_string': 'absent', 'new_string': 'unused'}]})
+        self.assertEqual(path.read_text(), 'changed\nsecond\n')
+        self.assertEqual(result['effect_receipt']['outcome'], 'applied', result)
+        self.assertEqual(result['structured']['error_code'], 'FILE_PRESENTATION_FAILED', result)
+        self.assertEqual(result['structured']['applied_edit_indices'], [0])
+        self.assertEqual(result['structured']['failed_edits'][0]['edit_index'], 1)
+        self.assertIn('"applied_edit_indices": [0]', result['llm_text'])
+        self.assertIsNone(result.get('context_delivery'))
+
+    async def test_native_closed_registry_refuses_late_work_as_not_started(self):
+        if not self.worker.files.native_async:
+            self.skipTest('Native asynchronous file ingress required')
+        await self.sync()
+        await self.worker.files.registry.aclose()
+        path = self.root / 'closed-registry.txt'
+        _, result = await self.execute('write', {'file_path': str(path), 'content': 'not admitted'})
+        self.assertEqual(result['structured']['error_code'], 'FILE_ADMISSION_FAILED', result)
+        self.assertEqual(result['effect_receipt']['outcome'], 'not_started', result)
+        self.assertFalse(path.exists())
+
+    async def test_native_file_chain_uses_no_python_thread_offload(self):
+        if not self.worker.files.native_async:
+            self.skipTest('Native asynchronous file ingress required')
+        from unittest.mock import patch
+        path = self.root / 'native-async.txt'
+        with patch('pal_shell_worker.files.asyncio.to_thread', side_effect=AssertionError('file thread offload')):
+            await self.sync()
+            _, written = await self.execute('write', {'file_path': str(path), 'content': 'owning bytes\n'})
+            self.assertEqual(written['status'], 'ok', written)
+            _, read = await self.execute('read', {'file_path': str(path)})
+            self.assertEqual(read['status'], 'ok', read)
+            self.assertIn('owning bytes', read['llm_text'])
+            await self.worker.files.close()
 
     @unittest.skipIf(os.name == 'nt', 'Directory fsync is not available on Windows')
     async def test_applied_edit_failure_receipts_survive_worker_transport(self):

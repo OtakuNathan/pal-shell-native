@@ -171,6 +171,28 @@ int main() {
     CHECK(lane.file_registry_take(abandoned.ticket).code == logical::Code::closed);
   }
   CHECK(lane.close() == logical::Code::ok);
+  {
+    FileLogicalLane full;
+    sync(full, "full");
+    async_file::Request invalid;
+    invalid.kind = 99;
+    CHECK(full.file_registry_submit(std::move(invalid)).code == logical::Code::invalid);
+    std::vector<std::unique_ptr<Pending>> held;
+    for(unsigned i = 0; i < async_file::work_capacity; ++i) {
+      async_file::Request request;
+      request.begin = {"full", 1, "credit-" + std::to_string(i), "write"};
+      held.emplace_back(std::make_unique<Pending>(full, std::move(request)));
+    }
+    CHECK(full.file_registry_submit({}).code == logical::Code::full);
+    async_file::Request request;
+    request.kind = 2;
+    Pending close(full, std::move(request));
+    held.clear();
+    auto result = close.take();
+    CHECK(result.code == logical::Code::ok && result.policy == registry::Error::none);
+    close.done();
+    CHECK(full.close() == logical::Code::ok);
+  }
   std::filesystem::remove_all(root);
   std::puts("file execution: independent scopes, queued FF cancellation, helper receipts, EOF and close passed");
 }

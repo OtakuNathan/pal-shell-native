@@ -2546,3 +2546,72 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   Phase 4/5 ownership, real Worker acceptance, performance/memory attribution
   and the final combined acceptance remain open. No production activation,
   push or release; only focused checks were run in this increment.
+
+### Async Portal file calls in the actual Worker
+
+- Pal `c10d0cea` supplies the shared Portal submit/take/feedback codecs and
+  Python notification/presentation adapter. The method inventory remains in
+  `execution_logical.def`; the Shell async capability is explicit. The modern
+  POSIX Worker rejects a missing `FILE_ASYNC_VERSION=1` instead of silently
+  selecting the old waiting layer. The explicit legacy oracle and the
+  previously declared Windows compatibility path remain separate profiles.
+- Worker `file_execute` submits its native owning request before returning
+  admission. Immediate cancellation can therefore find the original FF
+  controller while its scope is queued. Independent scopes progress while
+  another scope is occupied. Execution, synchronization and drain in the
+  Linux native path use notification descriptors and retained native slots;
+  no file `asyncio.to_thread`, new Python Future, mutex or CV is used there.
+  Python retains the necessary Portal call/descriptor and formats DTOs.
+- The adapter consumes the native result before trusting a wake byte. A
+  cancelled socket waiter may already have consumed that byte; it still
+  drains the retained operation and metadata ACK, publishes the original
+  journal receipt, then propagates waiter cancellation. Native cancellation
+  also takes precedence over deferred malformed-tool-input diagnostics.
+  Read/write/edit validation and presentation reuse the same Pal functions;
+  there is no second Python preimage/hash/edit planner in the async path.
+- Protected helper prepare/claim/finish uses the same opaque native intent and
+  caller-thread cold callback. An accepted callback is not retried. Confirmed
+  APPLIED and partial-edit diagnostics survive refused completion metadata;
+  presentation failures can recover the already retained original physical
+  receipt. A successful metadata submission still requires its actual native
+  completion acknowledgement before the Worker settles the operation.
+- Drain now has a dedicated native credit in addition to 32 work credits.
+  Filling all work slots refuses another operation as NOT_STARTED while
+  allowing close to wait for outstanding callbacks and notification joins.
+  `FileAuthority` destruction releases the GIL during its physical owner join.
+  Explicit admission failures also retire the large transient input DTO.
+- Focused evidence: `build/default-native/file-async-worker-focused.log`
+  records the intermediate 14-case pass; the final
+  `file-async-worker-final-focused.log` records 17/17 file Worker cases. The
+  cancellation-priority increment also has a passing 3-case targeted run in
+  `file-async-cancel-priority-tests.log`.
+  The cases include no Python thread offload in native file execution/sync/
+  close, independent scopes, cancellation immediately after admission,
+  cancellation after a consumed wake, exact ACK/visibility/revision behavior,
+  applied-result conversion failure, failed final metadata ACK with preserved
+  partial-edit diagnostics, helper durability/completion failure,
+  cancellation-safe close and capacity-pressure drain. The standalone legacy
+  file smoke exercised 7 existing cases successfully. Missing modern
+  capabilities and the final close path pass a separate 3-case check.
+- Native lifecycle/resource checks: 3/3 focused CTest targets pass, including
+  exception-disabled retained-slot exchange and a full-capacity drain through
+  the spare credit. ASan/UBSan pass; unsuppressed native fixture Memcheck has
+  0 errors and 0 definite/indirect/possible loss, with 568 bytes in two Lease
+  bookkeeping allocations still reachable and no suppressions. This is not
+  whole-process leak freedom. The async service header also compiles with
+  exceptions disabled; the shared Gate cancellation adapter compiles with
+  its actual dependency includes. The whole linked runtime remains mixed.
+- Shared Python checks: 8 changed modules pass mypy, followed by 3 modules
+  covering the final cancellation DTO change. Pal companion tests pass 7
+  focused cases plus 2 cancellation/helper cases against the stable resident
+  file ABI. Both DSO import orders pass (2 cases). Those resident checks prove
+  compatible shared tool presentation, not a Pal asynchronous tool migration.
+  Export conformance passes from the authoritative Pal source.
+- Still open: actual Pal Gate/tool async integration; the Windows notification
+  port; path canonicalization currently performed by shared Python input
+  preparation (this is not a claim that every filesystem touch left the caller
+  loop); remaining Phase 4/5 ownership; real-process memory/performance
+  attribution and final combined acceptance. The generated topology is
+  unchanged in this increment; its previous guarded TLC evidence has the same
+  declared bounds. Pal `7801607d` records the cancellation-priority fix; the
+  final retained-receipt change is identified by the exported `SOURCE.json`. No full suite, production activation, push or release.

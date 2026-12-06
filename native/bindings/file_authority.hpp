@@ -11,6 +11,9 @@ namespace file_io = ::pal::native_v1::execution::file_io;
 namespace file_read = ::pal::native_v1::execution::file_read;
 namespace file_mutation = ::pal::native_v1::execution::file_mutation;
 namespace file_text = ::pal::native_v1::execution::file_text;
+#ifndef _WIN32
+namespace file_execution = ::pal::native_v1::execution::file_execution;
+#endif
 struct FileLogicalWithoutGil {
   PyThreadState* state = PyEval_SaveThread();
   FileLogicalWithoutGil() = default;
@@ -30,11 +33,18 @@ public:
     }
   }
   int status() const noexcept { return static_cast<int>(lane_.status()); }
+  ~FileAuthority() {
+    LogicalWithoutGil unlock;
+    (void)lane_.close();
+  }
   int close() noexcept {
     LogicalWithoutGil unlock;
     return static_cast<int>(lane_.close());
   }
 #include "live/execution_logical_methods.inc"
 #include "live/execution_file_registry_methods.inc"
+#ifndef _WIN32
+#include "live/execution_file_async_methods.inc"
+#endif
 };
 }

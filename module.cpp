@@ -208,6 +208,9 @@ private:
 #include "live/execution_file_io_converters.hpp"
 #include "live/execution_file_read_converters.hpp"
 #include "live/execution_file_text_converters.hpp"
+#ifndef _WIN32
+#include "live/execution_file_async_converters.hpp"
+#endif
 namespace portal::pal_shell {
 #define PAL_FILE_SCOPE_CLASS FileAuthority
 #include "live/execution_file_scope_binding.inc"
@@ -366,6 +369,15 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     return nullptr;
   }
   if(PyModule_AddIntConstant(result, "FILE_CANCEL_VERSION", file_logical_version) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+#if defined(PAL_SHELL_FILE_LOGICAL) && !defined(_WIN32)
+  constexpr int file_async_version = 1;
+#else
+  constexpr int file_async_version = 0;
+#endif
+  if(PyModule_AddIntConstant(result, "FILE_ASYNC_VERSION", file_async_version) < 0) {
     Py_DECREF(result);
     return nullptr;
   }

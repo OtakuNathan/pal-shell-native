@@ -11,7 +11,11 @@ BEGIN_CLASS(pal_shell, FileAuthority)
     BEGIN_MEMBER_CALLABLE_GROUP(close)
         DECL_MEMBER_FUNCTION(int)
     END_MEMBER_CALLABLE_GROUP
+#ifndef _WIN32
+#define PAL_NATIVE_FILE_ASYNC_PORTAL 1
+#endif
 #include "live/execution_logical.def"
+#undef PAL_NATIVE_FILE_ASYNC_PORTAL
 END_CLASS
 #endif
 

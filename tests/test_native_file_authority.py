@@ -1,6 +1,7 @@
 """The standalone Worker uses Pal's shared native logical/file authority."""
 from pathlib import Path
 import random
+import os
 import tempfile
 import threading
 import unittest
@@ -145,6 +146,15 @@ class NativeFileAuthorityTests(unittest.TestCase):
         worker = SimpleNamespace(config=SimpleNamespace(retained_limit=1024),
                                  runtime=SimpleNamespace(owner_version=lambda: 1))
         with patch.object(native, 'FILE_LOGICAL_VERSION', 0):
+            with self.assertRaises(RemoteError) as refused:
+                WorkerFiles(worker)
+        self.assertEqual(refused.exception.code, 'native_incompatible')
+
+    @unittest.skipIf(os.name == 'nt', 'Explicit Windows compatibility profile')
+    def test_modern_worker_refuses_missing_async_ingress(self):
+        worker = SimpleNamespace(config=SimpleNamespace(retained_limit=1024),
+                                 runtime=SimpleNamespace(owner_version=lambda: 1))
+        with patch.object(native, 'FILE_ASYNC_VERSION', 0):
             with self.assertRaises(RemoteError) as refused:
                 WorkerFiles(worker)
         self.assertEqual(refused.exception.code, 'native_incompatible')

@@ -5,9 +5,11 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 from uuid import uuid4
 
-from ._file_core.file_registry import FileRegistry, FileRegistryError
+from ._file_core.file_registry import FileRegistry, FileRegistryError, _execution_error
+from ._file_core.contracts import ToolExecutionError
 from ._file_core.native_file_registry import NativeFileRegistry
 from .protocol import RemoteError, integer, text
 
@@ -25,9 +27,14 @@ class WorkerFiles:
         if (getattr(native, 'FILE_LOGICAL_VERSION', 0) == 1 and getattr(native, 'FILE_REGISTRY_VERSION', 0) == 2
                 and getattr(native, 'FILE_COMMIT_VERSION', 0) == 1 and getattr(native, 'FILE_IO_VERSION', 0) == 1
                 and getattr(native, 'FILE_READ_VERSION', 0) == 1 and getattr(native, 'FILE_TEXT_VERSION', 0) == 1
-                and getattr(native, 'FILE_CANCEL_VERSION', 0) == 1):
+                and getattr(native, 'FILE_CANCEL_VERSION', 0) == 1
+                and (os.name == 'nt' or getattr(native, 'FILE_ASYNC_VERSION', 0) == 1)):
             owner = native.FileAuthority(32)
             try:
+                if getattr(native, 'FILE_ASYNC_VERSION', 0) == 1:
+                    for name in ('file_registry_submit', 'file_registry_take', 'file_registry_feedback'):
+                        if not callable(getattr(owner, name, None)):
+                            raise RemoteError('native_incompatible', f'Native file ingress capability missing: {name}')
                 self.registry = FileRegistry(native_registry=NativeFileRegistry(owner,
                     capacity=worker.config.operation_limit))
             except BaseException:
@@ -39,12 +46,16 @@ class WorkerFiles:
             self.registry = FileRegistry(capacity=worker.config.operation_limit)
         else:
             raise RemoteError('native_incompatible', 'Worker requires matching native shared file authority')
+        self.native_async = self.logical_owner is not None and getattr(native, 'FILE_ASYNC_VERSION', 0) == 1
 
     async def close(self):
-        # The native scope waits for the actual compatibility handler to
-        # return. The explicit oracle uses its reference lock. A cancelled
-        # asyncio Task does not prove that its worker returned.
+        # Native drain waits for accepted operations, metadata and physical
+        # callbacks. The explicit compatibility profiles retain their cold
+        # synchronous scope join; cancelling its waiter does not end that scope.
         try:
+            if self.native_async:
+                await self.registry.aclose()
+                return
             try:
                 await asyncio.to_thread(self.registry.close)
             except asyncio.CancelledError:
@@ -95,11 +106,15 @@ class WorkerFiles:
             raise RemoteError('invalid_file_blob', 'File transfer size or digest mismatch')
         return json.loads(data)
 
-    async def execute(self, op):
+    async def execute(self, op, pending=None):
         try:
             args = op.args
-            result = await asyncio.to_thread(self.registry.execute, args['scope'], args['revision'],
-                op.operation_id, args['action'], args['args'])
+            if pending is not None:
+                result = await pending.result()
+            else:
+                # The explicitly selected compatibility/oracle profile.
+                result = await asyncio.to_thread(self.registry.execute, args['scope'], args['revision'],
+                    op.operation_id, args['action'], args['args'])
             self.worker._finish(op, self._store(result))
         except FileRegistryError as exc:
             self.worker._finish(op, error=RemoteError('file_authority', str(exc)))
@@ -109,6 +124,8 @@ class WorkerFiles:
                 effect='unknown', operation_id=op.operation_id))
         finally:
             op.args.pop('args', None)
+        if pending is not None and pending.interrupted is not None:
+            raise pending.interrupted
 
     async def handle(self, method, args):
         if method == 'file_cancel':
@@ -175,6 +192,8 @@ class WorkerFiles:
         if method == 'file_sync':
             value = self._load(args['payload'])
             try:
+                if self.native_async:
+                    return await self.registry.async_sync(**value)
                 return await asyncio.to_thread(self.registry.sync, **value)
             except FileRegistryError as exc:
                 raise RemoteError('file_authority', str(exc)) from exc
@@ -185,7 +204,28 @@ class WorkerFiles:
             oid = text(args.get('operation_id'), 'operation_id', limit=128)
             op, fresh = self.worker._record(oid, 'file_execute', value)
             if fresh:
-                task = asyncio.create_task(self.execute(op))
+                pending = None
+                if self.native_async:
+                    try:
+                        # Publish the native control before returning file_execute
+                        # admission, so an immediate file_cancel finds this ID.
+                        pending = self.registry.submit(value['scope'], value['revision'], oid,
+                            value['action'], value['args'])
+                    except ToolExecutionError as exc:
+                        self.worker._finish(op, self._store(_execution_error(exc)))
+                        return op.snapshot()
+                    except FileRegistryError as exc:
+                        self.worker._finish(op, error=RemoteError('file_authority', str(exc)))
+                        return op.snapshot()
+                    except Exception:
+                        self.worker._finish(op, error=RemoteError('file_outcome_unknown',
+                            'File submission could not be confirmed; reconcile the original operation',
+                            effect='unknown', operation_id=oid))
+                        return op.snapshot()
+                    finally:
+                        if pending is None:
+                            op.args.pop('args', None)
+                task = asyncio.create_task(self.execute(op, pending))
                 self.worker.tasks.add(task)
                 task.add_done_callback(self.worker.tasks.discard)
             return op.snapshot()

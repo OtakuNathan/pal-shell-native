@@ -224,14 +224,16 @@ public:
     if(init_ != Code::ok) return {init_};
     return file_execution_->feedback(std::move(input));
   }
+#endif
   file_logical::Status file_registry_cancel(file_registry::Cancel request) noexcept {
     return call<file_logical::Status>([this, request = std::move(request)](file_logical::StorePool&) {
       auto result = registry_->write([&](file_registry::Registry& registry) { return registry.cancel(request); });
+#ifndef _WIN32
       if(result.code == Code::ok && !result.value) result.value = file_execution_->cancel(request);
+#endif
       return result;
     });
   }
-#endif
   file_logical::Receipt<::pal::native_v1::execution::GateSnapshot> file_scope_snapshot() noexcept {
     return call<file_logical::Receipt<::pal::native_v1::execution::GateSnapshot>>(
         [this](file_logical::StorePool&) { return file_logical::Receipt<::pal::native_v1::execution::GateSnapshot>{Code::ok, file_scope_->snapshot()}; });
