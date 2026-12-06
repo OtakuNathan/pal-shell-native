@@ -51,6 +51,7 @@ using ByteCursor = Number<struct ByteCursorTag>;
 using Generation = Number<struct GenerationTag>;
 using WatchGeneration = Number<struct WatchGenerationTag>;
 using EventSequence = Number<struct EventSequenceTag>;
+using WorkerEventCursor = Number<struct WorkerEventCursorTag>;
 using MonotonicTime = Number<struct MonotonicTimeTag>;
 using Duration = Number<struct DurationTag>;
 

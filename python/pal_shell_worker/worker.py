@@ -155,6 +155,39 @@ class OutputReservations:
         self._native.discard(operation_id)
 
 
+class WorkerEvents:
+    """Wire adapter; native owner retains cursor, event payloads and association."""
+    def __init__(self):
+        self._native = native.WorkerEvents(0)
+
+    def __len__(self):
+        return self._native.count()
+
+    def publish(self, output, result, watching):
+        payload = {key: value for key, value in result.items() if key != 'execution_id'}
+        self._native.publish(output, result['status'], watching, canonical(payload).decode(), result['execution_id'])
+
+    def associate(self, output, operation):
+        self._native.associate(output, operation)
+
+    def discard(self, output):
+        self._native.discard(output)
+
+    def after(self, cursor):
+        return self._native.after(cursor)
+
+    def page(self, cursor, limit=32):
+        result = []
+        for record in self._native.page(cursor, limit):
+            payload = json.loads(record['payload'])
+            payload['execution_id'] = record['execution_id']
+            result.append({'cursor': record['cursor'], 'result': payload})
+        return result
+
+    def values(self):
+        return self.page(0, len(self))
+
+
 class Worker:
     def __init__(self, config: WorkerConfig):
         self.config = config
@@ -163,7 +196,7 @@ class Worker:
         self.runtime = native.Runtime(32)
         if (native.API_VERSION != 2 or not hasattr(self.runtime, "watch")
                 or not hasattr(native, "OutputReservations") or not hasattr(native, "OperationIndex")
-                or getattr(native, "WORKER_JOURNAL_VERSION", 0) != 1
+                or getattr(native, "WORKER_JOURNAL_VERSION", 0) != 2
                 or getattr(native, 'PRIVILEGE_GATE_VERSION', 0) != 1):
             self.runtime.close()
             raise RemoteError("native_incompatible", "Worker requires the matching native extension with privilege admission")
@@ -176,8 +209,7 @@ class Worker:
         self.outputs = {}
         self.native_outputs = {}
         self.native_owners = {}
-        self.events = {}
-        self.cursor = 0
+        self.events = WorkerEvents()
         self.changed = asyncio.Event()
         self.tasks = set()
         self.connections = set()
@@ -365,11 +397,7 @@ class Worker:
                 future.set_result(event)
         elif event['output_id']:
             result = self._snapshot(event)
-            self.cursor += 1
-            if event.get('watching', True) or event['status'] in TERMINAL:
-                self.events[event['output_id']] = {'cursor': self.cursor, 'result': result}
-            else:
-                self.events.pop(event['output_id'], None)
+            self.events.publish(event['output_id'], result, event.get('watching', True))
             self.changed.set()
 
     def _snapshot(self, event):
@@ -453,8 +481,7 @@ class Worker:
                     self.native_owners[result['output_id']] = op.operation_id
                 snapshot = self._snapshot(result)
                 # Completion can be queued before this task resumes from the initial result.
-                if result['output_id'] in self.events:
-                    self.events[result['output_id']]['result']['execution_id'] = op.operation_id
+                self.events.associate(result['output_id'], op.operation_id)
                 self._finish(op, snapshot)
             else:
                 sid, action = args['session_id'], args['action']
@@ -464,7 +491,7 @@ class Worker:
                              'extend': (sid, args.get('extend_by_ms', 0)), 'unwatch': (sid,)}
                 result = self._snapshot(await self._native(action, *arguments[action]))
                 if action in {'watch', 'unwatch'}:
-                    self.events.pop(sid, None)
+                    self.events.discard(sid)
                 self._finish(op, result)
         except RemoteError as exc:
             if op.method == 'submit':
@@ -592,13 +619,13 @@ class Worker:
         if method == 'events':
             after = integer(args.get('after', 0), 'after', 0, 2**63-1)
             wait = integer(args.get('wait_ms', 30000), 'wait_ms', 0, 30000)
-            if not any(e['cursor'] > after for e in self.events.values()) and wait:
+            if not self.events.after(after) and wait:
                 self.changed.clear()
                 try:
                     await asyncio.wait_for(self.changed.wait(), wait/1000)
                 except TimeoutError:
                     pass
-            return {'events': sorted((e for e in self.events.values() if e['cursor'] > after), key=lambda e: e['cursor'])[:32], 'runtime_epoch': self.epoch}
+            return {'events': self.events.page(after), 'runtime_epoch': self.epoch}
         if method == 'output':
             try:
                 raw = base64.urlsafe_b64decode(args['snapshot'].encode())
@@ -647,7 +674,7 @@ class Worker:
                 await self._native('release_output', nid)
                 self.outputs.pop(token, None)
                 self.native_outputs.pop(nid, None)
-                self.events.pop(nid, None)
+                self.events.discard(nid)
                 self.reservations.discard(self.native_owners.pop(nid, ''))
             return {'status': 'output_released'}
         if method in {'prepare_privileged', 'commit_privileged'}:

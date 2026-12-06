@@ -133,3 +133,28 @@ BEGIN_CLASS(pal_shell, OperationIndex)
         DECL_MEMBER_FUNCTION(bool, std::string, pal_shell::id_t)
     END_MEMBER_CALLABLE_GROUP
 END_CLASS
+
+BEGIN_CLASS(pal_shell, WorkerEvents)
+    DECL_CONSTRUCTOR(pal_shell::id_t)
+    BEGIN_MEMBER_CALLABLE_GROUP(count)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cursor)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(publish)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t, std::string, bool, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(associate)
+        DECL_MEMBER_FUNCTION(bool, pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(discard)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(after)
+        DECL_MEMBER_FUNCTION(bool, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(page)
+        DECL_MEMBER_FUNCTION(pal_shell::EventPage, pal_shell::id_t, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS

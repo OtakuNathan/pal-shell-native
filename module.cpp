@@ -1,11 +1,38 @@
 #include "runtime.h"
 #include "native/service/output_reservations.hpp"
 #include "native/service/operation_index.hpp"
+#include "native/service/worker_events.hpp"
 #include "portal/extensions/flux_foundry/python_interpreter_executor.h"
 #include <atomic>
 
 namespace portal::pal_shell {
 // Python ABI adapters over transport-independent native resource owners.
+using EventPage = std::vector<::pal::shell::service::WorkerEvents::Record>;
+class WorkerEvents {
+  ::pal::shell::service::WorkerEvents owner_;
+public:
+  explicit WorkerEvents(id_t initial) : owner_(initial) {
+    if(initial > ::pal::shell::service::WorkerEvents::maximum_cursor) throw std::invalid_argument("invalid initial event cursor");
+  }
+  id_t count() const { return owner_.count(); }
+  id_t cursor() const { return owner_.cursor(); }
+  void publish(id_t output, std::string status, bool watching, std::string payload, std::string execution) {
+    auto process = ::pal::shell::contract::parse_process_status(status);
+    if(!process) throw std::invalid_argument("invalid event process status");
+    using Result = ::pal::shell::service::WorkerEvents::Publication;
+    switch(owner_.publish(::pal::shell::contract::LocalOutputId{output}, *process, watching, std::move(payload), std::move(execution))) {
+    case Result::retained:
+    case Result::removed: return;
+    case Result::invalid_output: throw std::invalid_argument("invalid event output identity");
+    case Result::exhausted: throw std::runtime_error("worker event cursor exhausted");
+    }
+    std::terminate();
+  }
+  bool associate(id_t output, std::string execution) { return owner_.associate(::pal::shell::contract::LocalOutputId{output}, std::move(execution)); }
+  void discard(id_t output) { (void)owner_.discard(::pal::shell::contract::LocalOutputId{output}); }
+  bool after(id_t cursor) const { return owner_.after(::pal::shell::contract::WorkerEventCursor{cursor}); }
+  EventPage page(id_t cursor, id_t limit) const { return owner_.page(::pal::shell::contract::WorkerEventCursor{cursor}, limit); }
+};
 class OperationIndex {
   ::pal::shell::service::OperationIndex owner_;
 public:
@@ -137,6 +164,26 @@ template <> struct py_backend::converter<bool> {
     return optional<bool>(value == Py_True);
   }
 };
+template <> struct py_backend::converter<pal_shell::EventPage> {
+  static PyObject* to(context_t&, const pal_shell::EventPage& page) {
+    py_backend::object_ref result(PyList_New(page.size()), py_backend::ref_policy::owned);
+    if(!result) throw std::runtime_error("event page allocation failed");
+    Py_ssize_t index = 0;
+    for(const auto& record : page) {
+      py_backend::object_ref item(PyDict_New(), py_backend::ref_policy::owned);
+      if(!item) throw std::runtime_error("event record allocation failed");
+      auto put = [&](const char* key, PyObject* raw) {
+        py_backend::object_ref value(raw, py_backend::ref_policy::owned);
+        if(!value || PyDict_SetItemString(item.get(), key, value.get())) throw std::runtime_error("event page conversion failed");
+      };
+      put("cursor", PyLong_FromUnsignedLongLong(record.cursor.value()));
+      put("payload", PyUnicode_DecodeUTF8(record.payload.data(), record.payload.size(), "strict"));
+      put("execution_id", PyUnicode_DecodeUTF8(record.execution.data(), record.execution.size(), "strict"));
+      PyList_SET_ITEM(result.get(), index++, item.release());
+    }
+    return result.release();
+  }
+};
 template <> struct py_backend::converter<pal_shell::Event> {
   static PyObject* to(context_t&, const pal_shell::Event& event) {
     py_backend::object_ref result(PyDict_New(), py_backend::ref_policy::owned);
@@ -186,7 +233,7 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     Py_DECREF(result);
     return nullptr;
   }
-  if(PyModule_AddIntConstant(result, "WORKER_JOURNAL_VERSION", 1) < 0) {
+  if(PyModule_AddIntConstant(result, "WORKER_JOURNAL_VERSION", 2) < 0) {
     Py_DECREF(result);
     return nullptr;
   }
@@ -209,6 +256,7 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     portal::exports::Runtime::register_all(ctx, module);
     portal::exports::OutputReservations::register_all(ctx, module);
     portal::exports::OperationIndex::register_all(ctx, module);
+    portal::exports::WorkerEvents::register_all(ctx, module);
     using Signature =
         void(portal::object_param<portal::export_classes::Runtime, portal::export_t>, portal::callable_param<portal::import_symbols::notify, portal::import_t>);
     portal::export_connect<Signature>(ctx, module, [](portal::pal_shell::Runtime& runtime, auto& callback) {

@@ -734,7 +734,7 @@ passive Reply mailbox microbench 有局部 ~30% improvement，不能
 | 0 baseline | 固定依赖、C++20、Linux regression 与同机 Release 对拍 | 完整跨平台/端到端资源统计 |
 | 1 typed domain | 契约、generated relations、守卫 TLC；local 实际 owner 有若干已集成 reducer | 统一 service production dispatch 与完整协议/owner 对拍 |
 | 2 Engine | local unique Session owner/Lease、FF ingress、nonblocking reply writer、byte mailbox、typed file IO/retirement | 全 Engine exception-disabled build、完整 FF graph、macOS/Windows/ARM 验收 |
-| 3 Worker | 实际 native reservation、operation identity/generation、generated journal state 与 result/error owner；v3/worker 回归 | task/receipt、query waiter、events、transport 与授权适配仍在 Python；尚非完整 standalone native worker |
+| 3 Worker | 实际 native reservation、operation identity/generation、generated journal state/result、事件 cursor/最新载荷 owner；v3/worker 回归 | task/receipt、query/event waiter、transport 与授权适配仍在 Python；尚非完整 standalone native worker |
 | 4 Hub/Slot/Router | 已有 detached contracts/guards | 现有生产 Hub/Slot/Router 和 RPC 生命周期仍未完成迁移 |
 | 5 Observation/Output | 实际 local file capture/read/release，passive metadata contracts | Python ObservationOwner/NativeShellOwner 仍拥有 host receipts/claims/delivery |
 | 6 File | 既有共享 File Core 和旧回归仍在 | 尚未建立并切换 Pal/worker 单一 Native File authority |
@@ -1317,3 +1317,34 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   legacy 路径本地安装后 journal 7 tests 通过。wheel test-command 加入
   journal 与 reservation 回归。独立 journal Valgrind 0 errors、0 bytes
   at exit；不据此宣告全 Worker sanitizer 验收。未执行线上激活。
+
+### Native latest-event owner and Worker cursor
+
+- 实际 Worker 删除 Python events dict 与 cursor counter，改用独立
+  native/service/WorkerEvents。native owner 持有每个 native output 的
+  最新 serialized snapshot、execution association 与全局事件 cursor；
+  Python 仅做 JSON/wire 适配及仍未迁移的 asyncio changed waiter。
+- 独立 WorkerEventCursor 类型区分全局轮询 cursor 与 process 的
+  EventSequence。保留旧逻辑：每次 observation 都推进 cursor；非终态
+  unwatched observation 移除旧事件；终态即使 unwatched 也保留。
+  查询依当前保留记录判断 after（不能仅看最高 cursor），排序并按32分页。
+- 初始回复晚于终态 event 时，associate 只修改已存在事件的 execution ID，
+  不推进 cursor、不创建被 release/unwatch 删除的记录。普通与特权执行
+  都经过同一 owner；未改变授权、命令或传输身份。
+- 核心用 typed Publication 返回非法 output/cursor exhaustion。cursor
+  达到既有 v3 after 的`2^63-1` 上界后拒绝继续发布且不覆盖旧事件，
+  不回绕；除此边界保留已有 wire 行为。普通 release 不推进 cursor。
+- EventPage 通过显式 Portal converter 生成 Python 副本；修改原输入或
+  page 中的字典不影响 retained snapshot。实际 facade 不保留事件副本。
+  WORKER_JOURNAL_VERSION 升为2，拒绝混用旧扩展，不启用 Python fallback。
+- 原生 -fno-exceptions fixture 覆盖 cursor 空洞、终态保留、迟到关联、
+  删除后关联拒绝、40项分页、替换排序、cursor exhaustion。Python 对原
+  dict/cursor oracle 做4,000步对拍。STL/ABI allocation 仍是异常边界，
+  不能将 fixture 的构建选项等同于全部 Worker 无异常。
+- modern 与 legacy 构建/原生 fixture 通过；本地安装后的 event tests
+  3/3 通过，已加入 wheel test-command。独立 event owner Valgrind
+  0 errors、73 allocations 全释放、退出0 bytes。未执行生产安装或激活。
+- Worker 全集171 passed / 2 skipped；Portal 的类型 __module__ warning
+  仍存在。完整 host 回归另记最终结果，不以局部测试替代端到端门禁。
+- 本轮完整 host 最终271 passed / 1 skipped，154.65s；覆盖终态事件、
+  迟到回执、watch/unwatch、释放后恢复与上一轮 journal 容量修复路径。

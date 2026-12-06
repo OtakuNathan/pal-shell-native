@@ -104,8 +104,7 @@ async def execute_privileged(worker, op):
             *((args['stdin'],) if identity is not None else ()))
         worker.native_owners[result['output_id']] = op.operation_id
         snapshot = worker._snapshot(result)
-        if result['output_id'] in worker.events:
-            worker.events[result['output_id']]['result']['execution_id'] = op.operation_id
+        worker.events.associate(result['output_id'], op.operation_id)
         worker._finish(op, snapshot)
     except RemoteError as exc:
         worker.reservations.discard(op.operation_id)
@@ -254,8 +253,7 @@ async def execute_management(worker, op):
         *((payload,) if op.args.get('stdin') is not None else ()))
     worker.native_owners[result['output_id']] = op.operation_id
     snapshot = worker._snapshot(result)
-    if result['output_id'] in worker.events:
-        worker.events[result['output_id']]['result']['execution_id'] = op.operation_id
+    worker.events.associate(result['output_id'], op.operation_id)
     worker._finish(op,snapshot)
 
 
