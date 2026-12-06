@@ -4,8 +4,8 @@
 
 VARIABLES state, event
 
-States == {"Offered", "InFlight", "Waiting", "Draining", "Closing", "Joined"}
-Events == {"Claim", "Retry", "Wake", "Finish", "Cancel", "Join"}
+States == {"Offered", "InFlight", "Waiting", "Draining", "Closing", "Joined", "Parked"}
+Events == {"Claim", "Retry", "Wake", "Finish", "Cancel", "Join", "Park", "Notify"}
 AllowedTerminals == {"Joined"}
 
 Init == state = "Offered" /\ event = "NONE"
@@ -20,6 +20,9 @@ Next ==
   \/ /\ state = "InFlight" /\ state' = "Draining" /\ event' = "Cancel"
   \/ /\ state = "Draining" /\ state' = "Closing" /\ event' = "Finish"
   \/ /\ state = "Closing" /\ state' = "Joined" /\ event' = "Join"
+  \/ /\ state = "Offered" /\ state' = "Parked" /\ event' = "Park"
+  \/ /\ state = "Parked" /\ state' = "Closing" /\ event' = "Notify"
+  \/ /\ state = "Parked" /\ state' = "Closing" /\ event' = "Cancel"
 
 TypeOK == state \in States /\ event \in (Events \cup {"NONE"})
 

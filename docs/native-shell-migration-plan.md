@@ -2925,3 +2925,60 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   file notification and final combined performance/memory/paired acceptance.
   No full suite, activation, push or release was performed; Phase 4/5/6 remain
   incomplete.
+
+### Native observation work admission, FF readiness and lifecycle ownership
+
+- Resident refresh/preparation admission now belongs to the same native
+  session-policy owner. Separate stamped permits capture the session incarnation,
+  watch generation and exact event node; clearing host task associations neither
+  admits duplicate work nor authorizes old-watch/session results. Jacquard
+  generates the Reserved/Active/Settled/Invalidated relation from
+  `observation_work.inc`. FF drives the actual callbacks and their joins.
+  Refresh remains one attempt; preparation retains its existing bounded recovery.
+  Prepared owning DTOs are installed before native readiness, with compensation
+  against the exact captured node on publication failure.
+- Resident readiness now parks FF awaitables instead of allocating application
+  Futures. The bridge registers first and then rechecks native readiness, so
+  reentrant changes during registration cannot lose a wakeup. State/clock-only
+  refreshes remain silent. Waiters have 256 separate slots, preserving all 256
+  operation slots for reads/ACK. Native scope cancellation and retained-work
+  inventory remain authoritative even when host task maps are cleared. Idle
+  closure cancels readiness waiters; physical FF/uv shutdown runs on the owner
+  before a closed facade may be released by another thread.
+- The private capabilities are now `OBSERVATION_LEDGER_VERSION=4`,
+  `HOST_RECOVERY_VERSION=2`, and `HOST_LIFECYCLE_VERSION=1`. Actual package
+  lifecycle acceptance exposed a background worker entering the owner directly.
+  Runtime construction, owner activation, idle checks/close and remote attachment
+  now use the existing callback owner. Only the cold foreign caller waits on
+  the shared stamped `BlockingReplies` infrastructure, with the GIL released;
+  Portal transfers owning values/original exceptions. No new application mutex,
+  condition variable or Future implements this boundary. The explicit role
+  reference profile remains separate.
+- Focused host evidence: 48 recovery/observation/Portal cases pass in
+  `observation-work-focused.log`; eight production/remote/Bunshin cases in
+  `observation-work-host-focused.log`; three targeted refresh/withdrawal checks
+  in `observation-work-refresh-focused.log`; six session/foreign-thread checks
+  in `observation-work-session-focused.log`; and six lifecycle/registration/idle
+  checks in `observation-work-lifecycle-focused.log`. The real package switch
+  and undelivered-output rejection cases both pass in
+  `observation-work-package-focused.log`. Groups overlap. Existing builtin-type
+  deprecation warnings remain. The legacy-oracle host build also passes.
+- Native ledger, FF recovery and actual Portal publication/owning-receipt
+  fixtures pass their focused CTests. They cover stale work, replacement
+  sessions, exact-node publication compensation, parked/woken/cancelled waiters,
+  single-attempt refresh, scoped cancellation and capacity isolation. Safe and
+  mutant TLC checks pass for both generated relations. The work guard bounds
+  one captured scope and its publication; the FF guard includes immutable
+  waiter purpose and limits 1..5. These do not prove arbitrary pool identities,
+  host scheduling, or the whole delivery/resource protocol.
+- Both standalone drivers pass ASan/UBSan. Unsuppressed native Memcheck reports
+  zero errors/lost blocks: the ledger frees all 12,714 allocations; the workflow
+  fixture retains 4,424 reachable bytes in two Lease registry/bucket allocations.
+  See `observation-work-*-sanitized.log` and `observation-work*-valgrind.log`.
+  The cold Portal ABI retains its exception boundary; the business drivers are
+  exception-disabled. Whole-process memory/performance acceptance remains open.
+- Still open: pending-output and host-resource ownership/retained-output
+  admission, remaining router/transport coordination, caller-side file path
+  canonicalization, Windows file notification and final combined paired
+  acceptance. No full suite, production activation, push or release was
+  performed; Phase 4/5/6 remain incomplete.

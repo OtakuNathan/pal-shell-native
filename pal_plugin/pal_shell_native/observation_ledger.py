@@ -36,7 +36,7 @@ class CoverageView:
 class NativeObservationLedger:
     def __init__(self, *, check_state, check_order):
         module = load_host()
-        if getattr(module, 'OBSERVATION_LEDGER_VERSION', 0) != 3:
+        if getattr(module, 'OBSERVATION_LEDGER_VERSION', 0) != 4:
             raise ImportError('matching native observation ledger required')
         self.native = module.ObservationLedger(True)
         self.check_state, self.check_order = check_state, check_order
@@ -44,6 +44,32 @@ class NativeObservationLedger:
         # claim decision is retained in this map.
         self.handles = {}
         self.covered = CoverageView(self)
+
+    def work_begin(self, sid, event=None):
+        node = self.handles.get(self.identity(event)) if event is not None else None
+        if event is not None and node is None:
+            return None
+        reply = self.native.work_begin(str(sid), event is not None, node[0] if node else 0)
+        handed_off = False
+        try:
+            _checked(reply, accepted=(2, 3, 7))
+            handed_off = True
+            return reply if reply[0] == 0 else None
+        finally:
+            if not handed_off and reply[0] == 0:
+                self.work_abort(reply[1])
+
+    def work_start(self, ticket):
+        return _checked(self.native.work_start(ticket), accepted=(2, 3, 7, 9)) == 0
+
+    def work_finish(self, ticket):
+        return _checked(self.native.work_finish(ticket), accepted=(2, 3, 7, 9)) == 0
+
+    def work_abort(self, ticket):
+        _checked(self.native.work_abort(ticket), accepted=(2, 3, 9))
+
+    def ready(self):
+        return bool(_checked(self.native.ready(), accepted=(9,))[1])
 
     def capture(self, raw):
         reply = None
@@ -102,9 +128,10 @@ class NativeObservationLedger:
                 self.native.retire(reply[1])
             raise
 
-    def prepared(self, event):
+    def prepared(self, event, *, expected=None):
         handle = self.handles.get(self.identity(event))
-        return handle is not None and _checked(self.native.prepared(handle[0]), accepted=(2, 7)) == 0
+        return (handle is not None and (expected is None or handle[0] == expected)
+            and _checked(self.native.prepared(handle[0]), accepted=(2, 7)) == 0)
 
     def eligible(self, event, *, ready, claimed):
         handle = self.handles.get(self.identity(event))
@@ -146,9 +173,9 @@ class NativeObservationLedger:
             _checked(self.native.acknowledge(*handle[:2]), accepted=(2, 7, 8))
             self.retire(self.identity(event))
 
-    def retire(self, identity):
+    def retire(self, identity, *, expected=None):
         handle = self.handles.get(identity)
-        if handle is not None:
+        if handle is not None and (expected is None or handle[0] == expected):
             code = _checked(self.native.retire(handle[0]), accepted=(2, 7))
             # Committed output remains retained until its actual native ACK.
             if code != 7:

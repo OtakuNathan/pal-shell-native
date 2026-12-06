@@ -1,5 +1,6 @@
 #pragma once
 #include "native/domain/observation_snapshot.hpp"
+#include "native/domain/observation_work.hpp"
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -37,10 +38,17 @@ struct SessionPatch {
 template <class Reply, class Code, std::size_t Capacity> class SessionPolicies final {
   using Id = std::uint64_t;
   using Phase = domain::ObservationCapturePhase;
+  struct Work {
+    Id ticket, node, watch;
+    domain::ObservationWork phase;
+    Work(Id ticket, Id node, Id watch) noexcept : ticket(ticket), node(node), watch(watch) {}
+    ~Work() { (void)phase.template dispatch<domain::ObservationWork::Event::Invalidate>(); }
+  };
   struct Record {
     Id stamp;
     std::array<SessionValue, SessionPatch::count> values;
     Phase phase;
+    std::array<std::optional<Work>, 2> work;
     Record(Id id, SessionPatch patch) noexcept : stamp(id) {
       for(std::size_t i = 0; i < SessionPatch::count; ++i)
         if(patch.present[i]) values[i] = patch.values[i];
@@ -69,6 +77,11 @@ template <class Reply, class Code, std::size_t Capacity> class SessionPolicies f
       if(slot && slot->session == key) return slot->current.get();
     return nullptr;
   }
+  Record* session(std::string_view key) noexcept {
+    for(auto& slot : slots_)
+      if(slot && slot->session == key) return slot->current.get();
+    return nullptr;
+  }
   static std::optional<std::size_t> field(std::string_view key) noexcept {
     for(std::size_t i = 0; i < session_field_names.size(); ++i)
       if(key == session_field_names[i]) return i;
@@ -79,6 +92,12 @@ template <class Reply, class Code, std::size_t Capacity> class SessionPolicies f
     auto const& status = value(record, SessionField::status);
     auto parsed = contract::parse_process_status(status.string());
     return status.kind == SessionValue::Kind::text && parsed && contract::terminal(*parsed);
+  }
+  static bool work_current(Record const& record, Work const& work, bool preparing, bool finishing = false) noexcept {
+    return value(record, SessionField::committed).truth() && value(record, SessionField::watching).truth(true) &&
+           value(record, SessionField::watch).number == work.watch &&
+           (preparing ? !value(record, SessionField::transient).truth() && !value(record, SessionField::output_failure).truth()
+                      : !terminal(record) || (finishing && work.phase.state() == domain::ObservationWork::State::Active));
   }
   static bool valid(SessionPatch const& patch) noexcept {
     using K = SessionValue::Kind;
@@ -100,6 +119,53 @@ template <class Reply, class Code, std::size_t Capacity> class SessionPolicies f
   }
 
 public:
+  Reply work_begin(std::string_view key, bool preparing, Id node, Id ticket) noexcept {
+    auto* record = session(key);
+    if(!record) return {Code::missing};
+    auto& entry = record->work[preparing ? 1 : 0];
+    if(entry) return {Code::refused};
+    Work candidate(ticket, node, value(*record, SessionField::watch).number);
+    if(!work_current(*record, candidate, preparing)) return {Code::covered};
+    entry.emplace(ticket, node, candidate.watch);
+    return {Code::ok, ticket, preparing ? 2u : 1u};
+  }
+  Reply work_info(Id ticket) const noexcept {
+    for(auto const& slot : slots_)
+      if(slot && slot->current)
+        for(std::size_t i = 0; i < 2; ++i) {
+          auto const& work = slot->current->work[i];
+          if(work && work->ticket == ticket) return {Code::ok, work->node, i + 1};
+        }
+    return {Code::missing};
+  }
+  Reply work_start(Id ticket) noexcept {
+    for(auto& slot : slots_)
+      if(slot && slot->current)
+        for(std::size_t i = 0; i < 2; ++i) {
+          auto& work = slot->current->work[i];
+          if(work && work->ticket == ticket) {
+            if(!work_current(*slot->current, *work, i == 1)) return {Code::covered};
+            return {work->phase.template dispatch<domain::ObservationWork::Event::Attempt>() ? Code::ok : Code::refused};
+          }
+        }
+    return {Code::missing};
+  }
+  Reply work_end(Id ticket, bool abort) noexcept {
+    for(auto& slot : slots_)
+      if(slot && slot->current)
+        for(std::size_t i = 0; i < 2; ++i) {
+          auto& work = slot->current->work[i];
+          if(!work || work->ticket != ticket) continue;
+          if(abort && work->phase.state() != domain::ObservationWork::State::Reserved) return {Code::refused};
+          const bool accepted = !abort && work_current(*slot->current, *work, i == 1, true);
+          auto reply = Reply{accepted ? Code::ok : Code::covered, work->node, i + 1};
+          if(abort) (void)work->phase.template dispatch<domain::ObservationWork::Event::Invalidate>();
+          else (void)work->phase.template dispatch<domain::ObservationWork::Event::Complete>();
+          work.reset();
+          return reply;
+        }
+    return {Code::missing};
+  }
   struct Read {
     Reply receipt;
     SessionValue value;

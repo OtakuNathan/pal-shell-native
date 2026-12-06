@@ -15,10 +15,11 @@ from .port import HubPort
 
 
 class RemoteHubClient:
-    def __init__(self, runtime_root, owner):
+    def __init__(self, runtime_root, owner, *, dispatch=None):
         self.runtime_root = Path(runtime_root)
         self.process = self.directory = self.port = None
         self.owner = owner
+        self.dispatch = dispatch or (lambda operation: operation())
 
     def start(self):
         config = self.runtime_root / 'config' / 'remote.toml'
@@ -76,7 +77,7 @@ class RemoteHubClient:
                         'target': target, 'records': self.owner.shell.execution_records(target)})
                     if 'error' in reply:
                         raise RuntimeError('Cannot restore retained remote execution admission')
-            self.owner.attach_remote(self.port)
+            self.dispatch(lambda: self.owner.attach_remote(self.port))
             return self.port
         except BaseException:
             self.close()
@@ -86,7 +87,7 @@ class RemoteHubClient:
         if self.port:
             self.port.closed = True
             if self.owner:
-                self.owner.detach_remote(self.port)
+                self.dispatch(lambda: self.owner.detach_remote(self.port))
         if self.process:
             if self.process.poll() is None:
                 self.process.terminate()

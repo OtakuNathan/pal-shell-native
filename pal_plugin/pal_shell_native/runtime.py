@@ -77,7 +77,8 @@ class NativeShellOwner:
     def has_work(self):
         observed_work = (self.observations.ledger.session_work() & 1 if self.observations.ledger is not None else
             any(s.get("watching", True) or s.get("latest_status") not in TERMINAL for s in self.sessions.values()))
-        return bool(observed_work or self.pending or self.files.has_work or (self._shell is not None
+        workflow_work = self.observations.recovery is not None and self.observations.recovery.has_work
+        return bool(observed_work or workflow_work or self.pending or self.files.has_work or (self._shell is not None
                     and (self._shell._foreground or self._shell.execution_work))
                     or (self.local_engine is not None and (self.local_engine.inflight or self.local_engine.awaiting_admission)))
 
@@ -290,10 +291,11 @@ class NativeShellOwner:
     def check_idle(self):
         if self.transient_retirement_tasks:
             raise ShellRejected("execution_busy: temporary shell cleanup is still active")
-        if any(self.observations.acking.values()) or any(
+        workflow_work = self.observations.recovery.has_work if self.observations.recovery is not None else any(self.observations.acking.values()) or any(
             not task.done() for store in (self.observations.refreshing, self.observations.preparing)
             for task in store.values()
-        ):
+        )
+        if workflow_work:
             raise ShellRejected("execution_busy: background observation or acknowledgement is still active")
         if self.has_work or self.active_calls:
             raise ShellRejected("execution_busy: finish or reconcile native work before detaching")
@@ -314,7 +316,7 @@ class NativeShellOwner:
             self.local_engine.close()
         self.local_engine = None
         self.closed = True
-        self.observations.closed = True
+        self.observations.close_idle()
         self.pending.clear()
         self.sessions.clear()
         for call_id in tuple(self.input_leases):

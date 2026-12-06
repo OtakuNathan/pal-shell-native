@@ -94,6 +94,50 @@ private:
 public:
   ObservationLedger() = default;
   ObservationLedger(ObservationLedger const&) = delete;
+  Reply work_begin(std::string session, bool preparing, Id node) noexcept {
+    if(closed_) return {Code::closed};
+    if(!next_) return {Code::exhausted};
+    if(preparing) {
+      auto allowed = eligible(node, false, true);
+      if(allowed.code != Code::ok) return allowed;
+      auto* event = find(node);
+      if(event->delivery.state() != State::Pending || coverage_[event->coverage]->session != session) return {Code::refused};
+    }
+    auto reply = policies_.work_begin(session, preparing, node, next_);
+    if(reply.code == Code::ok) {
+      ++next_;
+      reply.generation = node;
+    }
+    return reply;
+  }
+  Reply work_start(Id ticket) noexcept {
+    if(closed_) return {Code::closed};
+    auto info = policies_.work_info(ticket);
+    if(info.code != Code::ok) return info;
+    if(info.generation == 2) {
+      auto allowed = eligible(info.value, false, true);
+      if(allowed.code != Code::ok) return allowed;
+    }
+    return policies_.work_start(ticket);
+  }
+  Reply work_finish(Id ticket) noexcept {
+    if(closed_) return {Code::closed};
+    auto reply = policies_.work_end(ticket, false);
+    if(reply.code != Code::ok) return reply;
+    if(reply.generation == 2) {
+      auto allowed = eligible(reply.value, false, true);
+      if(allowed.code != Code::ok) return allowed;
+      if(find(reply.value)->delivery.state() != State::Pending) return {Code::refused};
+    }
+    return {Code::ok};
+  }
+  Reply work_abort(Id ticket) noexcept { return closed_ ? Reply{Code::closed} : policies_.work_end(ticket, true); }
+  Reply ready() const noexcept {
+    if(closed_) return {Code::closed};
+    for(auto const& node : nodes_)
+      if(node && eligible(node->id, true, false).code == Code::ok) return {Code::ok, 1};
+    return {};
+  }
   Reply session_prepare(std::string key, SessionPatch patch) noexcept {
     if(closed_) return {Code::closed};
     if(!next_) return {Code::exhausted};

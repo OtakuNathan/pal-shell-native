@@ -26,7 +26,7 @@ class _Call:
 class HostRecovery:
     def __init__(self, *, delay_unit=1000):
         module = load_host()
-        if getattr(module, 'HOST_RECOVERY_VERSION', 0) != 1:
+        if getattr(module, 'HOST_RECOVERY_VERSION', 0) != 2:
             raise ImportError('matching native host recovery required')
         self.native = module.HostRecovery(delay_unit)
         if self.native.status():
@@ -36,8 +36,28 @@ class HostRecovery:
         self.driving = False
         self.closed = False
 
-    def start(self, key, identity, terminal, operation, finished, *, propagate=False):
-        reply = self.native.start(key, identity, terminal)
+    def start(self, key, identity, terminal, operation, finished, *, propagate=False, maximum=5, scope=''):
+        return self._adopt(self.native.start(key, identity, terminal, maximum, scope), operation, finished, propagate=propagate)
+
+    def cancel_scope(self, scope):
+        _checked(self.native.cancel_scope(scope))
+        self._drive()
+
+    @property
+    def has_work(self):
+        count = self.native.active()
+        if count < 0:
+            raise RuntimeError('native host recovery inventory queried from a foreign owner')
+        return bool(count)
+
+    def park(self, ready):
+        return self._adopt(self.native.park(ready), None, lambda *_: None)
+
+    def signal(self, ready):
+        _checked(self.native.signal(ready))
+        self._drive()
+
+    def _adopt(self, reply, operation, finished, *, propagate=False):
         installed = False
         try:
             code, ticket, *_ = _checked(reply)
@@ -101,7 +121,7 @@ class HostRecovery:
 
     def _finish(self, ticket, call):
         try:
-            call.finished(call.outcome, call.error)
+            call.finished(call.outcome, call.error, call.value)
         finally:
             self.calls.pop(ticket, None)
             _checked(self.native.retire(ticket), accepted=(2,))
@@ -194,6 +214,19 @@ class HostRecovery:
             _checked(self.native.wake(ticket), accepted=(2,))
         self._drive()
 
+    def close_idle(self):
+        if self.has_work:
+            raise RuntimeError('host callbacks must join before idle closure')
+        self.closed = True
+        _checked(self.native.close())
+        self._drive()
+        if self.native.pending():
+            raise RuntimeError('idle host recovery did not join its readiness waiters')
+        _checked(self.native.shutdown())
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+
     async def close(self):
         self.closed = True
         _checked(self.native.close())
@@ -206,3 +239,4 @@ class HostRecovery:
             self.timer = None
         if self.native.pending():
             raise RuntimeError('native host recovery did not join its accepted callbacks')
+        _checked(self.native.shutdown())

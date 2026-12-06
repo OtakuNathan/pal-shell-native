@@ -11,7 +11,7 @@ using SessionRead = ::pal::shell::service::ObservationLedger::PolicyRead;
 struct ObservationReply : ::pal::shell::service::ObservationLedger::Reply {
   using Core = ::pal::shell::service::ObservationLedger;
   ObservationLedger* publication = nullptr; // Mandatory Portal route, pinned by its receiver for this synchronous conversion only.
-  enum class Compensation { event, claim, capture, session };
+  enum class Compensation { event, claim, capture, session, work };
   Compensation compensation = Compensation::event;
   ObservationReply(Core::Reply value) : Core::Reply(value) {}
   ObservationReply(Core::Code code) : Core::Reply{code} {}
@@ -36,6 +36,26 @@ public:
   // Python callback or loan escapes a turn; the GIL is not its owner authority.
   explicit ObservationLedger(bool) {}
   ObservationLedger(ObservationLedger const&) = delete;
+  ObservationReply work_begin(std::string session, bool preparing, std::uint64_t node) {
+    auto reply = write([&](Core& core) { return core.work_begin(std::move(session), preparing, node); });
+    if(reply.code == Core::Code::ok) {
+      reply.publication = this;
+      reply.compensation = ObservationReply::Compensation::work;
+    }
+    return reply;
+  }
+  int work_start(std::uint64_t ticket) {
+    return static_cast<int>(write([=](Core& core) { return core.work_start(ticket); }).code);
+  }
+  int work_finish(std::uint64_t ticket) {
+    return static_cast<int>(write([=](Core& core) { return core.work_finish(ticket); }).code);
+  }
+  int work_abort(std::uint64_t ticket) {
+    return static_cast<int>(write([=](Core& core) { return core.work_abort(ticket); }).code);
+  }
+  ObservationReply ready() const {
+    return read([](Core const& core) { return core.ready(); });
+  }
   ObservationReply session_prepare(std::string key, SessionPatch patch) {
     auto reply = write([&](Core& core) { return core.session_prepare(std::move(key), std::move(patch)); });
     if(reply.code == Core::Code::ok) {

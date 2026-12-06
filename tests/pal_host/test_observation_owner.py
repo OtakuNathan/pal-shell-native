@@ -12,7 +12,7 @@ from pal.execution import register_with_core
 from pal.memory import MemoryService
 from pal.llm.ir import LLMMessageIR, MessageRole
 from pal.shared.tool_protocol import ToolResultIR, new_tool_call
-from pal_shell_native.adapter import Completion
+from pal_shell_native.adapter import Completion, ShellRejected
 from pal_shell_native.observation_owner import NAMESPACE, session_key
 from pal_shell_native.runtime import NativeExecutionRuntime
 
@@ -200,6 +200,126 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.obs.latest[7].revision, 1)
         self.assertFalse(waiter.done())
         waiter.cancel()
+
+    async def test_native_refresh_admission_survives_cache_loss_and_fences_old_watch_results(self):
+        gate, started = asyncio.Event(), asyncio.Event()
+        self.obs.record(self.raw())
+        async def observe(sid):
+            started.set()
+            await gate.wait()
+            return self.raw(observation_error='late old-watch refresh')
+        self.shell.observe = AsyncMock(side_effect=observe)
+        self.obs.refresh()
+        task = self.obs.refreshing[7]
+        await started.wait()
+        self.obs.refreshing.clear()
+        for _ in range(10):
+            self.obs.refresh()
+        self.assertEqual(self.shell.observe.await_count, 1)
+        self.owner.sessions[7].update(watch_generation=1)
+        gate.set()
+        await task
+        self.assertNotIn('observation_error', self.obs.latest[7].raw)
+        self.assertFalse(self.obs.recovery.has_work)
+
+    async def test_terminal_evidence_before_refresh_attempt_is_not_a_refresh_failure(self):
+        self.shell.observe = AsyncMock(return_value=self.raw())
+        self.obs.refresh()
+        task = self.obs.refreshing[7]
+        self.obs.record(self.raw(status='exited', returncode=0))
+        await task
+        self.assertEqual(self.shell.observe.await_count, 0)
+        self.assertEqual(self.obs.latest[7].raw['status'], 'exited')
+        self.assertNotIn('observation_error', self.obs.latest[7].raw)
+        self.assertNotIn('observation_error', self.owner.sessions[7])
+
+    async def test_native_preparation_admission_survives_cleared_task_cache(self):
+        self.shell.gate.clear()
+        self.publish(stdout_total=4)
+        task = self.obs.preparing[7]
+        for _ in range(10):
+            await asyncio.sleep(0)
+            if self.shell.loads:
+                break
+        self.obs.preparing.clear()
+        for _ in range(10):
+            self.obs.collect()
+        self.assertEqual(self.shell.loads, 1)
+        self.shell.gate.set()
+        await task
+        self.assertTrue(self.obs.eligible(7, ready=True))
+
+    async def test_native_scope_cancel_and_busy_inventory_survive_cleared_refresh_cache(self):
+        started, cancelled, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        async def observe(sid):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+                await joined.wait()
+        self.shell.observe = observe
+        self.obs.refresh()
+        task = self.obs.refreshing[7]
+        await started.wait()
+        self.obs.refreshing.clear()
+        self.owner.forget_session(7)
+        await cancelled.wait()
+        self.assertTrue(self.owner.has_work)
+        with self.assertRaisesRegex(ShellRejected, 'background observation'):
+            self.owner.check_idle()
+        self.assertFalse(task.done())
+        joined.set()
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertFalse(self.owner.has_work)
+        self.assertFalse(self.obs.latest)
+
+    async def test_native_readiness_signal_does_not_scan_python_eligibility(self):
+        self.publish(stdout_total=4)
+        await self.prepared()
+        parked = self.obs.recovery.park(False)
+        with patch.object(self.obs, 'eligible', side_effect=AssertionError('Python readiness scan')):
+            self.obs._signal()
+        await asyncio.wait_for(parked, 1)
+
+    async def test_readiness_between_registration_steps_cannot_be_lost(self):
+        event = self.publish(stdout_total=4)
+        await self.prepared()
+        self.assertIs(self.obs.claim(7, 'held-before-registration'), event)
+        park = self.obs.recovery.park
+        def reentrant_park(ready):
+            self.obs.release_claim(7, event)
+            return park(ready)
+        with patch.object(self.obs.recovery, 'park', side_effect=reentrant_park):
+            waiter = self.obs.park_or_ready()
+        await asyncio.wait_for(waiter, 1)
+
+    async def test_idle_close_retires_native_waiters_without_counting_them_as_work(self):
+        self.owner._shell = None
+        self.owner.sessions.pop(7)
+        waiter = self.obs.park_or_ready()
+        self.assertFalse(self.owner.has_work)
+        self.owner.close_idle()
+        self.assertEqual(self.obs.recovery.native.pending(), 0)
+        self.assertFalse(self.obs.waiters)
+        await asyncio.gather(waiter, return_exceptions=True)
+        self.assertTrue(waiter.cancelled())
+
+    async def test_failed_work_task_publication_does_not_retire_a_replacement_attempt(self):
+        class Refused(dict):
+            failed = False
+            def __setitem__(self, key, value):
+                if not self.failed:
+                    self.failed = True
+                    raise MemoryError('injected work task publication failure')
+                super().__setitem__(key, value)
+        self.obs.preparing = Refused()
+        with self.assertRaisesRegex(MemoryError, 'work task publication'):
+            self.publish(stdout_total=4)
+        self.obs.collect()
+        await self.prepared()
+        self.assertEqual(self.shell.loads, 1)
+        self.assertTrue(self.obs.eligible(7, ready=True))
 
     async def test_refresh_failure_reaches_model_and_status_then_clears_on_fresh_evidence(self):
         self.obs.record(self.raw())

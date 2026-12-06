@@ -22,8 +22,9 @@ struct Phase final : jacquard::ShellHostRecovery::Machine<Phase> {
 };
 static_assert(Phase::validate_rulebook());
 using Id = std::uint64_t;
+inline constexpr std::size_t work_capacity = 256, waiter_capacity = 256, capacity = work_capacity + waiter_capacity;
 enum class Outcome : int { success, retryable, permanent, cancelled, unavailable };
-enum class Stage : unsigned { queued, offered, in_flight, waiting, draining, closing, joined };
+enum class Stage : unsigned { queued, offered, in_flight, waiting, draining, closing, joined, parked };
 class Service;
 struct Reply {
   int code = 0;
@@ -45,6 +46,7 @@ struct Endpoint {
   virtual Reply claim() noexcept = 0;
   virtual int feedback(unsigned, Outcome) noexcept = 0;
   virtual void wake() noexcept = 0;
+  virtual void notify() noexcept = 0;
 
 protected:
   ~Endpoint() = default;
@@ -71,6 +73,7 @@ public:
   Reply claim() noexcept { return value_->claim(); }
   int feedback(unsigned attempt, Outcome outcome) noexcept { return value_->feedback(attempt, outcome); }
   void wake() noexcept { value_->wake(); }
+  void notify() noexcept { value_->notify(); }
 };
 struct Route {
   // Mandatory completion ABI route. The service drains every FF invocation
@@ -84,6 +87,8 @@ struct State {
   Phase phase;
   unsigned attempts = 0;
   unsigned delay_unit;
+  unsigned maximum;
+  bool waiter, initially_ready;
   Outcome outcome = Outcome::success;
 };
 struct Job {
@@ -115,6 +120,8 @@ class Awaitable final : public ff::awaitable_base<Awaitable, Job, domain::FlowFa
       return Stage::closing;
     case Phase::State::Joined:
       return Stage::joined;
+    case Phase::State::Parked:
+      return Stage::parked;
     }
     std::abort();
   }
@@ -151,7 +158,7 @@ public:
       if(attempt != state.attempts || (state.phase.state() != Phase::State::InFlight && state.phase.state() != Phase::State::Draining)) return -1;
       if(state.phase.state() == Phase::State::Draining) outcome = Outcome::cancelled;
       state.outcome = outcome;
-      if(outcome == Outcome::retryable && state.attempts < 5) {
+      if(outcome == Outcome::retryable && state.attempts < state.maximum) {
         require(state.phase.template dispatch<Phase::Event::Retry>());
         return 1;
       }
@@ -177,6 +184,10 @@ public:
   void wake() noexcept override {
     bool waiting = job_.access.write([](State& state) noexcept { return state.phase.template dispatch<Phase::Event::Wake>(); });
     if(waiting) uv_timer_stop(&timer_);
+  }
+  void notify() noexcept override {
+    auto notified = job_.access.write([](State& state) noexcept { return state.phase.template dispatch<Phase::Event::Notify>(); });
+    if(notified) finish();
   }
   void cancel() noexcept {
     auto closing = job_.access.write([](State& state) noexcept {
@@ -205,7 +216,12 @@ public:
     if(code) return code;
     retain();
     timer_.data = this;
+    auto parked = job_.access.write([](State& state) noexcept {
+      if(state.waiter) require(state.phase.template dispatch<Phase::Event::Park>());
+      return state.waiter && state.initially_ready;
+    });
     job_.route.read([this](Route const& route) noexcept { route.publish(route.service, job_.ticket, Handle(this)); });
+    if(parked) notify();
     return 0;
   }
 };
@@ -233,14 +249,16 @@ struct Receiver {
 class Service {
   struct Slot {
     Id ticket, predecessor;
-    std::string key, identity;
+    std::string key, identity, scope;
     bool terminal, launched = false, done = false;
     cancellation::Control control;
     Handle endpoint;
     Reply result;
+    unsigned maximum;
+    bool waiter, initially_ready;
   };
   struct Inventory {
-    std::array<std::unique_ptr<Slot>, 256> slots{};
+    std::array<std::unique_ptr<Slot>, capacity> slots{};
     Id next = 1;
     bool closed = false;
     Slot* find(Id ticket) noexcept {
@@ -293,6 +311,8 @@ class Service {
       struct Launch {
         Id ticket = 0;
         cancellation::Control control;
+        unsigned maximum = 5;
+        bool waiter = false, initially_ready = false;
       };
       auto launch = writer_.write([](Inventory& root) noexcept {
         for(auto& slot : root.slots)
@@ -300,13 +320,13 @@ class Service {
             auto* previous = root.find(slot->predecessor);
             if(previous && cancellation::kind(slot->control) == cancellation::Kind::none) continue;
             slot->launched = true;
-            return Launch{slot->ticket, slot->control};
+            return Launch{slot->ticket, slot->control, slot->maximum, slot->waiter, slot->initially_ready};
           }
         return Launch{};
       });
       if(!launch.ticket) break;
       Receiver receiver{route_owner_.borrow_ro(), launch.ticket, launch.control};
-      auto state = std::unique_ptr<State>(new(std::nothrow) State{Phase{}, 0, delay_unit_});
+      auto state = std::unique_ptr<State>(new(std::nothrow) State{Phase{}, 0, delay_unit_, launch.maximum, launch.waiter, launch.initially_ready});
       if(!state) {
         receiver.emplace(Result(ff::error_tag, domain::FlowFailure{ff::flow_error_code::awaitable_create_failed}));
         continue;
@@ -348,32 +368,46 @@ public:
   }
   Service(Service const&) = delete;
   ~Service() {
-    require(same_thread());
     if(!initialized_) return;
+    require(same_thread());
+    require(shutdown() == 0);
+  }
+  int shutdown() {
+    if(!same_thread()) return 10;
+    if(!initialized_) return 0;
     close();
     // Python retains this facade through each accepted host callback. A live
     // callback must supply feedback before dropping its last owner reference.
-    require(pending() == 0);
+    if(pending() != 0) return 7;
     if(executor_) executor_->close();
     uv_run(&loop_, UV_RUN_DEFAULT);
     plan_.reset();
     executor_.reset();
     require(uv_loop_close(&loop_) == 0);
+    initialized_ = false;
+    return 0;
   }
   int status() const noexcept { return error_; }
-  Reply start(std::string key, std::string identity, bool terminal) {
+  Reply start(std::string key, std::string identity, bool terminal, unsigned maximum = 5, std::string scope = {}) {
+    return begin(std::move(key), std::move(identity), terminal, maximum, false, false, std::move(scope));
+  }
+  Reply park(bool ready) { return begin({}, "observation-ready", false, 1, true, ready, {}); }
+
+private:
+  Reply begin(std::string key, std::string identity, bool terminal, unsigned maximum, bool waiter, bool ready, std::string scope) {
     if(!same_thread()) return {10};
     if(error_) return {7};
     auto result = writer_.write([&](Inventory& root) noexcept {
       if(root.closed) return Reply{9};
-      if(identity.empty() || key.size() > 4096 || identity.size() > 4096 || key.find('\0') != std::string::npos || identity.find('\0') != std::string::npos)
+      if(!maximum || maximum > 5 || identity.empty() || key.size() > 4096 || identity.size() > 4096 || key.find('\0') != std::string::npos ||
+         identity.find('\0') != std::string::npos || scope.size() > 4096 || scope.find('\0') != std::string::npos)
         return Reply{1};
       Slot* previous = nullptr;
       std::size_t empty = root.slots.size();
       for(std::size_t i = 0; i < root.slots.size(); ++i) {
         auto& slot = root.slots[i];
         if(!slot) {
-          empty = i;
+          if((i >= work_capacity) == waiter) empty = i;
           continue;
         }
         if(!key.empty() && slot->key == key && (!previous || slot->ticket > previous->ticket)) previous = slot.get();
@@ -384,8 +418,20 @@ public:
       auto control = cancellation::make();
       if(!control) return Reply{5};
       auto ticket = root.next;
-      auto slot = std::unique_ptr<Slot>(new(std::nothrow) Slot{
-          ticket, previous ? previous->ticket : 0, std::move(key), std::move(identity), terminal, false, false, std::move(control), {}, {}});
+      auto slot = std::unique_ptr<Slot>(new(std::nothrow) Slot{ticket,
+                                                               previous ? previous->ticket : 0,
+                                                               std::move(key),
+                                                               std::move(identity),
+                                                               std::move(scope),
+                                                               terminal,
+                                                               false,
+                                                               false,
+                                                               std::move(control),
+                                                               {},
+                                                               {},
+                                                               maximum,
+                                                               waiter,
+                                                               ready});
       if(!slot) return Reply{5};
       ++root.next;
       root.slots[empty] = std::move(slot);
@@ -394,6 +440,8 @@ public:
     if(!result.code) pump();
     return result;
   }
+
+public:
   Reply inspect(Id ticket) {
     if(!same_thread()) return {10};
     auto handle = endpoint(ticket);
@@ -441,6 +489,20 @@ public:
     handle.wake();
     return 0;
   }
+  int signal(bool ready) {
+    if(!same_thread()) return 10;
+    if(!ready) return 0;
+    auto handles = writer_.borrow_ro().read([](Inventory const& root) noexcept {
+      std::array<Handle, waiter_capacity> result{};
+      std::size_t count = 0;
+      for(auto const& slot : root.slots)
+        if(slot && slot->waiter && slot->endpoint) result[count++] = slot->endpoint;
+      return result;
+    });
+    for(auto& handle : handles)
+      if(handle) handle.notify();
+    return 0;
+  }
   int retire(Id ticket) {
     if(!same_thread()) return 10;
     auto code = writer_.write([=](Inventory& root) noexcept {
@@ -458,15 +520,39 @@ public:
   int drive() {
     if(!same_thread()) return 10;
     if(error_) return 7;
+    if(!initialized_) return 0;
     uv_run(&loop_, UV_RUN_NOWAIT);
     pump();
     return 0;
   }
   int timeout() {
     if(!same_thread()) return -2;
-    if(error_) return -1;
+    if(error_ || !initialized_) return -1;
     uv_update_time(&loop_);
     return uv_backend_timeout(&loop_);
+  }
+  int cancel_scope(std::string scope) {
+    if(!same_thread()) return 10;
+    if(scope.empty()) return 1;
+    auto ids = writer_.borrow_ro().read([&](Inventory const& root) noexcept {
+      std::array<Id, work_capacity> result{};
+      std::size_t count = 0;
+      for(auto const& slot : root.slots)
+        if(slot && !slot->waiter && slot->scope == scope && !slot->done) result[count++] = slot->ticket;
+      return result;
+    });
+    for(auto id : ids)
+      if(id) (void)cancel(id);
+    return 0;
+  }
+  int active() const {
+    if(!same_thread()) return -10;
+    return writer_.borrow_ro().read([](Inventory const& root) noexcept {
+      int result = 0;
+      for(auto const& slot : root.slots)
+        if(slot && !slot->waiter) ++result;
+      return result;
+    });
   }
   int pending() const {
     if(!same_thread()) return -10;
@@ -481,7 +567,7 @@ public:
     if(!same_thread()) return 10;
     auto tickets = writer_.write([](Inventory& root) noexcept {
       root.closed = true;
-      std::array<Id, 256> ids{};
+      std::array<Id, capacity> ids{};
       std::size_t n = 0;
       for(auto& slot : root.slots)
         if(slot && !slot->done) ids[n++] = slot->ticket;

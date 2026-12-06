@@ -175,6 +175,8 @@ class ObservationOwner:
         self._signal()
 
     def _prepare(self, event):
+        if self.ledger is not None:
+            return self._native_prepare(event)
         identity = self.identity(event)
         if identity in self.prepared or event.session_id in self.preparing:
             return
@@ -183,11 +185,10 @@ class ObservationOwner:
                 from .snapshot_delivery import materialize_delivery
                 session = self.owner.sessions.get(event.session_id, {})
                 runtime = getattr(self.owner, 'runtime', None)
-                recover = self.recovery.run if self.recovery is not None else retry_read
                 if runtime is None:
-                    value = await recover(lambda: self.owner.shell.materialize(event.result), stage="event_output", identity=identity)
+                    value = await retry_read(lambda: self.owner.shell.materialize(event.result), stage="event_output", identity=identity)
                 else:
-                    value = await recover(lambda: materialize_delivery(self.owner, event.result,
+                    value = await retry_read(lambda: materialize_delivery(self.owner, event.result,
                         runtime=runtime, turn_id=session.get('origin_turn') or identity, call_id=identity,
                         budget=session.get('budget'), offsets=session.get('output_offsets', {})), stage="event_output", identity=identity)
             except asyncio.CancelledError:
@@ -215,8 +216,65 @@ class ObservationOwner:
                 self.owner.core.notify_ready()
         self.preparing[event.session_id] = asyncio.create_task(load())
 
+    def _native_prepare(self, event):
+        identity, sid = self.identity(event), event.session_id
+        ticket, task, node_id = None, None, None
+        async def operation():
+            if not self.ledger.work_start(ticket):
+                raise ValueError('native observation preparation was withdrawn')
+            from .snapshot_delivery import materialize_delivery
+            session = self.owner.sessions.get(sid, {})
+            runtime = getattr(self.owner, 'runtime', None)
+            if runtime is None:
+                return await self.owner.shell.materialize(event.result)
+            return await materialize_delivery(self.owner, event.result, runtime=runtime,
+                turn_id=session.get('origin_turn') or identity, call_id=identity,
+                budget=session.get('budget'), offsets=session.get('output_offsets', {}))
+
+        def finished(outcome, error, value):
+            if self.preparing.get(sid) is task:
+                self.preparing.pop(sid, None)
+            admitted = self.ledger.work_finish(ticket)
+            accepted, published = False, False
+            payload = value if outcome == 0 else error or RuntimeError('Output preparation was unavailable; original output is retained.')
+            try:
+                if admitted and outcome != 3 and not self.closed:
+                    self.prepared[identity] = payload
+                    published = True
+                    accepted = self.ledger.prepared(event, expected=node_id)
+            finally:
+                if not accepted:
+                    if published:
+                        self.prepared.pop(identity, None)
+                    if admitted and outcome != 3 and not self.closed:
+                        self.ledger.retire(identity, expected=node_id)
+                    if isinstance(value, dict) and getattr(self.owner, 'runtime', None):
+                        self.owner.runtime.result_snapshots.finish_references(value.get('_output_snapshots', ()))
+            if not self.closed and outcome != 3:
+                self.collect()
+                if self.owner.core is not None:
+                    self.owner.core.notify_ready()
+        admission = self.ledger.work_begin(sid, event)
+        if admission is None:
+            return
+        ticket = admission[1]
+        node_id = admission[2]
+        try:
+            task = self.recovery.start('', identity, False, operation, finished, scope=f'observation:{sid}')
+            self.preparing[sid] = task
+        except BaseException:
+            if task is not None:
+                task.cancel()
+            self.ledger.work_abort(ticket)
+            raise
+
     def refresh(self):
         self.collect()
+        if self.ledger is not None:
+            if not self.closed:
+                for sid in tuple(self.owner.sessions):
+                    self._native_refresh(sid)
+            return
         for sid, session in tuple(self.owner.sessions.items()):
             if (not session.get('committed') or not session.get('watching', True)
                 or session.get('latest_status') in TERMINAL or sid in self.refreshing or self.closed):
@@ -244,6 +302,49 @@ class ObservationOwner:
                 self.collect()
             self.refreshing[sid] = asyncio.create_task(read())
 
+    def _native_refresh(self, sid):
+        ticket, task = None, None
+        async def operation():
+            if not self.ledger.work_start(ticket):
+                raise ValueError('native observation refresh was withdrawn')
+            return await self.owner.shell.observe(sid)
+
+        def finished(outcome, error, raw):
+            if self.refreshing.get(sid) is task:
+                self.refreshing.pop(sid, None)
+            admitted = self.ledger.work_finish(ticket)
+            if not admitted or self.closed or outcome == 3:
+                return
+            if outcome == 0:
+                if raw is not None:
+                    self.record(raw)
+            else:
+                error = error or RuntimeError('The execution state could not be refreshed.')
+                session = self.owner.sessions.get(sid)
+                if session is not None:
+                    session['observation_error'] = (
+                        'Current execution state could not be refreshed; status is the last observation, '
+                        'not confirmation that the command is still running or has finished. '
+                        'Do not repeat the command to recover its state.\n' + exception_reason(error))
+                    old = self.latest.get(sid)
+                    if old:
+                        self.record({**old.raw, 'observation_error': session['observation_error']})
+                    LOGGER.debug('shell observation unavailable session=%s error=%s', sid, type(error).__name__)
+            self.collect()
+        identity = f'refresh:{sid}'
+        admission = self.ledger.work_begin(sid)
+        if admission is None:
+            return
+        ticket = admission[1]
+        try:
+            task = self.recovery.start('', identity, False, operation, finished, maximum=1, scope=f'observation:{sid}')
+            self.refreshing[sid] = task
+        except BaseException:
+            if task is not None:
+                task.cancel()
+            self.ledger.work_abort(ticket)
+            raise
+
     def claim(self, sid, claimant):
         # No await between eligibility, reservation and waiter registration.
         if not self.eligible(sid, ready=True):
@@ -268,6 +369,18 @@ class ObservationOwner:
 
     def park_or_ready(self):
         self.collect()
+        if self.ledger is not None:
+            # Register first, then recheck. Even reentrant Python finalizers
+            # between the Portal calls cannot strand an already-ready event.
+            waiter = self.recovery.park(False)
+            try:
+                self.waiters.add(waiter)
+                waiter.add_done_callback(self.waiters.discard)
+                self.recovery.signal(self.ledger.ready())
+            except BaseException:
+                waiter.cancel()
+                raise
+            return waiter
         loop = asyncio.get_running_loop()
         waiter = loop.create_future()
         if any(self.eligible(sid, ready=True) for sid in self.pending):
@@ -278,6 +391,9 @@ class ObservationOwner:
         return waiter
 
     def _signal(self):
+        if self.ledger is not None:
+            self.recovery.signal(self.ledger.ready())
+            return
         if any(self.eligible(sid, ready=True) for sid in self.pending):
             for waiter in tuple(self.waiters):
                 if not waiter.done():
@@ -412,7 +528,7 @@ class ObservationOwner:
         async def operation():
             await self.owner.shell.acknowledge_completion(event)
 
-        def finished(outcome, error):
+        def finished(outcome, error, value):
             try:
                 if outcome == 0 and not self.closed:
                     self.ledger.acknowledge(event)
@@ -585,10 +701,22 @@ class ObservationOwner:
             self.prepared.pop(self.identity(event), None)
         self.claims.pop(sid, None)
         self.failures.pop(sid, None)
+        if self.recovery is not None:
+            self.recovery.cancel_scope(f'observation:{sid}')
+            return
         for store in (self.refreshing, self.preparing):
             task = store.get(sid)
             if task is not None and task is not asyncio.current_task():
                 task.cancel()
+
+    def close_idle(self):
+        self.closed = True
+        if self.recovery is not None:
+            self.recovery.close_idle()
+        for waiter in tuple(self.waiters):
+            waiter.cancel()
+        self.waiters.clear()
+        self._retire_state()
 
     async def close(self):
         self.closed = True
@@ -602,6 +730,10 @@ class ObservationOwner:
         await asyncio.gather(*tasks, return_exceptions=True)
         if self.recovery is not None:
             await self.recovery.close()
+        self.waiters.clear()
+        self._retire_state()
+
+    def _retire_state(self):
         self.pending.clear()
         if getattr(self.owner, 'runtime', None):
             for value in self.prepared.values():
@@ -618,3 +750,5 @@ class ObservationOwner:
         self.ack_events.clear()
         self.ack_wakeups.clear()
         self.acking.clear()
+        self.preparing.clear()
+        self.refreshing.clear()

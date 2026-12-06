@@ -890,6 +890,9 @@ if(PAL_SHELL_NATIVE_DOMAIN)
     add_executable(shell_host_recovery_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
     target_compile_definitions(shell_host_recovery_emit PRIVATE SM_DEF="native/domain/host_recovery.inc")
     target_link_libraries(shell_host_recovery_emit PRIVATE pal-shell-domain)
+    add_executable(shell_observation_work_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_observation_work_emit PRIVATE SM_DEF="native/domain/observation_work.inc")
+    target_link_libraries(shell_observation_work_emit PRIVATE pal-shell-domain)
     target_link_libraries(shell_observation_ledger_test PRIVATE pal-shell-domain)
     if(NOT MSVC)
       target_compile_options(shell_observation_ledger_test PRIVATE -fno-exceptions)
@@ -1046,6 +1049,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_host_recovery_emit>" "${PAL_SHELL_TLA_JAR}" ShellHostRecovery PhysicalJoin)
       set_tests_properties(shell_host_recovery_tlc PROPERTIES TIMEOUT 120)
+      add_test(NAME shell_observation_work_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_observation_work_emit>" "${PAL_SHELL_TLA_JAR}" ShellObservationWork CurrentScopePublication)
+      set_tests_properties(shell_observation_work_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_session_result_gate_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_session_result_gate_emit>" "${PAL_SHELL_TLA_JAR}" ShellSessionResultGate OnlyJoinedFacts)

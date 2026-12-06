@@ -1,10 +1,34 @@
+BEGIN_CLASS(pal_shell, LifecycleReply)
+    DECL_CONSTRUCTOR(bool)
+    BEGIN_MEMBER_CALLABLE_GROUP(ready)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(complete)
+        DECL_MEMBER_FUNCTION(int, bool, pal_shell::LifecycleValue)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(take)
+        DECL_MEMBER_FUNCTION(pal_shell::LifecycleResult)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS
 BEGIN_CLASS(pal_shell, HostRecovery)
     DECL_CONSTRUCTOR(unsigned)
     BEGIN_MEMBER_CALLABLE_GROUP(status)
         DECL_MEMBER_FUNCTION(int)
     END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(start)
-        DECL_MEMBER_FUNCTION(pal_shell::RecoveryReply, std::string, std::string, bool)
+        DECL_MEMBER_FUNCTION(pal_shell::RecoveryReply, std::string, std::string, bool, unsigned, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(park)
+        DECL_MEMBER_FUNCTION(pal_shell::RecoveryReply, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(signal)
+        DECL_MEMBER_FUNCTION(int, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cancel_scope)
+        DECL_MEMBER_FUNCTION(int, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(active)
+        DECL_MEMBER_FUNCTION(int)
     END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(inspect)
         DECL_MEMBER_FUNCTION(pal_shell::RecoveryReply, pal_shell::id_t)
@@ -39,9 +63,27 @@ BEGIN_CLASS(pal_shell, HostRecovery)
     BEGIN_MEMBER_CALLABLE_GROUP(close)
         DECL_MEMBER_FUNCTION(int)
     END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(shutdown)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
 END_CLASS
 BEGIN_CLASS(pal_shell, ObservationLedger)
     DECL_CONSTRUCTOR(bool)
+    BEGIN_MEMBER_CALLABLE_GROUP(work_begin)
+        DECL_MEMBER_FUNCTION(pal_shell::ObservationReply, std::string, bool, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(work_start)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(work_finish)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(work_abort)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(ready)
+        DECL_MEMBER_FUNCTION(pal_shell::ObservationReply)
+    END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(session_prepare)
         DECL_MEMBER_FUNCTION(pal_shell::ObservationReply, std::string, pal_shell::SessionPatch)
     END_MEMBER_CALLABLE_GROUP

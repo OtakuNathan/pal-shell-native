@@ -1,5 +1,6 @@
 #include "native/bindings/observation_ledger_reply.hpp"
 #include "native/bindings/host_recovery.hpp"
+#include "native/bindings/lifecycle_reply.hpp"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +26,26 @@ extern "C" PyObject* __wrap_Py_BuildValue(char const* format, ...) {
 int main() {
   Py_Initialize();
   {
+    portal::pal_shell::LifecycleReply reply(true);
+    auto* value = PyLong_FromLong(1000);
+    CHECK(value && reply.ready());
+    CHECK(reply.complete(false, {portal::py_backend::object_ref(value, portal::py_backend::ref_policy::owned)}) == 0);
+    CHECK(reply.complete(false, {portal::py_backend::object_ref(Py_None)}) == 7);
+    auto result = reply.take();
+    portal::py_backend::export_context_t context;
+    auto* owning = portal::py_backend::converter<portal::pal_shell::LifecycleResult>::to(context, std::move(result));
+    CHECK(owning == value && PyLong_AsLong(owning) == 1000);
+    Py_DECREF(owning);
+    portal::pal_shell::LifecycleReply failed(true);
+    CHECK(failed.complete(true, {portal::py_backend::object_ref(Py_None)}) == 1);
+    auto* error = PyObject_CallFunction(PyExc_ValueError, "s", "lifecycle fixture");
+    CHECK(error && failed.complete(true, {portal::py_backend::object_ref(error, portal::py_backend::ref_policy::owned)}) == 0);
+    auto failure = failed.take();
+    CHECK(portal::py_backend::converter<portal::pal_shell::LifecycleResult>::to(context, std::move(failure)) == nullptr);
+    CHECK(PyErr_ExceptionMatches(PyExc_ValueError));
+    PyErr_Clear();
+  }
+  {
     portal::pal_shell::HostRecovery owner(1);
     portal::py_backend::export_context_t context;
     using Converter = portal::py_backend::converter<portal::pal_shell::RecoveryReply>;
@@ -41,6 +62,11 @@ int main() {
     PyErr_Clear();
     CHECK(owner.pending() == 1 && owner.inspect(next.ticket).code == 0);
     CHECK(owner.abandon(next.ticket) == 0 && owner.pending() == 0);
+    auto waiter = owner.park(false);
+    fail_reply = true;
+    CHECK(Converter::to(context, waiter) == nullptr && PyErr_ExceptionMatches(PyExc_MemoryError));
+    PyErr_Clear();
+    CHECK(owner.pending() == 0 && owner.inspect(waiter.ticket).code == 2);
   }
   {
     auto owner = std::make_unique<portal::pal_shell::ObservationLedger>(true);
@@ -51,6 +77,14 @@ int main() {
     policy.values[static_cast<std::size_t>(pal::shell::service::SessionField::committed)] = pal::shell::service::SessionValue::flag(true);
     auto session = owner->session_prepare("7", policy);
     CHECK(owner->session_publish(session.value) == 0);
+    auto work = owner->work_begin("7", false, 0);
+    fail_reply = true;
+    CHECK(Converter::to(context, work) == nullptr && PyErr_ExceptionMatches(PyExc_MemoryError));
+    PyErr_Clear();
+    CHECK(owner->work_start(work.value) == 2);
+    auto fresh_work = owner->work_begin("7", false, 0);
+    CHECK(fresh_work.value != work.value && owner->work_start(fresh_work.value) == 0);
+    CHECK(owner->work_abort(fresh_work.value) == 7 && owner->work_finish(fresh_work.value) == 0);
     auto failed_session = owner->session_prepare("7", policy);
     fail_reply = true;
     CHECK(Converter::to(context, failed_session) == nullptr && PyErr_ExceptionMatches(PyExc_MemoryError));

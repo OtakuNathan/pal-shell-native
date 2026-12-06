@@ -1,6 +1,7 @@
 // Native host owners. HostRecovery embeds FF/uv on the callback thread;
 // actual host callbacks are dispatched by the owning Python boundary.
 #include "native/bindings/host_recovery.hpp"
+#include "native/bindings/lifecycle_reply.hpp"
 #include "native/service/remote_gate.hpp"
 #include "native/service/route_registry.hpp"
 #include "native/service/slot_requests.hpp"
@@ -530,11 +531,15 @@ PyMODINIT_FUNC PyInit__pal_shell_host() {
     Py_DECREF(result);
     return nullptr;
   }
-  if(PyModule_AddIntConstant(result, "OBSERVATION_LEDGER_VERSION", 3) < 0) {
+  if(PyModule_AddIntConstant(result, "OBSERVATION_LEDGER_VERSION", 4) < 0) {
     Py_DECREF(result);
     return nullptr;
   }
-  if(PyModule_AddIntConstant(result, "HOST_RECOVERY_VERSION", 1) < 0) {
+  if(PyModule_AddIntConstant(result, "HOST_RECOVERY_VERSION", 2) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  if(PyModule_AddIntConstant(result, "HOST_LIFECYCLE_VERSION", 1) < 0) {
     Py_DECREF(result);
     return nullptr;
   }
@@ -551,6 +556,7 @@ PyMODINIT_FUNC PyInit__pal_shell_host() {
     portal::exports::SlotRequests::register_all(*registration, module);
     portal::exports::ObservationLedger::register_all(*registration, module);
     portal::exports::HostRecovery::register_all(*registration, module);
+    portal::exports::LifecycleReply::register_all(*registration, module);
     return result;
   } catch(const std::exception& error) {
     Py_DECREF(result);

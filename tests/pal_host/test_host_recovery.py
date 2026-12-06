@@ -98,7 +98,7 @@ def test_cancellation_before_python_callbacks_start_does_not_orphan_native_work(
 def test_native_recovery_rejects_foreign_thread_mutation():
     recovery = native.HostRecovery(1)
     replies = []
-    thread = threading.Thread(target=lambda: replies.extend((recovery.start('key', 'event', True)[0], recovery.drive(), recovery.close(), recovery.pending())))
+    thread = threading.Thread(target=lambda: replies.extend((recovery.start('key', 'event', True, 5, '')[0], recovery.drive(), recovery.close(), recovery.pending())))
     thread.start()
     thread.join(3)
     assert not thread.is_alive() and replies == [10, 10, 10, -10]
@@ -125,6 +125,37 @@ def test_native_read_recovery_returns_owning_values_and_preserves_host_errors():
             assert actual is error
         else:
             assert False, 'permanent host errors must reach the read caller'
+        await recovery.close()
+    asyncio.run(scenario())
+
+
+def test_native_readiness_waiters_park_signal_cancel_and_keep_idle_inventory_clear():
+    async def scenario():
+        recovery = HostRecovery(delay_unit=1)
+        parked = recovery.park(False)
+        assert recovery.native.pending() == 1 and not recovery.has_work
+        recovery.signal(False)
+        await asyncio.sleep(0)
+        assert not parked.done()
+        recovery.signal(True)
+        assert await asyncio.wait_for(parked, 1) is None
+        assert recovery.native.pending() == 0 and not recovery.has_work
+        assert await asyncio.wait_for(recovery.park(True), 1) is None
+        abandoned = recovery.park(False)
+        await recovery.close()
+        assert abandoned.cancelled() and recovery.native.pending() == 0
+    asyncio.run(scenario())
+
+
+def test_single_attempt_work_does_not_acquire_the_ack_retry_budget():
+    async def scenario():
+        recovery = HostRecovery(delay_unit=1)
+        calls, results = [], []
+        async def operation():
+            calls.append(1)
+            raise OSError('one refresh failure')
+        await recovery.start('', 'refresh', False, operation, lambda *value: results.append(value), maximum=1)
+        assert calls == [1] and results[0][0] == 1
         await recovery.close()
     asyncio.run(scenario())
 
