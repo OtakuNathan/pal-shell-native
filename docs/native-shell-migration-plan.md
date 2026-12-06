@@ -2352,3 +2352,21 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   算法/协调、线程池、Host protected file boundary 与其余 Future/FFI
   ownership；linked Runtime exception-disabled、Windows 和整个进程
   内存归因仍是门槛。Phase 4/5/6 尚未完成，没有激活、push 或发布。
+
+
+### FF 取消与 uv executor 接入约束
+
+- 用户再次明确：取消由 FF 处理，直接复用已有 uv_executor。当前
+  FileLogicalLane/GateLane 已使用 FF uv_executor；该 executor 调度
+  loop owner 任务，后台 uv_queue_work 仍是 I/O awaitable 的适配边界。
+- 已核实当前 file_backend 的普通 runner 有 get_controller()，应用层
+  尚未保留该取消入口；awaitable 标记 support_cancel=false，FlowFailure
+  还没有区分取消与分配错误。这些是尚未完成的接入工作，不能声称
+  文件请求已支持 FF 的端到端取消。
+- 后续由原生 operation owner 持有 FF controller，统一传播和仲裁取消；
+  适配器只处理 libuv 取消请求、真实完成与资源归还。不得在 Python
+  或业务层另写一套取消协调，也不新增 executor。当前 pinned FF 的
+  awaitable_base 取消会立即完成 continuation，因此不能只翻转
+  support_cancel：必须保持 physical join 与 full-call pin，并保留
+  已发生写入的 applied/durability 事实。FF 取消先到、物理完成晚到、
+  写入已生效及 owner close 的组合需要实际故障验收。
