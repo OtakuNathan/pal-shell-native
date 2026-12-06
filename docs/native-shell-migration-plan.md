@@ -2762,3 +2762,68 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   canonicalization, Windows async notification, real-process performance/
   memory attribution and final combined acceptance. No full suite, activation,
   push or release was performed; Phase 4/5/6 are not complete.
+
+### Native observation snapshot ordering and revisions
+
+- The same resident Lease owner now retains semantic snapshots, their revision
+  counter and ordering facts. The Python `latest` map holds owning display DTOs;
+  clearing that cache neither resets revision nor allows an older observation
+  to replace native facts. `note_tool_state` and event/state matching query the
+  native projection instead of comparing Python semantic dictionaries. The
+  paired host capability is now `OBSERVATION_LEDGER_VERSION=2`; missing/older
+  artifacts are rejected. The explicit sandbox role keeps its reference profile.
+- The native projection preserves field presence, explicit null, signed and
+  unsigned scalar integers, UTF-8 text, and boolean/integer scalar equality.
+  It reuses the existing native semantic-clock and regression policies:
+  clock-only refreshes and byte growth do not advance semantic revision;
+  older watch/event counters, terminal regression or lost output bytes cannot
+  replace a retained snapshot. The new closed Portal DTO accepts scalar
+  metadata, not arbitrary Python objects. Existing native read-only codecs
+  supply precise counter/clock diagnostics on the cold conversion-error path;
+  they never retry admission or supply replacement authoritative state.
+- Snapshot installation uses an owning candidate and a stamped publication
+  acknowledgement. Jacquard `observation_capture.inc` generates the C++
+  Prepared/Published/Discarded relation and the base TLA+/config. The host saves
+  its display DTO before publishing that candidate through an allocation-free
+  native commit. Failed DTO publication or failed candidate receipt handling
+  discards the exact candidate and preserves the previous revision. Portal
+  conversion failure compensates through the receiver's pinned synchronous
+  route, including when an older published snapshot already exists. Retired
+  candidate IDs cannot publish a replacement. Session/owner retirement clears
+  both current and prepared native records.
+- The adapter keeps the original owning Portal receipt until its handle has
+  been handed off. Status checking returns the original status/tuple instead
+  of allocating another receipt tuple; event offer/claim failure also releases
+  the exact newly issued native authority. The resident no longer materializes
+  a Python semantic-state dict on every refresh. `Snapshot.state` remains a
+  lazy display projection for inspection; it does not decide revision or
+  current-state identity. Raw DTO copying and display timestamps remain Python.
+- `build/default-native/observation-snapshot-final.log`: 34 focused cases pass
+  (31 observation/Portal and 3 production cases). They cover cleared DTO
+  caches, stale/terminal snapshots, failed snapshot DTO and receipt publication,
+  unchanged clocks, lazy display materialization, malformed input preserving
+  prior facts, 160 seeded before/after projection pairs against the reference,
+  and production claim/unwatch, late-state and nonblocking release behavior.
+  The separate parameter-error check records Portal's generic conversion
+  TypeError and verifies the facade's original counter/clock exception kinds.
+  Existing builtin-type deprecation warnings remain.
+- `observation-snapshot-cpp.log`: the exception-disabled ledger driver, real
+  Portal converter driver and new capture TLC check pass. The native fixture
+  fills all 4,096 snapshot slots, checks refusal/recovery, unpublished/stale
+  candidate rejection, revision/clock/presence behavior and retirement, alongside
+  the previous event-ledger cases. Generated conformance, the guarded model
+  and its early-publication mutant pass their expected checks. The guard model
+  bounds one candidate and its host DTO acknowledgement; it does not prove
+  arbitrary pool identities, all metadata values or host scheduling. The C++
+  caller protocol supplies that acknowledgement after actual DTO installation.
+- `observation-snapshot-sanitized.log` passes ASan/UBSan. Unsuppressed native
+  Memcheck in `observation-snapshot-valgrind.log` reports 0 errors and 0 blocks
+  remaining, with 12,314 allocations/frees. This does not replace the outstanding
+  whole-process memory gate or erase the independently reproduced libpython
+  baseline losses recorded above. Portal/bootstrap still have existing
+  exception boundaries; only the business driver is claimed exception-disabled.
+- Still open: remaining output, session-policy and host ownership, FF scheduling
+  of refresh/prepare/ACK/waiters, Phase 4 router/transport work, file path
+  canonicalization, Windows async notification, real-process performance/memory
+  attribution and final combined acceptance. No full suite, activation, push or
+  release was performed; Phase 4/5/6 remain open.

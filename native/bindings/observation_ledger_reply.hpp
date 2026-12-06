@@ -9,7 +9,8 @@ template <> struct py_backend::converter<pal_shell::ObservationReply> {
     // The Portal receiver pins this ABI route until conversion returns. No
     // authority may be stranded if its newly issued handle cannot reach Python.
     if(!result && value.publication) {
-      if(value.claim) (void)value.publication->release(value.value, value.generation);
+      if(value.compensation == pal_shell::ObservationReply::Compensation::claim) (void)value.publication->release(value.value, value.generation);
+      else if(value.compensation == pal_shell::ObservationReply::Compensation::capture) (void)value.publication->discard_capture(value.value);
       else (void)value.publication->retire(value.value);
     }
     return result;

@@ -10,6 +10,7 @@ import asyncio
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Callable
 import json
 
 from pal.llm.ir import LLMMessageIR, MessageRole, TextPartIR
@@ -33,8 +34,17 @@ def session_key(raw):
 class Snapshot:
     raw: dict
     revision: int
-    state: dict
+    _state: dict | None
     observed_at: str
+    _state_view: Callable[[dict], dict] | None = None
+
+    @property
+    def state(self):
+        if self._state is not None:
+            return self._state
+        if self._state_view is None:
+            raise RuntimeError('snapshot has no semantic display projection')
+        return self._state_view(self.raw)
 
 
 class ObservationOwner:
@@ -42,7 +52,7 @@ class ObservationOwner:
         self.owner = owner
         self.semantic_state, self.snapshot_is_older = select_metadata(resident=resident)
         from .observation_ledger import NativeObservationLedger
-        self.ledger = NativeObservationLedger() if resident else None
+        self.ledger = NativeObservationLedger(check_state=self.semantic_state, check_order=self.snapshot_is_older) if resident else None
         self.latest = {}
         self.pending = {}
         self.claims = {}  # Host claimant / payload associations; native claim tokens own admission.
@@ -62,12 +72,31 @@ class ObservationOwner:
         if not sid or sid not in self.owner.sessions:
             return
         previous = self.latest.get(sid)
-        if previous and self.snapshot_is_older(raw, previous.raw):
-            return
-        state = self.semantic_state(raw)
-        changed = previous is None or previous.state != state
-        self.latest[sid] = Snapshot(deepcopy(raw), (previous.revision if previous else 0) + int(changed),
-                                    state, datetime.now(timezone.utc).isoformat())
+        if self.ledger is not None:
+            candidate = self.ledger.capture(raw)
+            if candidate is None:
+                return
+            _, stamp, revision = candidate
+            published = False
+            try:
+                value = Snapshot(deepcopy(raw), revision, None, datetime.now(timezone.utc).isoformat(), self.semantic_state)
+                self.latest[sid] = value
+                self.ledger.publish_capture(stamp)
+                published = True
+            finally:
+                if not published:
+                    self.ledger.discard_capture(stamp)
+                    if previous is None:
+                        self.latest.pop(sid, None)
+                    else:
+                        self.latest[sid] = previous
+        else:
+            if previous and self.snapshot_is_older(raw, previous.raw):
+                return
+            state = self.semantic_state(raw)
+            changed = previous is None or previous.state != state
+            self.latest[sid] = Snapshot(deepcopy(raw), (previous.revision if previous else 0) + int(changed),
+                                        state, datetime.now(timezone.utc).isoformat())
         self.owner.sessions[sid]['latest_status'] = raw['status']
         if raw.get('observation_error'):
             self.owner.sessions[sid]['observation_error'] = raw['observation_error']
@@ -272,7 +301,8 @@ class ObservationOwner:
         sid = raw.get('session_id')
         snapshot = self.latest.get(sid)
         session = self.owner.sessions.get(sid)
-        if session is not None and snapshot and snapshot.state == self.semantic_state(raw):
+        if session is not None and snapshot and (self.ledger.matches_snapshot(raw) if self.ledger is not None
+                else snapshot.state == self.semantic_state(raw)):
             session['last_observation_call'] = call_id
             session['last_observation_turn'] = turn_id
             session['last_observation_revision'] = snapshot.revision
@@ -437,7 +467,8 @@ class ObservationOwner:
                         metadata={**event_metadata(event), 'delivery_failed': bool(error),
                                   'result_snapshots': [r.to_dict() for r in getattr(result, 'snapshot_refs', ())]}))
                     coverage['events'][identity] = {'message_id': identity, 'delivery_failed': bool(error)}
-                    event_matches_state = snapshot.state == self.semantic_state(event.result)
+                    event_matches_state = (self.ledger.matches_snapshot(event.result) if self.ledger is not None
+                        else snapshot.state == self.semantic_state(event.result))
                     if event_matches_state:
                         coverage['states'][key] = {'revision': snapshot.revision, 'message_id': identity,
                                                    'turn_id': continuation.turn_id}

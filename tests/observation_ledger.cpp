@@ -13,7 +13,72 @@ using Code = Ledger::Code;
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
 #error "Observation ledger fixture requires disabled exceptions"
 #endif
+static pal::shell::domain::ObservationSnapshotInput snapshot(std::string status = "running", std::uint64_t elapsed = 10, std::uint64_t remaining = 90) {
+  namespace d = pal::shell::domain;
+  d::ObservationSnapshotInput value;
+  value.fields[static_cast<std::size_t>(d::ObservationField::session)].value = std::uint64_t{7};
+  value.fields[static_cast<std::size_t>(d::ObservationField::status)].value = std::move(status);
+  value.fields[static_cast<std::size_t>(d::ObservationField::deadline)].value = std::int64_t{1};
+  value.elapsed = pal::shell::contract::Duration{elapsed};
+  value.remaining = pal::shell::contract::Duration{remaining};
+  return value;
+}
+static void snapshots() {
+  auto owner = std::make_unique<Ledger>();
+  auto first = owner->capture("7", snapshot());
+  CHECK(first.code == Code::ok && first.generation == 1);
+  CHECK(owner->matches_snapshot("7", snapshot()).code == Code::missing);
+  CHECK(owner->capture("7", snapshot()).code == Code::refused);
+  CHECK(owner->publish_capture(first.value).code == Code::ok);
+  CHECK(owner->matches_snapshot("7", snapshot()).code == Code::ok);
+  auto clock = owner->capture("7", snapshot("running", 11, 89));
+  CHECK(clock.code == Code::ok && clock.generation == 1);
+  CHECK(owner->publish_capture(clock.value).code == Code::ok);
+  auto bytes = snapshot("running", 11, 89);
+  bytes.order.bytes.stdout_bytes = pal::shell::contract::ByteCursor{4};
+  bytes.order.sequence = pal::shell::contract::EventSequence{1};
+  auto grown = owner->capture("7", bytes);
+  CHECK(grown.code == Code::ok && grown.generation == 1);
+  CHECK(owner->publish_capture(grown.value).code == Code::ok);
+  CHECK(owner->capture("7", snapshot()).code == Code::covered);
+  auto terminal = bytes;
+  terminal.fields[static_cast<std::size_t>(pal::shell::domain::ObservationField::status)].value = std::string("exited");
+  auto settled = owner->capture("7", terminal);
+  CHECK(settled.code == Code::ok && settled.generation == 2);
+  CHECK(owner->discard_capture(settled.value).code == Code::ok);
+  CHECK(owner->matches_snapshot("7", bytes).code == Code::ok);
+  auto accepted = owner->capture("7", terminal);
+  CHECK(accepted.code == Code::ok && accepted.generation == 2 && accepted.value != settled.value);
+  CHECK(owner->publish_capture(settled.value).code == Code::missing);
+  CHECK(owner->publish_capture(accepted.value).code == Code::ok);
+  CHECK(owner->capture("7", bytes).code == Code::covered);
+  auto explicit_null = terminal;
+  explicit_null.fields[static_cast<std::size_t>(pal::shell::domain::ObservationField::returncode)].value = nullptr;
+  auto presence = owner->capture("7", explicit_null);
+  CHECK(presence.code == Code::ok && presence.generation == 3);
+  CHECK(owner->publish_capture(presence.value).code == Code::ok);
+  CHECK(owner->matches_snapshot("7", terminal).code == Code::refused);
+  auto overflow = snapshot("running", std::numeric_limits<std::uint64_t>::max(), 1);
+  CHECK(owner->capture("other", std::move(overflow)).code == Code::invalid);
+  CHECK(owner->forget("7").code == Code::ok);
+  auto renewed = owner->capture("7", snapshot());
+  CHECK(renewed.code == Code::ok && renewed.generation == 1);
+  CHECK(owner->publish_capture(accepted.value).code == Code::missing);
+  CHECK(owner->discard_capture(renewed.value).code == Code::ok);
+  for(std::size_t i = 0; i < Ledger::capacity; ++i) {
+    auto prepared = owner->capture(std::to_string(i), snapshot());
+    CHECK(prepared.code == Code::ok && prepared.generation == 1);
+    CHECK(owner->publish_capture(prepared.value).code == Code::ok);
+  }
+  CHECK(owner->capture("full", snapshot()).code == Code::full);
+  CHECK(owner->forget("0").code == Code::ok);
+  auto recovered = owner->capture("recovered", snapshot());
+  CHECK(recovered.code == Code::ok);
+  CHECK(owner->close().code == Code::ok);
+  CHECK(owner->publish_capture(recovered.value).code == Code::closed);
+}
 int main() {
+  snapshots();
   auto ledger = std::make_unique<Ledger>();
   auto one = ledger->offer("7", "epoch:7", "one", 0, 1, 4, 0);
   CHECK(one.code == Code::ok);

@@ -100,6 +100,91 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.obs.latest[7].revision, before.revision)
         self.assertFalse(self.obs.pending)
 
+    async def test_native_revision_and_stale_guard_survive_cleared_dto_cache(self):
+        self.obs.record(self.raw())
+        self.obs.record(self.raw(observation_error='refresh unavailable'))
+        self.assertEqual(self.obs.latest[7].revision, 2)
+        self.obs.latest.clear()
+        with patch.object(self.obs, 'snapshot_is_older', side_effect=AssertionError('Python ordering authority used')):
+            self.obs.record(self.raw(observation_error='refresh unavailable', elapsed_ms=11, remaining_ms=89))
+            self.assertEqual(self.obs.latest[7].revision, 2)
+            terminal = self.raw(status='exited', returncode=0, event_sequence=2, stdout_total=4)
+            self.obs.record(terminal)
+            self.assertEqual(self.obs.latest[7].revision, 3)
+            self.obs.latest.clear()
+            self.obs.record(self.raw())
+            self.assertFalse(self.obs.latest)
+            self.obs.record(terminal)
+            self.assertEqual(self.obs.latest[7].revision, 3)
+
+    async def test_failed_snapshot_dto_publication_keeps_previous_native_revision(self):
+        self.obs.record(self.raw())
+        previous = self.obs.latest[7]
+        class RefusedSnapshot(dict):
+            failed = False
+            def __setitem__(self, key, value):
+                if not self.failed:
+                    self.failed = True
+                    raise MemoryError('injected snapshot DTO allocation failure')
+                super().__setitem__(key, value)
+        self.obs.latest = RefusedSnapshot(self.obs.latest)
+        changed = self.raw(observation_error='changed')
+        with self.assertRaisesRegex(MemoryError, 'snapshot DTO'):
+            self.obs.record(changed)
+        self.assertIs(self.obs.latest[7], previous)
+        self.assertTrue(self.obs.ledger.matches_snapshot(self.raw()))
+        self.assertFalse(self.obs.ledger.matches_snapshot(changed))
+        self.obs.record(changed)
+        self.assertEqual(self.obs.latest[7].revision, 2)
+
+    async def test_invalid_snapshot_diagnostics_preserve_current_native_facts(self):
+        before = self.raw()
+        self.obs.record(before)
+        previous = self.obs.latest[7]
+        for key, value, error in (('event_sequence', -1, OverflowError), ('stdout_total', None, TypeError),
+                ('status', None, TypeError)):
+            with self.assertRaises(error):
+                self.obs.record({**before, key: value})
+            self.assertIs(self.obs.latest[7], previous)
+            self.assertTrue(self.obs.ledger.matches_snapshot(before))
+        with self.assertRaises(OverflowError):
+            self.obs.record({**before, 'elapsed_ms': 2**64 - 1, 'remaining_ms': 1})
+        self.assertIs(self.obs.latest[7], previous)
+
+    async def test_snapshot_receipt_failure_discards_unpublished_native_candidate(self):
+        from pal_shell_native import observation_ledger
+        self.obs.record(self.raw())
+        changed = self.raw(observation_error='changed')
+        checked = observation_ledger._checked
+        failed = False
+        def reject(reply, **kwargs):
+            nonlocal failed
+            if not failed and type(reply) is tuple and reply[0] == 0:
+                failed = True
+                raise MemoryError('injected after native candidate receipt')
+            return checked(reply, **kwargs)
+        with patch.object(observation_ledger, '_checked', side_effect=reject):
+            with self.assertRaisesRegex(MemoryError, 'candidate receipt'):
+                self.obs.record(changed)
+        self.assertTrue(self.obs.ledger.matches_snapshot(self.raw()))
+        self.obs.record(changed)
+        self.assertEqual(self.obs.latest[7].revision, 2)
+
+    async def test_native_refresh_does_not_materialize_semantic_display_dicts(self):
+        calls = []
+        display = self.obs.semantic_state
+        def project(raw):
+            calls.append(raw)
+            return display(raw)
+        self.obs.semantic_state = project
+        for count in range(20):
+            self.obs.record(self.raw(elapsed_ms=10 + count, remaining_ms=90 - count))
+        self.assertFalse(calls)
+        snapshot = self.obs.latest[7]
+        self.assertEqual(snapshot.revision, 1)
+        self.assertEqual(snapshot.state, display(snapshot.raw))
+        self.assertEqual(len(calls), 1)
+
     async def test_fifty_clock_only_refreshes_are_silent_and_do_not_wake(self):
         self.obs.record(self.raw())
         self.project()

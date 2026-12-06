@@ -1,5 +1,17 @@
 BEGIN_CLASS(pal_shell, ObservationLedger)
     DECL_CONSTRUCTOR(bool)
+    BEGIN_MEMBER_CALLABLE_GROUP(capture)
+        DECL_MEMBER_FUNCTION(pal_shell::ObservationReply, std::string, pal_shell::ObservationInput)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(publish_capture)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(discard_capture)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(matches_snapshot)
+        DECL_MEMBER_FUNCTION(int, std::string, pal_shell::ObservationInput)
+    END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(offer)
         DECL_MEMBER_FUNCTION(pal_shell::ObservationReply, std::string, std::string, std::string, pal_shell::id_t, pal_shell::id_t, pal_shell::id_t, pal_shell::id_t)
     END_MEMBER_CALLABLE_GROUP

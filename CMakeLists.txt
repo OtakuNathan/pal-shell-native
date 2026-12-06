@@ -897,6 +897,9 @@ if(PAL_SHELL_NATIVE_DOMAIN)
     add_executable(shell_observation_delivery_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
     target_compile_definitions(shell_observation_delivery_emit PRIVATE SM_DEF="native/domain/observation_delivery.inc")
     target_link_libraries(shell_observation_delivery_emit PRIVATE pal-shell-domain)
+    add_executable(shell_observation_capture_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_observation_capture_emit PRIVATE SM_DEF="native/domain/observation_capture.inc")
+    target_link_libraries(shell_observation_capture_emit PRIVATE pal-shell-domain)
     add_executable(shell_remote_operation_audit tests/remote_operation_audit.cpp)
     target_link_libraries(shell_remote_operation_audit PRIVATE pal-shell-domain)
     add_test(NAME shell_remote_operation_audit COMMAND "${Python3_EXECUTABLE}"
@@ -1017,6 +1020,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       add_test(NAME shell_observation_delivery_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_observation_delivery_emit>" "${PAL_SHELL_TLA_JAR}" ShellObservationDelivery CurrentClaim)
+      add_test(NAME shell_observation_capture_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_observation_capture_emit>" "${PAL_SHELL_TLA_JAR}" ShellObservationCapture NativeRequiresDTO)
+      set_tests_properties(shell_observation_capture_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_session_result_gate_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_session_result_gate_emit>" "${PAL_SHELL_TLA_JAR}" ShellSessionResultGate OnlyJoinedFacts)

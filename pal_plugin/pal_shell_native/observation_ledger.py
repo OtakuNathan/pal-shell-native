@@ -2,11 +2,17 @@
 from .host_owners import load_host
 
 
+class NativeObservationError(RuntimeError):
+    def __init__(self, code):
+        super().__init__(f'native observation ledger refused: {code}')
+        self.code = code
+
+
 def _checked(reply, *, accepted=()):
-    code, value, generation = (reply, 0, 0) if type(reply) is int else reply
+    code = reply if type(reply) is int else reply[0]
     if code != 0 and code not in accepted:
-        raise RuntimeError(f'native observation ledger refused: {code}')
-    return code, value, generation
+        raise NativeObservationError(code)
+    return reply
 
 
 class CoverageView:
@@ -28,15 +34,48 @@ class CoverageView:
 
 
 class NativeObservationLedger:
-    def __init__(self):
+    def __init__(self, *, check_state, check_order):
         module = load_host()
-        if getattr(module, 'OBSERVATION_LEDGER_VERSION', 0) != 1:
+        if getattr(module, 'OBSERVATION_LEDGER_VERSION', 0) != 2:
             raise ImportError('matching native observation ledger required')
         self.native = module.ObservationLedger(True)
+        self.check_state, self.check_order = check_state, check_order
         # Opaque native IDs and owning host DTO associations; no coverage or
         # claim decision is retained in this map.
         self.handles = {}
         self.covered = CoverageView(self)
+
+    def capture(self, raw):
+        reply = None
+        handed_off = False
+        try:
+            reply = self.native.capture(str(raw['session_id']), raw)
+            _checked(reply, accepted=(3,))
+            handed_off = True
+            return reply if reply[0] == 0 else None
+        except (TypeError, NativeObservationError) as exc:
+            if isinstance(exc, NativeObservationError) and exc.code != 1:
+                raise
+            # Portal reports an argument conversion failure as TypeError. The
+            # existing native, read-only codecs preserve precise counter/clock
+            # diagnostics on this cold error path. Never retry or publish facts.
+            self.check_order(raw, raw)
+            self.check_state(raw)
+            raise
+        finally:
+            if not handed_off and reply is not None and reply[0] == 0:
+                code = self.native.discard_capture(reply[1])
+                if code not in (0, 2, 9):
+                    raise NativeObservationError(code)
+
+    def publish_capture(self, stamp):
+        _checked(self.native.publish_capture(stamp))
+
+    def discard_capture(self, stamp):
+        _checked(self.native.discard_capture(stamp), accepted=(2,9))
+
+    def matches_snapshot(self, raw):
+        return _checked(self.native.matches_snapshot(str(raw['session_id']), raw), accepted=(2,7)) == 0
 
     @staticmethod
     def identity(event):
@@ -49,38 +88,42 @@ class NativeObservationLedger:
 
     def offer(self, event, revision):
         raw, identity = event.result, self.identity(event)
-        code, handle, _ = _checked(self.native.offer(str(event.session_id), self.key(raw), identity,
-            raw.get('event_sequence', 0), revision, raw.get('stdout_total', 0), raw.get('stderr_total', 0)), accepted=(3,))
-        if code == 3:
-            return False
-        if identity not in self.handles:
-            try:
+        reply = self.native.offer(str(event.session_id), self.key(raw), identity,
+            raw.get('event_sequence', 0), revision, raw.get('stdout_total', 0), raw.get('stderr_total', 0))
+        try:
+            code, handle, _ = _checked(reply, accepted=(3,))
+            if code == 3:
+                return False
+            if identity not in self.handles:
                 self.handles[identity] = (handle, 0, event.session_id)
-            except BaseException:
-                self.native.retire(handle)
-                raise
-        return True
+            return True
+        except BaseException:
+            if reply[0] == 0 and reply[2]:
+                self.native.retire(reply[1])
+            raise
 
     def prepared(self, event):
         handle = self.handles.get(self.identity(event))
-        return handle is not None and _checked(self.native.prepared(handle[0]), accepted=(2, 7))[0] == 0
+        return handle is not None and _checked(self.native.prepared(handle[0]), accepted=(2, 7)) == 0
 
     def eligible(self, event, *, ready, claimed):
         handle = self.handles.get(self.identity(event))
-        return handle is not None and _checked(self.native.eligible(handle[0], ready, claimed), accepted=(2, 3, 7))[0] == 0
+        return handle is not None and _checked(self.native.eligible(handle[0], ready, claimed), accepted=(2, 3, 7)) == 0
 
     def claim(self, event):
         identity = self.identity(event)
         handle = self.handles.get(identity)
         if handle is None:
             return False
-        code, number, generation = _checked(self.native.claim(handle[0]), accepted=(2, 3, 7))
-        if code:
-            return False
+        reply = self.native.claim(handle[0])
         try:
+            code, number, generation = _checked(reply, accepted=(2, 3, 7))
+            if code:
+                return False
             self.handles[identity] = (number, generation, event.session_id)
         except BaseException:
-            self.native.release(number, generation)
+            if reply[0] == 0:
+                self.native.release(reply[1], reply[2])
             raise
         return True
 
@@ -106,7 +149,7 @@ class NativeObservationLedger:
     def retire(self, identity):
         handle = self.handles.get(identity)
         if handle is not None:
-            code, _, _ = _checked(self.native.retire(handle[0]), accepted=(2, 7))
+            code = _checked(self.native.retire(handle[0]), accepted=(2, 7))
             # Committed output remains retained until its actual native ACK.
             if code != 7:
                 self.handles.pop(identity, None)

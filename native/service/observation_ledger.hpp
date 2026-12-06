@@ -1,5 +1,6 @@
 #pragma once
 #include "native/domain/observation_delivery.hpp"
+#include "native/domain/observation_snapshot.hpp"
 #include <array>
 #include <algorithm>
 #include <memory>
@@ -35,8 +36,24 @@ private:
     Node(Id number, std::size_t scope, std::string key, domain::ObservationCapture facts) noexcept
         : id(number), coverage(scope), identity(std::move(key)), capture(facts), delivery(facts) {}
   };
+  struct Snapshot {
+    Id stamp, revision;
+    domain::ObservationProjection projection;
+    domain::ObservationOrder order;
+    domain::ObservationCapturePhase phase;
+    Snapshot(Id token, Id version, domain::ObservationProjection value, domain::ObservationOrder captured) noexcept
+        : stamp(token), revision(version), projection(std::move(value)), order(captured) {}
+    ~Snapshot() {
+      if(phase.state() == domain::ObservationCapturePhase::State::Prepared) (void)phase.dispatch<domain::ObservationCapturePhase::Event::Discard>();
+    }
+  };
+  struct SnapshotOwner {
+    std::string session;
+    std::unique_ptr<Snapshot> current, candidate;
+  };
   std::array<std::unique_ptr<Coverage>, capacity> coverage_{};
   std::array<std::unique_ptr<Node>, capacity> nodes_{};
+  std::array<std::unique_ptr<SnapshotOwner>, capacity> snapshots_{};
   Id next_ = 1;
   bool closed_ = false;
   Node* find(Id id) noexcept {
@@ -71,6 +88,75 @@ private:
 public:
   ObservationLedger() = default;
   ObservationLedger(ObservationLedger const&) = delete;
+  Reply capture(std::string session, domain::ObservationSnapshotInput input) noexcept {
+    if(closed_) return {Code::closed};
+    if(!valid(session)) return {Code::invalid};
+    auto projection = domain::observation_projection(input);
+    if(!projection) return {Code::invalid};
+    SnapshotOwner* owner = nullptr;
+    std::size_t empty = capacity;
+    for(std::size_t i = 0; i < capacity; ++i) {
+      if(!snapshots_[i]) {
+        empty = i;
+        continue;
+      }
+      if(snapshots_[i]->session == session) {
+        owner = snapshots_[i].get();
+        break;
+      }
+    }
+    Id revision = 1;
+    if(owner) {
+      if(owner->candidate) return {Code::refused};
+      if(owner->current) {
+        if(domain::snapshot_is_older(input.order, owner->current->order)) return {Code::covered};
+        const bool changed = owner->current->projection != *projection;
+        revision = owner->current->revision;
+        if(changed && revision == std::numeric_limits<Id>::max()) return {Code::exhausted};
+        revision += changed;
+      }
+    } else if(empty == capacity) return {Code::full};
+    if(!next_) return {Code::exhausted};
+    auto candidate = std::unique_ptr<Snapshot>(new(std::nothrow) Snapshot(next_, revision, std::move(*projection), input.order));
+    if(!candidate) return {Code::full};
+    if(!owner) {
+      auto created = std::unique_ptr<SnapshotOwner>(new(std::nothrow) SnapshotOwner{std::move(session), {}, {}});
+      if(!created) return {Code::full};
+      snapshots_[empty] = std::move(created);
+      owner = snapshots_[empty].get();
+    }
+    owner->candidate = std::move(candidate);
+    return {Code::ok, next_++, revision};
+  }
+  Reply publish_capture(Id stamp) noexcept {
+    if(closed_) return {Code::closed};
+    for(auto& owner : snapshots_)
+      if(owner && owner->candidate && owner->candidate->stamp == stamp) {
+        if(!owner->candidate->phase.dispatch<domain::ObservationCapturePhase::Event::Publish>()) return {Code::refused};
+        owner->current = std::move(owner->candidate);
+        return {};
+      }
+    return {Code::missing};
+  }
+  Reply discard_capture(Id stamp) noexcept {
+    if(closed_) return {Code::closed};
+    for(auto& owner : snapshots_)
+      if(owner && owner->candidate && owner->candidate->stamp == stamp) {
+        if(!owner->candidate->phase.dispatch<domain::ObservationCapturePhase::Event::Discard>()) return {Code::refused};
+        owner->candidate.reset();
+        if(!owner->current) owner.reset();
+        return {};
+      }
+    return {Code::missing};
+  }
+  Reply matches_snapshot(std::string const& session, domain::ObservationSnapshotInput input) const noexcept {
+    if(closed_) return {Code::closed};
+    auto projection = domain::observation_projection(input);
+    if(!projection) return {Code::invalid};
+    for(auto const& owner : snapshots_)
+      if(owner && owner->session == session && owner->current) return {owner->current->projection == *projection ? Code::ok : Code::refused};
+    return {Code::missing};
+  }
   Reply offer(std::string session, std::string key, std::string identity, Id event, Id revision, Id out, Id err) noexcept {
     if(closed_) return {Code::closed};
     if(!valid(identity) || !revision) return {Code::invalid};
@@ -213,12 +299,15 @@ public:
       if(node && coverage_[node->coverage]->session == session) node.reset();
     for(auto& scope : coverage_)
       if(scope && scope->session == session) scope.reset();
+    for(auto& owner : snapshots_)
+      if(owner && owner->session == session) owner.reset();
     return {};
   }
   Reply close() noexcept {
     closed_ = true;
     for(auto& node : nodes_) node.reset();
     for(auto& scope : coverage_) scope.reset();
+    for(auto& owner : snapshots_) owner.reset();
     return {};
   }
 };

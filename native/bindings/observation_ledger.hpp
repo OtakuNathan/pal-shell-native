@@ -5,10 +5,12 @@
 
 namespace portal::pal_shell {
 class ObservationLedger;
+using ObservationInput = ::pal::shell::domain::ObservationSnapshotInput;
 struct ObservationReply : ::pal::shell::service::ObservationLedger::Reply {
   using Core = ::pal::shell::service::ObservationLedger;
   ObservationLedger* publication = nullptr; // Mandatory Portal route, pinned by its receiver for this synchronous conversion only.
-  bool claim = false;
+  enum class Compensation { event, claim, capture };
+  Compensation compensation = Compensation::event;
   ObservationReply(Core::Reply value) : Core::Reply(value) {}
   ObservationReply(Core::Code code) : Core::Reply{code} {}
 };
@@ -32,6 +34,23 @@ public:
   // Python callback or loan escapes a turn; the GIL is not its owner authority.
   explicit ObservationLedger(bool) {}
   ObservationLedger(ObservationLedger const&) = delete;
+  ObservationReply capture(std::string session, ObservationInput input) {
+    auto result = write([&](Core& core) { return core.capture(std::move(session), std::move(input)); });
+    if(result.code == Core::Code::ok) {
+      result.publication = this;
+      result.compensation = ObservationReply::Compensation::capture;
+    }
+    return result;
+  }
+  int publish_capture(std::uint64_t stamp) {
+    return static_cast<int>(write([=](Core& core) { return core.publish_capture(stamp); }).code);
+  }
+  int discard_capture(std::uint64_t stamp) {
+    return static_cast<int>(write([=](Core& core) { return core.discard_capture(stamp); }).code);
+  }
+  int matches_snapshot(std::string session, ObservationInput input) const {
+    return static_cast<int>(read([&](Core const& core) { return core.matches_snapshot(session, std::move(input)); }).code);
+  }
   ObservationReply offer(std::string session, std::string key, std::string identity, std::uint64_t event, std::uint64_t revision, std::uint64_t out,
                          std::uint64_t err) {
     auto result = write([&](Core& core) { return core.offer(std::move(session), std::move(key), std::move(identity), event, revision, out, err); });
@@ -48,7 +67,7 @@ public:
     auto result = write([=](Core& core) { return core.claim(id); });
     if(result.code == Core::Code::ok) {
       result.publication = this;
-      result.claim = true;
+      result.compensation = ObservationReply::Compensation::claim;
     }
     return result;
   }
