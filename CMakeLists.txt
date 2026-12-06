@@ -431,12 +431,25 @@ if(PAL_SHELL_NATIVE_DOMAIN)
     add_executable(shell_file_registry_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
     target_compile_definitions(shell_file_registry_emit PRIVATE SM_DEF="file_registry_phase.inc")
     target_link_libraries(shell_file_registry_emit PRIVATE pal-shell-file-logical)
+    foreach(machine IN ITEMS gate ticket mount)
+      if(machine STREQUAL "gate")
+        set(file_scope_machine lifecycle_gate_phase.inc)
+      elseif(machine STREQUAL "ticket")
+        set(file_scope_machine lifecycle_ticket_phase.inc)
+      else()
+        set(file_scope_machine mount_phase.inc)
+      endif()
+      add_executable(shell_file_scope_${machine}_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+      target_compile_definitions(shell_file_scope_${machine}_emit PRIVATE SM_DEF="${file_scope_machine}")
+      target_link_libraries(shell_file_scope_${machine}_emit PRIVATE pal-shell-file-logical)
+    endforeach()
     add_test(NAME shell_native_file_authority COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_file_authority.py")
     set_tests_properties(shell_native_file_authority PROPERTIES ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:_pal_shell_runtime>:${CMAKE_CURRENT_SOURCE_DIR}/python" TIMEOUT 60)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       add_executable(shell_file_logical_lane_test tests/file_logical_lane.cpp)
       target_link_libraries(shell_file_logical_lane_test PRIVATE pal-shell-file-logical)
       target_link_options(shell_file_logical_lane_test PRIVATE -Wl,--wrap=_ZnamRKSt9nothrow_t
+        -Wl,--wrap=_Znwm -Wl,--wrap=_ZnwmRKSt9nothrow_t
         -Wl,--wrap=_ZnamSt11align_val_tRKSt9nothrow_t
         -Wl,--wrap=uv_thread_create -Wl,--wrap=uv_loop_init -Wl,--wrap=uv_loop_close -Wl,--wrap=uv_async_init)
       add_test(NAME shell_file_logical_lane COMMAND shell_file_logical_lane_test)
@@ -821,6 +834,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       add_test(NAME shell_shared_file_registry_models COMMAND "${Python3_EXECUTABLE}"
         "${SHELL_FILE_NATIVE}/tests/file_registry_models.py" "${PAL_SHELL_TLA_JAR}" "$<TARGET_FILE:shell_file_registry_emit>" "${SHELL_FILE_NATIVE}/spec")
       set_tests_properties(shell_shared_file_registry_models PROPERTIES TIMEOUT 150)
+      add_test(NAME shell_file_scope_models COMMAND "${Python3_EXECUTABLE}"
+        "${SHELL_FILE_NATIVE}/tests/file_scope_models.py" "${PAL_SHELL_TLA_JAR}" "${SHELL_FILE_NATIVE}/spec"
+        "$<TARGET_FILE:shell_file_scope_gate_emit>" "$<TARGET_FILE:shell_file_scope_ticket_emit>" "$<TARGET_FILE:shell_file_scope_mount_emit>")
+      set_tests_properties(shell_file_scope_models PROPERTIES TIMEOUT 360)
       add_test(NAME shell_file_logical_lane_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_file_logical_lane_emit>" "${PAL_SHELL_TLA_JAR}" ShellFileLogicalLane JoinedQuiescent)

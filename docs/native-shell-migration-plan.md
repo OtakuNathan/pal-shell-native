@@ -2086,3 +2086,52 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   compact format、diff 与 file-core source hashes 检查通过。没有
   生产激活、remote push 或跨平台发布，CI Pal pin 仍待配套 commit
   发布后更新。Phase 4/5/6 仍未完成，下一步收掉 registry 等待层。
+
+### File registry 等待层改为共享 FF / Portal callback scope
+
+- 配套 Pal `707817c4` 复用现有 FF lifecycle gate、generated ticket
+  relation 与 Lease owner cell，导出同一 `file_registry_scope.hpp` 和
+  Portal callback `.def` / binding。默认 Worker 要求
+  `FILE_REGISTRY_VERSION=2`；现代 FileRegistry 的 `lock` 为 None，
+  不创建或获取 Python RLock，原锁只留给显式 reference/oracle 路径。
+- grant 在真实 owner FF task 上启动 `via + awaitable`。等待期间
+  owner 继续处理命令；只有同步 ABI caller 等待其 bounded stamped
+  receipt。获准后临时恢复该调用线程的 GIL，运行原 synchronous
+  handler，返回/异常后再释放 exact scope。FF owner 从不调用 Python。
+  Python codec 的临时返回值只服务同步调用，不保存 waiter 或权限状态。
+- C++ caller pin 跨完整 callback 及 release 保留。release 使用独立
+  预留收据槽和提前构造的 FF task，不与等待 admission/普通 queries
+  竞争进展 credit。close 先用额外 publication pin 提交 owner stop，
+  拒绝仍排队的 scopes；已获准 caller 可继续完成 native 操作，直到
+  真实 callback 退出后才 physical join。递归 scope 和 scope 内
+  self-close 明确拒绝；Python 原异常类型/内容经 GIL handoff 保留。
+- checked profile 实际抓到 State 与内嵌首成员同址造成的双 lineage；
+  已把 child registry 放入独立稳定存储。真实 allocation injection
+  还抓到失败 notice 先唤醒 caller、后隔离 owner 的顺序问题；现在
+  poison 先于失败 receipt 发布，待原 actor loan 归还后才排空余下
+  waiters。permit/notice allocation 在接纳前失败不执行 callback；
+  部分 node 接纳不确定则隔离，不冒充成功 grant 或 Python fallback。
+- 同源 emitter 对拍 gate/ticket/mount 的3份 generated relations；
+  6个 safe TLC cases 覆盖原 gate/ticket safety 与新 caller pin、独立
+  release credit、physical join、error-after-poison。移除 full-call
+  pin 或 poison-before-receipt 各有独立 mutant counterexample。
+  有限模型不证明任意 Python callback 或底层文件系统正确。
+- 真实 standalone fixture 覆盖 capacity-one 内继续 native query、
+  caller thread identity、callback 异常、递归/self-close、一个 active
+  加一个确定排队的 scope 与 close 竞态，并注入 permit/notice/node
+  allocation 故障。默认完整 CTest107/107，Worker227 passed / 2
+  skipped，Host277 passed / 1 skipped（161.55s，包括双 DSO import
+  order 与实际 packaged native host round）。Pal checked 实际模块
+  和 file/logical207项、exception-disabled gate driver、strict
+  mypy103文件、architecture/typing ownership129项通过。
+- checked scoped-call/Portal2项与 ASan/UBSan fixture 通过；最终
+  checked Valgrind0 errors，definite/indirect/possible lost 均0，
+  200 bytes / 2 blocks Lease process registry reachable，无 suppression。
+  工作区独立 component 的 actual version/profile 与 file suites14项
+  通过，显式 oracle file suite6项通过。Source hashes、compact format
+  和 diff 检查通过；Pal 同期无关 history/model 工作未纳入本批提交。
+- 仍保留原文件算法、线程池兼容适配与 file CAS/OS stripes；应用层
+  其他 Python Future/手写 FFI、Host file boundary 等仍需清理，整个
+  linked service 也尚非 exception-disabled。未生产激活、remote push
+  或跨平台发布，CI Pal ref 等配套 commit 发布后更新。Phase 4/5/6
+  仍未完成；下一步继续收 File I/O 和其余 Worker/Host ownership。

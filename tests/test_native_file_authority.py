@@ -149,6 +149,19 @@ class NativeFileAuthorityTests(unittest.TestCase):
                 WorkerFiles(worker)
         self.assertEqual(refused.exception.code, 'native_incompatible')
 
+    def test_scope_callback_stays_on_caller_thread_and_preserves_exception(self):
+        identity = threading.get_ident()
+        def body():
+            self.assertEqual(threading.get_ident(), identity)
+            self.assertEqual(self.owner.file_registry_scope(lambda: self.fail('recursive body')), (1, None))
+            self.assertEqual(self.owner.close(), 1)
+        self.assertEqual(self.owner.file_registry_scope(body), (0, True))
+        def raising():
+            raise ValueError('original scoped callback error')
+        with self.assertRaisesRegex(ValueError, 'original scoped callback error'):
+            self.owner.file_registry_scope(raising)
+        self.assertEqual(self.owner.file_registry_scope(lambda: None), (0, True))
+
     def test_registry_close_joins_real_file_handler_before_retiring_authority(self):
         registry = FileRegistry(native_registry=NativeFileRegistry(self.owner, capacity=32))
         self.addCleanup(registry.close)

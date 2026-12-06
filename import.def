@@ -1,3 +1,6 @@
 BEGIN_CALLABLE_GROUP(notify)
     DECL_CALLABLE(void, pal_shell::Event)
 END_CALLABLE_GROUP
+#ifdef PAL_SHELL_FILE_LOGICAL
+#include "live/execution_file_scope_import.def"
+#endif

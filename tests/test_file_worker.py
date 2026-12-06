@@ -81,6 +81,7 @@ class FileWorkerTests(unittest.IsolatedAsyncioTestCase):
         if self.worker.runtime.owner_version() == 1:
             from pal_shell_worker._file_core.native_file_registry import NativeFileRegistry
             self.assertIsInstance(self.worker.files.registry._native_registry, NativeFileRegistry)
+            self.assertIsNone(self.worker.files.registry.lock)
             self.assertFalse(self.worker.files.registry.scopes)
         oid, result = await self.execute('read', {'file_path': str(path), 'limit': 1}, 'read')
         args = {'file_path': str(path), 'edits': [{'old_string': 'hello', 'new_string': 'greetings'}]}

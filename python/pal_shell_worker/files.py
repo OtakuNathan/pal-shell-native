@@ -22,7 +22,7 @@ class WorkerFiles:
         self.worker = worker
         self.transfers = native.FileTransfers(worker.config.retained_limit)
         self.logical_owner = None
-        if getattr(native, 'FILE_LOGICAL_VERSION', 0) == 1 and getattr(native, 'FILE_REGISTRY_VERSION', 0) == 1:
+        if getattr(native, 'FILE_LOGICAL_VERSION', 0) == 1 and getattr(native, 'FILE_REGISTRY_VERSION', 0) == 2:
             owner = native.FileAuthority(32)
             try:
                 self.registry = FileRegistry(native_registry=NativeFileRegistry(owner,
@@ -38,9 +38,9 @@ class WorkerFiles:
             raise RemoteError('native_incompatible', 'Worker requires matching native shared file authority')
 
     async def close(self):
-        # The registry lock is existing compatibility debt, but is also the
-        # physical join of an already-dispatched Python file operation. A
-        # cancelled asyncio Task does not prove that its worker returned.
+        # The native scope waits for the actual compatibility handler to
+        # return. The explicit oracle uses its reference lock. A cancelled
+        # asyncio Task does not prove that its worker returned.
         try:
             try:
                 await asyncio.to_thread(self.registry.close)

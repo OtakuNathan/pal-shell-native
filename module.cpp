@@ -204,6 +204,11 @@ private:
 #ifdef PAL_SHELL_FILE_LOGICAL
 #include "live/execution_logical_converters.hpp"
 #include "live/execution_file_registry_converters.hpp"
+namespace portal::pal_shell {
+#define PAL_FILE_SCOPE_CLASS FileAuthority
+#include "live/execution_file_scope_binding.inc"
+#undef PAL_FILE_SCOPE_CLASS
+}
 #endif
 
 namespace portal {
@@ -344,7 +349,7 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     Py_DECREF(result);
     return nullptr;
   }
-  if(PyModule_AddIntConstant(result, "FILE_REGISTRY_VERSION", file_logical_version) < 0) {
+  if(PyModule_AddIntConstant(result, "FILE_REGISTRY_VERSION", file_logical_version * 2) < 0) {
     Py_DECREF(result);
     return nullptr;
   }

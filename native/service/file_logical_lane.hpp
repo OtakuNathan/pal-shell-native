@@ -1,6 +1,7 @@
 #pragma once
 #include "logical_state.hpp"
 #include "file_registry.hpp"
+#include "file_registry_scope.hpp"
 #include "detail/blocking_replies.hpp"
 #include "native/io/owner_thread.hpp"
 #include "native/domain/file_logical_lane.hpp"
@@ -33,10 +34,12 @@ public:
 
 private:
   ReplyPool replies_;
+  const unsigned capacity_;
   uv_loop_t loop_{};
   std::optional<Executor> executor_;
   std::optional<Cell> stores_;
   std::optional<::pal::native_v1::execution::OwnerCell<file_registry::Registry>> registry_;
+  std::optional<::pal::native_v1::execution::file_scope::Boundary> file_scope_;
   io::OwnerThread thread_;
   uv_thread_t owner_thread_{};
   std::latch ready_{1}, joined_{1};
@@ -71,9 +74,11 @@ private:
         failure_ = {InitStage::authority, 0};
         stores_.emplace();
         registry_.emplace();
+        file_scope_.emplace(capacity_);
       }
     } catch(const std::bad_alloc&) { failure_ = {executor_ ? InitStage::authority : InitStage::executor, 0}; }
-    if(!stores_ || !registry_) {
+    if(!stores_ || !registry_ || !file_scope_ || !*file_scope_) {
+      file_scope_.reset();
       registry_.reset();
       stores_.reset();
       if(executor_) executor_->close();
@@ -89,6 +94,7 @@ private:
     running_.store(true, std::memory_order_release);
     ready_.count_down();
     uv_run(&loop_, UV_RUN_DEFAULT);
+    file_scope_.reset();
     registry_.reset();
     stores_.reset();
     executor_.reset();
@@ -120,7 +126,7 @@ private:
   }
 
 public:
-  explicit FileLogicalLane(unsigned capacity = 32) noexcept : replies_(capacity && capacity <= 32 ? capacity : 0) {
+  explicit FileLogicalLane(unsigned capacity = 32) noexcept : replies_(capacity && capacity <= 32 ? capacity : 0), capacity_(capacity) {
     if(!capacity || capacity > 32) {
       init_ = Code::invalid;
       failure_ = {InitStage::capacity, 0};
@@ -141,8 +147,30 @@ public:
   }
   Code status() const noexcept { return init_ == Code::ok ? health_.load(std::memory_order_acquire) : init_; }
   InitFailure init_failure() const noexcept { return failure_; }
+  file_logical::Receipt<::pal::native_v1::execution::GateSnapshot> file_scope_snapshot() noexcept {
+    return call<file_logical::Receipt<::pal::native_v1::execution::GateSnapshot>>(
+        [this](file_logical::StorePool&) { return file_logical::Receipt<::pal::native_v1::execution::GateSnapshot>{Code::ok, file_scope_->snapshot()}; });
+  }
   file_logical::Receipt<file_logical::StoreNumber> logical_create() noexcept {
     return call<file_logical::Receipt<file_logical::StoreNumber>>([](file_logical::StorePool& pool) { return pool.create(); });
+  }
+  template <class F> Code with_registry_scope(F function) {
+    if(init_ != Code::ok) return init_;
+    if(on_owner()) return Code::invalid;
+    if(!callers_.try_acquire()) return Code::closed;
+    struct Pin {
+      FileLogicalLane* owner;
+      ~Pin() { owner->finish_call(); }
+    } pin{this};
+    auto access = file_scope_->acquire(&*executor_, {this, [](void* value) noexcept { return static_cast<FileLogicalLane*>(value)->callers_.closing(); },
+                                                     [](void* value) noexcept {
+                                                       auto* owner = static_cast<FileLogicalLane*>(value);
+                                                       if(owner->phase_.state() == Phase::State::Open) require(owner->phase_.fault());
+                                                       owner->health_.store(Code::indeterminate, std::memory_order_release);
+                                                     }});
+    if(access.code != Code::ok) return access.code;
+    function();
+    return Code::ok;
   }
   template <class R, class F> R file_registry_call(F function) noexcept {
     return call<R>([this, function = std::move(function)](file_logical::StorePool& pool) mutable {
@@ -161,11 +189,15 @@ public:
   template <class R, class F> R call(F function) noexcept {
     if(init_ != Code::ok) return {init_};
     if(on_owner()) return {Code::invalid};
-    if(!callers_.try_acquire()) return {Code::closed};
+    const bool pinned = !(file_scope_ && file_scope_->inside());
+    if(pinned && !callers_.try_acquire()) return {Code::closed};
     struct Scope {
       FileLogicalLane* owner;
-      ~Scope() { owner->finish_call(); }
-    } scope{this};
+      bool pinned;
+      ~Scope() {
+        if(pinned) owner->finish_call();
+      }
+    } scope{this, pinned};
     auto ticket = replies_.try_reserve();
     if(!ticket) return {Code::full};
     try {
@@ -198,15 +230,21 @@ public:
     return replies_.template take<R>(*ticket);
   }
   Code close() noexcept {
-    if(on_owner()) return Code::invalid;
+    if(on_owner() || (file_scope_ && file_scope_->inside())) return Code::invalid;
     if(joining_.exchange(true)) {
       joined_.wait();
       return close_;
     }
     if(thread_.joinable()) {
       if(init_ == Code::ok) {
+        require(callers_.try_acquire());
         require(callers_.request_close(true));
-        schedule_close();
+        Executor::task_t stop([this]() noexcept {
+          file_scope_->stop();
+          callers_.release();
+          schedule_close();
+        });
+        require(executor_->try_dispatch_batch(&stop, 1) == 1);
       }
       thread_.join();
       if(init_ == Code::ok) require(callers_.drained());
