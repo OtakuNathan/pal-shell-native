@@ -220,11 +220,17 @@ class FileWorkerTests(unittest.IsolatedAsyncioTestCase):
             if stat.S_ISDIR(os.fstat(fd).st_mode):
                 raise OSError('directory durability failed')
             return fsync(fd)
-        with patch('pal_shell_worker._file_core.file_state.os.fsync', side_effect=fail_directory_sync):
-            _, result = await self.execute('edit', {'file_path': str(path), 'edits': [
-                {'old_string': 'first', 'new_string': 'changed'},
-                {'old_string': 'missing', 'new_string': 'unused'},
-            ]})
+        from pal_shell_worker._file_core import file_state
+        token = file_state.file_commit_port.set(lambda target, **values:
+            file_state._atomic_compare_and_swap_locked(target, **values, create_parents=False))
+        try:
+            with patch('pal_shell_worker._file_core.file_state.os.fsync', side_effect=fail_directory_sync):
+                _, result = await self.execute('edit', {'file_path': str(path), 'edits': [
+                    {'old_string': 'first', 'new_string': 'changed'},
+                    {'old_string': 'missing', 'new_string': 'unused'},
+                ]})
+        finally:
+            file_state.file_commit_port.reset(token)
         self.assertEqual(path.read_text(), 'changed\nsecond\n')
         self.assertEqual(result['effect_receipt']['outcome'], 'applied')
         self.assertIn('directory durability failed', result['llm_text'])

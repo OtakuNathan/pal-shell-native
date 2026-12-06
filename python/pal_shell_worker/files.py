@@ -22,7 +22,8 @@ class WorkerFiles:
         self.worker = worker
         self.transfers = native.FileTransfers(worker.config.retained_limit)
         self.logical_owner = None
-        if getattr(native, 'FILE_LOGICAL_VERSION', 0) == 1 and getattr(native, 'FILE_REGISTRY_VERSION', 0) == 2:
+        if (getattr(native, 'FILE_LOGICAL_VERSION', 0) == 1 and getattr(native, 'FILE_REGISTRY_VERSION', 0) == 2
+                and getattr(native, 'FILE_COMMIT_VERSION', 0) == 1):
             owner = native.FileAuthority(32)
             try:
                 self.registry = FileRegistry(native_registry=NativeFileRegistry(owner,

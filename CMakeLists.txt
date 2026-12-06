@@ -213,7 +213,9 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME shell_build_profile COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_build_profile.py" "${_shell_owner_version}")
-  set_tests_properties(shell_build_profile PROPERTIES ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:_pal_shell_runtime>" TIMEOUT 30)
+  set_tests_properties(shell_build_profile PROPERTIES ENVIRONMENT
+    "PYTHONPATH=$<TARGET_FILE_DIR:_pal_shell_runtime>"
+    ENVIRONMENT_MODIFICATION "PYTHONPATH=path_list_append:${CMAKE_CURRENT_SOURCE_DIR}/python" TIMEOUT 30)
   if(PAL_SHELL_NATIVE_DOMAIN)
     add_test(NAME shell_build_configuration COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/build_profiles.py"
@@ -428,6 +430,17 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       target_compile_definitions(shell_shared_file_registry_test PRIVATE PAL_NATIVE_REQUIRE_NO_EXCEPTIONS=1)
     endif()
     add_test(NAME shell_shared_file_registry COMMAND shell_shared_file_registry_test)
+    add_executable(shell_shared_file_commit_test "${SHELL_FILE_NATIVE}/tests/file_commit_driver.cpp")
+    target_link_libraries(shell_shared_file_commit_test PRIVATE pal-shell-file-logical)
+    if(NOT MSVC)
+      target_compile_options(shell_shared_file_commit_test PRIVATE -fno-exceptions)
+      target_compile_definitions(shell_shared_file_commit_test PRIVATE PAL_NATIVE_REQUIRE_NO_EXCEPTIONS=1)
+    endif()
+    add_test(NAME shell_shared_file_commit COMMAND shell_shared_file_commit_test)
+    set_tests_properties(shell_shared_file_commit PROPERTIES TIMEOUT 30)
+    add_executable(shell_file_commit_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_file_commit_emit PRIVATE SM_DEF="file_commit_phase.inc")
+    target_link_libraries(shell_file_commit_emit PRIVATE pal-shell-file-logical)
     add_executable(shell_file_registry_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
     target_compile_definitions(shell_file_registry_emit PRIVATE SM_DEF="file_registry_phase.inc")
     target_link_libraries(shell_file_registry_emit PRIVATE pal-shell-file-logical)
@@ -446,6 +459,12 @@ if(PAL_SHELL_NATIVE_DOMAIN)
     add_test(NAME shell_native_file_authority COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_file_authority.py")
     set_tests_properties(shell_native_file_authority PROPERTIES ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:_pal_shell_runtime>:${CMAKE_CURRENT_SOURCE_DIR}/python" TIMEOUT 60)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_executable(shell_file_commit_test tests/file_commit.cpp)
+      target_link_libraries(shell_file_commit_test PRIVATE pal-shell-file-logical)
+      target_link_options(shell_file_commit_test PRIVATE -Wl,--wrap=uv_queue_work -Wl,--wrap=uv_fs_fsync
+        -Wl,--wrap=uv_fs_close -Wl,--wrap=uv_fs_write -Wl,--wrap=_Znwm)
+      add_test(NAME shell_file_commit COMMAND shell_file_commit_test)
+      set_tests_properties(shell_file_commit PROPERTIES TIMEOUT 30)
       add_executable(shell_file_logical_lane_test tests/file_logical_lane.cpp)
       target_link_libraries(shell_file_logical_lane_test PRIVATE pal-shell-file-logical)
       target_link_options(shell_file_logical_lane_test PRIVATE -Wl,--wrap=_ZnamRKSt9nothrow_t
@@ -838,6 +857,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
         "${SHELL_FILE_NATIVE}/tests/file_scope_models.py" "${PAL_SHELL_TLA_JAR}" "${SHELL_FILE_NATIVE}/spec"
         "$<TARGET_FILE:shell_file_scope_gate_emit>" "$<TARGET_FILE:shell_file_scope_ticket_emit>" "$<TARGET_FILE:shell_file_scope_mount_emit>")
       set_tests_properties(shell_file_scope_models PROPERTIES TIMEOUT 360)
+      add_test(NAME shell_file_commit_models COMMAND "${Python3_EXECUTABLE}"
+        "${SHELL_FILE_NATIVE}/tests/file_commit_models.py" "${PAL_SHELL_TLA_JAR}" "${SHELL_FILE_NATIVE}/spec"
+        "$<TARGET_FILE:shell_file_commit_emit>")
+      set_tests_properties(shell_file_commit_models PROPERTIES TIMEOUT 180)
       add_test(NAME shell_file_logical_lane_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_file_logical_lane_emit>" "${PAL_SHELL_TLA_JAR}" ShellFileLogicalLane JoinedQuiescent)

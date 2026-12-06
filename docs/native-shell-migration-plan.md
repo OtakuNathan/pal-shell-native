@@ -1,6 +1,6 @@
 # Shell Native 第二阶段：Native 微内核迁移计划
 
-状态：独立 development worktree 已完成多批 Engine、Worker journal/output、Host route/gate、Slot admission、native RPC lifetime、共享原生 file grant 和 registry 状态迁移，最新证据见文末施工记录。Phase 4/5 仍有 Python ownership，Phase 6 的 registry 等待和文件 I/O 尚未收口；完整 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，当时与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
+状态：独立 development worktree 已完成多批 Engine、Worker journal/output、Host route/gate、Slot admission、native RPC lifetime、共享原生 file grant、registry scope 和 CAS 提交迁移，最新证据见文末施工记录。Phase 4/5 仍有 Python ownership，Phase 6 的剩余文件 I/O、算法和 Host 边界尚未收口；完整 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，当时与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
 
 当前默认构建已启用 generated Engine owner/clock、Lease 和 FF 本地输入/输出；旧 Engine 只作为显式 `PAL_SHELL_LEGACY_ORACLE=ON` oracle。默认构建切换不代表剩余 Python 协调和 Phase 4/5/6 已验收。
 
@@ -2135,3 +2135,47 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   linked service 也尚非 exception-disabled。未生产激活、remote push
   或跨平台发布，CI Pal ref 等配套 commit 发布后更新。Phase 4/5/6
   仍未完成；下一步继续收 File I/O 和其余 Worker/Host ownership。
+
+### File CAS 提交改为共享 FF / libuv awaitable
+
+- 配套 Pal `56fefc29` 为唯一源码，导出原生 byte CAS、Portal codecs、
+  FF via/awaitable、Jacquard DSL、模型和纯 backend driver。默认 Worker
+  要求 `FILE_COMMIT_VERSION=1`，实际安装 profile 运行原生 CAS 并验证
+  BOM/CRLF；能力缺失明确拒绝，不回退到 Python 文件实现。
+- 现有同步文件 handler 在 native scope 内选择 ContextVar commit port；
+  受保护 host helper port 始终优先。原生请求拥有路径/内容 bytes，
+  job 持有稳定 State 及其唯一 Lease writer。libuv backend 执行阻塞
+  OS lock 和文件 I/O，FF owner 可继续处理其他命令；真实 after-work
+  callback 才归还 job、发布 receipt，scope full-call pin 保留到消费
+  完毕。没有加入应用层 mutex/CV/Future，libuv 内部机制单独计入依赖。
+- 原生提交保留 exact UTF-8/BOM/CRLF、旧内容比较、已有 mode、临时文件
+  fsync、rename 和 POSIX directory fsync。成功 rename 后立即保存
+  applied，目录 fsync 后立即保存 directory_synced；后续关闭或清理
+  失败不会丢掉这些事实。目录故障维持原 APPLIED / DO_NOT_RETRY，
+  其他已生效清理错误使用 `FILE_COMMIT_CLEANUP_FAILED`。Python 的
+  256 RLock stripes 延迟到显式 reference 路径才创建；现代路径不导入它。
+- 纯 backend 以真实 `-fno-exceptions` 构建，覆盖 UTF-8 跨块校验、非法
+  UTF-8、BOM/newline、mode、缺失父目录、EEXIST/ENOTDIR、临时清理、
+  POSIX 非 UTF-8 文件名，以及两个进程同 preimage 仅一个提交成功。
+  这依赖协作进程使用同一 advisory lock，不保证任意非协作写入。
+- 实际 FF fixture 注入 job allocation、queue rejection、临时 write、
+  directory fsync/close 故障，并扣住物理 after-work callback：文件
+  已写入时 caller/close 仍等待，FF owner 仍回答查询。该分配测试
+  针对 job State，不冒称覆盖 FF pooled allocation。生成关系对拍、
+  guarded TLC 和去除 physical completion guard 的 mutant 均符合预期；
+  有限模型不证明底层文件系统或任意 crash recovery。
+- 默认 CTest110项、Worker227 passed / 2 skipped、Host277 passed /
+  1 skipped（161.56s，含双 DSO import order 和实际 packaged host round）
+  通过。新增 install profile 的 Python 搜索路径问题已修正并复验；
+  最后父目录错误兼容修正后又运行 native/Worker/Host file 专项。
+  Pal checked 模块 file/logical/新 codec175项、strict mypy104文件、
+  architecture/typing ownership129项通过。checked fixture、ASan/UBSan
+  两项通过；最终 Valgrind0 errors，definite/indirect/possible lost
+  均0，200 bytes / 2 blocks Lease process registry reachable，无 suppression。
+  独立 native component profile 和14项 file suites、显式 oracle6项通过。
+- 剩余 read/edit/write 算法、Python thread-pool adapter、Host protected
+  file 边界、其余 Future/手写 FFI ownership 仍需清理。STL 分配仍有
+  局部 legacy exception 边界，纯 backend driver 的编译不能证明整个
+  linked service exception-free；Windows locking/durability 未由这些
+  POSIX 测试验收。未生产激活、remote push 或跨平台发布，CI Pal ref
+  等配套 commit 发布后更新；Phase 4/5/6 仍未结束。

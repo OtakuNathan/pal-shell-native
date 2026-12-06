@@ -2,6 +2,7 @@
 #include "logical_state.hpp"
 #include "file_registry.hpp"
 #include "file_registry_scope.hpp"
+#include "file_commit_awaitable.hpp"
 #include "detail/blocking_replies.hpp"
 #include "native/io/owner_thread.hpp"
 #include "native/domain/file_logical_lane.hpp"
@@ -176,6 +177,32 @@ public:
     return call<R>([this, function = std::move(function)](file_logical::StorePool& pool) mutable {
       return registry_->write([&pool, function = std::move(function)](file_registry::Registry& value) mutable { return function(value, pool); });
     });
+  }
+  file_logical::Receipt<::pal::native_v1::execution::file_commit::Result>
+  file_registry_commit(::pal::native_v1::execution::file_commit::Request request) noexcept {
+    namespace commit = ::pal::native_v1::execution::file_commit;
+    using R = file_logical::Receipt<commit::Result>;
+    if(!file_scope_ || !file_scope_->inside()) return {Code::invalid};
+    auto receipt = replies_.try_reserve();
+    if(!receipt) return {Code::full};
+    try {
+      Executor::task_t task([this, ticket = *receipt, request = std::move(request)]() mutable noexcept {
+        if(phase_.state() == Phase::State::Quarantined) {
+          replies_.complete(ticket, R{Code::indeterminate});
+          return;
+        }
+        auto sink = [this, ticket](R result) noexcept { replies_.complete(ticket, std::move(result)); };
+        commit::start(&loop_, std::move(request), commit::Receiver<decltype(sink)>{std::move(sink)});
+      });
+      if(executor_->try_dispatch_batch(&task, 1) != 1) {
+        replies_.refuse(*receipt);
+        return {Code::full};
+      }
+    } catch(...) {
+      replies_.refuse(*receipt);
+      return {Code::allocation_failed};
+    }
+    return replies_.template take<R>(*receipt);
   }
   file_logical::Status logical_retire(file_logical::StoreNumber id) noexcept {
     return call<file_logical::Status>([id](file_logical::StorePool& pool) { return pool.retire(id); });

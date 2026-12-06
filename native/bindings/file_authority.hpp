@@ -6,6 +6,7 @@
 namespace portal::pal_shell {
 namespace logical = ::pal::native_v1::execution::logical;
 namespace file_registry = ::pal::native_v1::execution::file_registry;
+namespace file_commit = ::pal::native_v1::execution::file_commit;
 struct FileLogicalWithoutGil {
   PyThreadState* state = PyEval_SaveThread();
   FileLogicalWithoutGil() = default;
