@@ -388,6 +388,10 @@ public:
     return 0;
   }
   int status() const noexcept { return error_; }
+protected:
+  uv_loop_t* owner_loop() noexcept { return initialized_ && same_thread() ? &loop_ : nullptr; }
+  bool owner_thread() const noexcept { return same_thread(); }
+public:
   Reply start(std::string key, std::string identity, bool terminal, unsigned maximum = 5, std::string scope = {}) {
     return begin(std::move(key), std::move(identity), terminal, maximum, false, false, std::move(scope));
   }

@@ -1,6 +1,7 @@
 #include "native/bindings/observation_ledger_reply.hpp"
 #include "native/bindings/host_recovery.hpp"
 #include "native/bindings/lifecycle_reply.hpp"
+#include "native/bindings/output_cache.hpp"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +26,37 @@ extern "C" PyObject* __wrap_Py_BuildValue(char const* format, ...) {
   } while(false)
 int main() {
   Py_Initialize();
+  {
+    auto directory = std::filesystem::temp_directory_path() / ("shell-cache-publication-" + std::to_string(uv_hrtime()));
+    CHECK(std::filesystem::create_directory(directory));
+    auto owner = std::make_unique<portal::pal_shell::OutputCache>(directory.string());
+    portal::py_backend::export_context_t context;
+    auto reply = owner->cache_begin(1, "epoch", "output", 0, 0, false);
+    CHECK(reply.code == 0);
+    fail_reply = true;
+    CHECK(portal::py_backend::converter<portal::pal_shell::CacheStatus>::to(context, reply) == nullptr && PyErr_ExceptionMatches(PyExc_MemoryError));
+    PyErr_Clear();
+    auto deadline = uv_hrtime() + 5000000000ULL;
+    while(owner->io_pending() && uv_hrtime() < deadline) {
+      CHECK(owner->drive() == 0);
+      uv_sleep(1);
+    }
+    CHECK(owner->io_pending() == 0 && owner->cache_inspect(reply.ticket).code == 2);
+    auto replacement = owner->cache_begin(1, "epoch", "output", 0, 0, false);
+    CHECK(replacement.code == 0 && replacement.ticket != reply.ticket);
+    while(owner->cache_inspect(replacement.ticket).stage != 3 && uv_hrtime() < deadline) {
+      CHECK(owner->drive() == 0);
+      uv_sleep(1);
+    }
+    CHECK(owner->cache_inspect(replacement.ticket).stage == 3);
+    auto owned = owner->cache_result(replacement.ticket);
+    auto* value = portal::py_backend::converter<portal::pal_shell::CacheValue>::to(context, owned);
+    CHECK(value && PyTuple_CheckExact(value) && PyTuple_GET_SIZE(value) == 6);
+    Py_DECREF(value);
+    CHECK(owner->cache_retire(replacement.ticket) == 0);
+    owner.reset(); // Cold destruction joins native file cleanup before releasing the ABI route.
+    CHECK(std::filesystem::is_empty(directory) && std::filesystem::remove(directory));
+  }
   {
     portal::pal_shell::LifecycleReply reply(true);
     auto* value = PyLong_FromLong(1000);

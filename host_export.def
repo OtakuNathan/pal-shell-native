@@ -67,6 +67,108 @@ BEGIN_CLASS(pal_shell, HostRecovery)
         DECL_MEMBER_FUNCTION(int)
     END_MEMBER_CALLABLE_GROUP
 END_CLASS
+BEGIN_CLASS(pal_shell, OutputCache)
+    DECL_CONSTRUCTOR(std::string)
+    BEGIN_MEMBER_CALLABLE_GROUP(status)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(start)
+        DECL_MEMBER_FUNCTION(pal_shell::RecoveryReply, std::string, std::string, bool, unsigned, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(park)
+        DECL_MEMBER_FUNCTION(pal_shell::RecoveryReply, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(signal)
+        DECL_MEMBER_FUNCTION(int, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cancel_scope)
+        DECL_MEMBER_FUNCTION(int, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(active)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(inspect)
+        DECL_MEMBER_FUNCTION(pal_shell::RecoveryReply, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(accept)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(abandon)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(feedback)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t, unsigned, unsigned)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cancel)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(wake)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(retire)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(drive)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(timeout)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(pending)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(close)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(shutdown)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(backend_fd)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_error)
+        DECL_MEMBER_FUNCTION(std::string, int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_begin)
+        DECL_MEMBER_FUNCTION(pal_shell::CacheStatus, pal_shell::id_t, std::string, std::string, pal_shell::id_t, pal_shell::id_t, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_forget)
+        DECL_MEMBER_FUNCTION(pal_shell::CacheStatus, pal_shell::id_t, std::string, std::string, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_inspect)
+        DECL_MEMBER_FUNCTION(pal_shell::CacheStatus, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_accept)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_chunk)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t, pal_shell::CacheBytes, pal_shell::id_t, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_cancel)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_returned)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_abandon)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_result)
+        DECL_MEMBER_FUNCTION(pal_shell::CacheValue, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_retire)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_count)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_stop)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(io_pending)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS
 BEGIN_CLASS(pal_shell, ObservationLedger)
     DECL_CONSTRUCTOR(bool)
     BEGIN_MEMBER_CALLABLE_GROUP(pending_prepare)

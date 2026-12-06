@@ -24,11 +24,11 @@ class _Call:
 
 
 class HostRecovery:
-    def __init__(self, *, delay_unit=1000):
+    def __init__(self, *, delay_unit=1000, native=None):
         module = load_host()
         if getattr(module, 'HOST_RECOVERY_VERSION', 0) != 2:
             raise ImportError('matching native host recovery required')
-        self.native = module.HostRecovery(delay_unit)
+        self.native = module.HostRecovery(delay_unit) if native is None else native
         if self.native.status():
             raise RuntimeError('native host recovery initialization failed')
         self.calls = {}  # Owning callback/task associations, keyed by native stamps.

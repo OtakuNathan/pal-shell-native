@@ -5,9 +5,7 @@ from pal.shared.diagnostics import exception_diagnostic, diagnostic_text
 
 import asyncio
 import os
-from pathlib import Path
 import tempfile
-import weakref
 from uuid import uuid4
 
 from .adapter import ShellRuntime, ShellRejected, Completion, TERMINAL
@@ -29,9 +27,7 @@ class ShellRouter(ShellRuntime):
         self.poll_task = None
         self._retirement_retry_targets = set()
         self.cache = tempfile.TemporaryDirectory(prefix='pal-shell-output-')
-        self.cache_files = {}
-        self.cache_sizes = {}
-        self.materialize_locks = weakref.WeakValueDictionary()
+        self.output_cache = None
         self.poll_targets = {}
         self.remote_foreground = set()
         self.operation_context = {}
@@ -67,7 +63,7 @@ class ShellRouter(ShellRuntime):
 
     @property
     def execution_work(self):
-        return any(self.owner.sessions.get(sid, {}).get("latest_status") not in TERMINAL
+        return (self.output_cache is not None and self.output_cache.has_work) or any(self.owner.sessions.get(sid, {}).get("latest_status") not in TERMINAL
                    for sid in self.tickets) or any(t.kind == "execution" and not t.native_id and not t.output_id
                                                  for t in self.operations.values()) or any(
                        c.get('control') and not c.get('read_only') and not c.get('resolved')
@@ -535,43 +531,12 @@ class ShellRouter(ShellRuntime):
         if not event.get('target'):
             return await super().materialize(event, load_output=load_output)
         ticket = self.operations[event['operation_id']]
-        async with self.materialize_locks.setdefault(event['output_id'], asyncio.Lock()):
-            total = sum(event.get(stream + '_total', 0) for stream in ('stdout', 'stderr'))
-            key = event['output_id']
-            if total > 8 * 1024 * 1024 or total < 0 or sum(self.cache_sizes.values()) - self.cache_sizes.get(key, 0) + total > 64 * 1024 * 1024:
-                raise RemoteFailure('output_capacity', 'Local output cache full; deliver or release retained output', effect='applied')
-            self.cache_sizes[key] = max(total, self.cache_sizes.get(key, 0))
-            result = dict(event)
-            for stream in ('stdout', 'stderr'):
-                files = self.cache_files.setdefault(key, [])
-                path = next((p for p in files if p.suffix == '.' + stream), None)
-                if path is None:
-                    path = Path(self.cache.name) / (uuid4().hex + '.' + stream)
-                    path.touch(mode=0o600, exist_ok=False)
-                    files.append(path)
-                size = event.get(stream + '_total', 0)
-                with path.open('ab') as file:
-                    offset = file.tell()
-                    while offset < size:
-                        chunk = await self._rpc(ticket, 'output', {'snapshot': event['snapshot'], 'stream': stream,
-                            'offset': offset, 'length': min(256 * 1024, size - offset)})
-                        data = chunk['data']
-                        if (not isinstance(data, bytes) or not data or len(data) > min(256 * 1024, size-offset)
-                            or chunk.get('offset', offset) != offset or chunk.get('total', size) != size):
-                            raise RemoteFailure('invalid_output', 'Remote output violated snapshot bounds', effect='applied')
-                        file.write(data)
-                        file.flush()  # Retain validated bytes across a later RPC failure.
-                        offset += len(data)
-                result[stream + "_path"] = str(path)
-                if not load_output:
-                    continue
-                def prefix(path=path, size=size):
-                    with path.open('rb') as file:
-                        return file.read(size)
-                raw = await asyncio.to_thread(prefix)
-                result[stream + '_bytes'] = raw
-                result[stream] = raw.decode('utf-8', errors='replace')
-            return result
+        if self.output_cache is None:
+            from .output_cache import OutputCache
+            self.output_cache = OutputCache(self.cache.name)
+        async def rpc(params):
+            return await self._rpc(ticket, 'output', params)
+        return await self.output_cache.materialize(ticket, event, rpc, load_output=load_output)
 
     async def release_output(self, result):
         if not result.get('target'):
@@ -579,22 +544,22 @@ class ShellRouter(ShellRuntime):
         ticket = self.operations.get(result['operation_id'])
         if ticket is None:
             return  # Already acknowledged locally; do not repeat the model delivery.
-        await self._rpc(ticket, 'release', {'output_id': ticket.output_id})
-        self.forget_output(result)
+        output_id = ticket.output_id
+        async def release():
+            await self._rpc(ticket, 'release', {'output_id': output_id})
+        if self.output_cache is not None:
+            await self.output_cache.release(ticket, release)
+        else:
+            await release()
+        self.forget_output(result, cache=False)
 
-    def forget_output(self, result):
+    def forget_output(self, result, *, cache=True):
         if not result.get('target'):
             return super().forget_output(result)
         ticket = self.operations.get(result['operation_id'])
         if ticket is None:
             return
-        output_key = f'{ticket.target}:{ticket.epoch}:{ticket.output_id}'
-        self.cache_sizes.pop(output_key, None)
-        for path in self.cache_files.pop(output_key, ()):
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                LOGGER.exception('shell output cache removal failed output=%s', output_key)
+        cleanup = self.output_cache.forget(ticket) if cache and self.output_cache is not None else None
         for op, item in list(self.operations.items()):
             if (item.target, item.epoch, item.output_id) == (ticket.target, ticket.epoch, ticket.output_id):
                 context = self.operation_context.get(op, {})
@@ -606,6 +571,7 @@ class ShellRouter(ShellRuntime):
         if ticket.public_id:
             self._mark_consumed(ticket.public_id)
         self.remote_completions.pop(ticket.public_id, None)
+        return cleanup
 
     async def _poll_target(self, target, epoch):
         reachable = False
@@ -711,6 +677,8 @@ class ShellRouter(ShellRuntime):
         # No retained tickets remain; this task can only be finishing a read-only poll.
         if self.poll_task and not self.poll_task.done():
             self.loop.call_soon_threadsafe(self.poll_task.cancel)
+        if self.output_cache is not None:
+            self.output_cache.close_idle()
         self.cache.cleanup()
 
     async def close(self):
@@ -721,5 +689,7 @@ class ShellRouter(ShellRuntime):
         if self.poll_task:
             self.poll_task.cancel()
             await asyncio.gather(self.poll_task, return_exceptions=True)
+        if self.output_cache is not None:
+            await self.output_cache.close()
         await super().close()
         self.cache.cleanup()

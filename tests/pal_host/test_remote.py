@@ -578,8 +578,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await shell.materialize(raw))['stdout_bytes'], bytes(700000))
         self.assertEqual(offsets, previous)
         await shell.release_output(raw)
-        self.assertFalse(shell.cache_files)
-        self.assertFalse(shell.cache_sizes)
+        self.assertEqual(shell.output_cache.retained, 0)
 
     async def test_old_worker_observation_never_falls_back_to_journalled_read(self):
         response = await self.tool('run_shell', target=1, cmd='sleep 30', wait_ms=0)

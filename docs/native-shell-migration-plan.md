@@ -3044,3 +3044,85 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   router/transport coordination, caller-side file path canonicalization, Windows
   notification and final combined paired acceptance. No full suite, activation,
   push or release was performed; Phase 4/5/6 remain incomplete.
+
+### Native remote output cache and physical file I/O
+
+- Resident remote output materialization now uses a native cache inventory under
+  real Lease access. It owns complete target/epoch/native-output identity,
+  generated private spool paths, per-stream validated prefixes, independent
+  maximum byte reservations, stamped requests and cleanup admission. Logical
+  admission reserves before RPC: at most 8 MiB per output, 64 MiB across retained
+  outputs, 256 records and 32 regular requests plus a separate drain slot.
+  Older/smaller snapshots cannot return already-retained capacity; stdout and
+  stderr maxima are independent. Retired request handles cannot update
+  another request or release its reservation.
+- The service reuses the host recovery FF/uv implementation on the existing
+  callback thread and the shared Pal `file_backend` awaitable. Its private
+  output-spool operation runs create,
+  positioned write, exact prefix read, descriptor close and unlink on libuv's
+  physical workers. No shared Pal file/edit/authorization implementation was
+  forked or changed. Owning chunk buffers cross Portal; native bounds validation
+  precedes writes. Actual partial-write/create/remove facts survive cancellation
+  and errors. FF cancellation requests cancellation of the worker, and native
+  retirement requires its actual after-work callback. An accepted RPC enters
+  HostDraining on cancellation and needs separate Returned feedback before join.
+- FF predecessor ordering serializes readers and backend release for the same
+  complete output identity; different outputs proceed independently. Coalesced
+  release callers share both the backend result and the cleanup join. Backend
+  release retains the existing outer retry budget; local cleanup has its own
+  bounded FF recovery. The Python cache lock, capacity/path dictionaries,
+  append loop and `to_thread` prefix reads were removed. Python retains owning
+  RPC arguments/results, byte decoding and await adapters. Native cache/resource
+  inventory contributes to detach/idle decisions through the router.
+- `OUTPUT_CACHE_VERSION=1` is required. The existing host recovery class accepts
+  the private native cache facade while retaining its version-2 protocol.
+  Async I/O completion currently wakes the existing POSIX callback loop using
+  `uv_backend_fd`; unsupported notification backends are rejected without a
+  Python cache fallback. Windows notification remains open. Idle closure rejects
+  retained cache resources; asynchronous closure joins reads and native unlink.
+  Native admission stops before draining, so a missing host closing flag cannot
+  admit new reads or backend releases during closure.
+  Cancelling closure does not abandon its cleanup. An unpublished Portal receipt
+  is compensated against its exact request; cold facade destruction drains native
+  I/O before releasing its mandatory completion route. A closed facade can be
+  released on a foreign thread, while live reads/writes remain owner-confined.
+- Focused host evidence in `build/default-native`: six cache checks pass in
+  `output-cache-host-focused.log`, including actual filesystem work with Python
+  file I/O/`to_thread`/Lock patched to fail, per-output ordering, independent
+  progress, RPC cancellation/resume, identity isolation and invalid chunks.
+  Four real remote/production cases pass in `output-cache-real-focused.log`.
+  Two cache checks plus real transient borrowed recovery and honest command
+  capacity failure pass in `output-cache-cancellation-focused.log`; this uses
+  production backoff and completes in 87.63 s despite the 30 s diagnostic stack
+  dump. Cancelled close and foreign release checks pass in
+  `output-cache-close-focused.log` and `output-cache-affinity-focused.log`.
+  `output-cache-final-release-focused.log` adds coalesced release ordering,
+  actual remote prefix resumption and actual package update/prepare/uninstall.
+  Three final admission/closure/coalesced-release checks pass in
+  `output-cache-final-close-focused.log`; direct native close rejection also
+  passes in `output-cache-native-close-focused.log`.
+  Groups overlap. Existing builtin-type deprecation warnings remain.
+- Three focused CTests pass in `output-cache-final-native-focused.log`. The
+  exception-disabled, Lease-checked I/O driver verifies cancellation
+  after a real write has started, physical-join refusal, preservation of the
+  applied prefix, independent stream reservations and complete identity cleanup.
+  The real Portal publication fixture and generated guarded TLC also pass.
+  An earlier capacity fixture was corrected to release its extra one-byte RPC
+  record before asserting the full 64 MiB boundary.
+  Jacquard emits `ShellOutputCache.tla/.cfg` from `output_cache.inc`; its guard
+  checks physical/host-return evidence and an expected early-join mutant. The
+  model abstracts saved prefixes as booleans and assumes truthful host-return
+  feedback; it does not prove arbitrary byte counts, identities or OS I/O liveness.
+- ASan/UBSan pass (`output-cache-sanitized.log`). Unsuppressed native Memcheck
+  reports zero errors and zero definite/indirect/possible loss; 200 reachable
+  bytes in two Lease registry allocations remain (`output-cache-valgrind.log`).
+  Default and explicit legacy-oracle host module builds pass. Portal/bootstrap
+  retain their exception boundary. These are not whole-process memory or
+  performance acceptance results.
+- Still open: an explicit native use/return lifetime for paths borrowed by Pal
+  snapshot export, local output materialization and remaining snapshot/preview
+  filesystem work, plus router/transport ownership, caller-side path
+  canonicalization, Windows notification and final combined paired acceptance.
+  Returning a cache path is not evidence that its later consumer has joined;
+  final release must also account for that use before Phase 5 can close. No full
+  suite, activation, push or release was performed; Phase 4/5/6 remain incomplete.

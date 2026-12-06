@@ -891,6 +891,17 @@ if(PAL_SHELL_NATIVE_DOMAIN)
     target_compile_definitions(shell_pending_output_emit PRIVATE SM_DEF="native/domain/pending_output.inc")
     target_link_libraries(shell_pending_output_emit PRIVATE pal-shell-domain)
     add_executable(shell_host_recovery_test tests/host_recovery.cpp)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_executable(shell_output_cache_test tests/output_cache.cpp)
+      target_link_libraries(shell_output_cache_test PRIVATE pal-shell-file-logical)
+      target_compile_definitions(shell_output_cache_test PRIVATE PAL_SHELL_OUTPUT_CACHE_TEST_DRIVER=1)
+      target_compile_options(shell_output_cache_test PRIVATE -fno-exceptions -UNDEBUG)
+      add_test(NAME shell_output_cache COMMAND shell_output_cache_test)
+      set_tests_properties(shell_output_cache PROPERTIES TIMEOUT 30)
+    endif()
+    add_executable(shell_output_cache_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_output_cache_emit PRIVATE SM_DEF="native/domain/output_cache.inc")
+    target_link_libraries(shell_output_cache_emit PRIVATE pal-shell-domain)
     target_link_libraries(shell_host_recovery_test PRIVATE pal-shell-file-logical)
     if(NOT MSVC)
       target_compile_options(shell_host_recovery_test PRIVATE -fno-exceptions -UNDEBUG)
@@ -1069,6 +1080,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_pending_output_emit>" "${PAL_SHELL_TLA_JAR}" ShellPendingOutput DurableBeforeACK)
       set_tests_properties(shell_pending_output_tlc PROPERTIES TIMEOUT 120)
+      add_test(NAME shell_output_cache_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_output_cache_emit>" "${PAL_SHELL_TLA_JAR}" ShellOutputCache PhysicalJoin)
+      set_tests_properties(shell_output_cache_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_session_result_gate_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_session_result_gate_emit>" "${PAL_SHELL_TLA_JAR}" ShellSessionResultGate OnlyJoinedFacts)
