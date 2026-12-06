@@ -7,7 +7,7 @@ from pal_shell_contracts._remote_transitions import (
     EVENTS, SPEC_SHA256, TRANSITIONS, VALID_PHASES,
 )
 from pal_shell_contracts.remote_lifecycle import (
-    next_phase, operation_phase, store_phase,
+    next_phase, operation_phase,
 )
 from pal_shell_remote.execution_gate import ExecutionGate
 from pal_shell_worker.protocol import RemoteError
@@ -20,26 +20,17 @@ class FormalConformanceTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(
             (ROOT / "spec/remote/RemoteOperation.tla").read_bytes()).hexdigest(), SPEC_SHA256)
 
-    def test_every_typed_transition_is_executed_by_the_gate(self):
+    def test_every_typed_transition_uses_the_production_native_reducer(self):
         checked = 0
         for kind, phase in sorted(VALID_PHASES):
             for hold in (False, True):
                 for event in sorted(EVENTS):
                     with self.subTest(kind=kind, phase=phase, hold=hold, event=event):
                         gate = ExecutionGate(1)
-                        if phase == "retired":
-                            gate.retired["op"] = "epoch"
-                        else:
-                            item = dict(operation_id="op", kind=kind, epoch="epoch",
-                                        hold_output=hold, state="absent")
-                            store_phase(item, phase)
-                            gate.operations["op"] = item
                         expected = TRANSITIONS.get((kind, hold, phase, event), phase)
-                        actual = gate._advance("op", event)
+                        actual = gate._native.reduce(kind, hold, phase, event)
                         self.assertEqual(actual, expected)
                         self.assertEqual(next_phase(kind, hold, phase, event), expected)
-                        if actual not in {"retired", "absent"}:
-                            self.assertEqual(operation_phase(gate.operations["op"]), expected)
                         checked += 1
         self.assertGreater(checked, 1000)
 

@@ -29,7 +29,7 @@ sdist.exclude = [".venv/**", "build/**", "dist/**", "**/__pycache__/**"]
 build = "cp311-* cp312-* cp313-*"
 skip = "*-musllinux_* *-win*"
 build-verbosity = 1
-test-command = ["python {project}/tests/test_file_transfers.py", "python {project}/tests/test_worker_outputs.py", "python {project}/tests/test_worker_events.py", "python {project}/tests/test_operation_index.py", "python {project}/tests/test_output_reservations.py", "python {project}/tests/test_backend.py", "python {project}/tests/test_session_lifecycle.py", "python {project}/tests/test_remote.py", "python {project}/tests/test_file_worker.py", "python {project}/tests/test_worker_environment.py", "python {project}/tests/test_sudo_setup.py", "python {project}/tests/test_transport.py"]
+test-command = ["python {project}/tests/test_native_remote_gate.py", "python {project}/tests/test_file_transfers.py", "python {project}/tests/test_worker_outputs.py", "python {project}/tests/test_worker_events.py", "python {project}/tests/test_operation_index.py", "python {project}/tests/test_output_reservations.py", "python {project}/tests/test_backend.py", "python {project}/tests/test_session_lifecycle.py", "python {project}/tests/test_remote.py", "python {project}/tests/test_file_worker.py", "python {project}/tests/test_worker_environment.py", "python {project}/tests/test_sudo_setup.py", "python {project}/tests/test_transport.py"]
 
 [tool.cibuildwheel.linux]
 manylinux-x86_64-image = "manylinux_2_28"

@@ -735,7 +735,7 @@ passive Reply mailbox microbench 有局部 ~30% improvement，不能
 | 1 typed domain | 契约、generated relations、守卫 TLC；local 实际 owner 有若干已集成 reducer | 统一 service production dispatch 与完整协议/owner 对拍 |
 | 2 Engine | local unique Session owner/Lease、FF ingress、nonblocking reply writer、byte mailbox、typed file IO/retirement | 全 Engine exception-disabled build、完整 FF graph、macOS/Windows/ARM 验收 |
 | 3 Worker | 实际 native reservation、operation identity/generation、generated journal state/result、事件 cursor/最新载荷、输出 token/归属 owner；v3/worker 回归 | task/receipt、query/event waiter、transport 与授权适配仍在 Python；尚非完整 standalone native worker |
-| 4 Hub/Slot/Router | 已有 detached contracts/guards | 现有生产 Hub/Slot/Router 和 RPC 生命周期仍未完成迁移 |
+| 4 Hub/Slot/Router | 实际 native ExecutionGate/epoch/evidence/tombstones、Slot busy/status；generated TLC facts | 现有生产 Hub/Slot/Router 和 RPC 生命周期仍未完成迁移 |
 | 5 Observation/Output | 实际 local file capture/read/release，passive metadata contracts | Python ObservationOwner/NativeShellOwner 仍拥有 host receipts/claims/delivery |
 | 6 File | native transfer retention/预算/分片/退役已接入；共享 File Core 和旧回归仍在 | 尚未建立并切换 Pal/worker 单一 Native File authority |
 | 7 release | 实验提交、本机回归及 scoped sanitizer/Valgrind | 最终 package、完整平台/旧新版矩阵、线上激活均未完成；Jacquard pinned archive 许可待上游澄清 |
@@ -1426,3 +1426,43 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   verify 失败经延迟 import 修复后逐项复验通过；本轮另做完整 host 回归。
 - 同步后的完整 host 回归271 passed / 1 skipped；两个 package 路径
   已纳入本轮全集，最终无失败。未执行生产安装、激活或远端升级。
+
+### Native remote ExecutionGate owner (Phase 4 increment)
+
+- 实际 Hub/RemoteSlot 的 ExecutionGate 改为 native/service/RemoteGate。
+  C++ 持有每个 operation 的 kind、phase、epoch、session/output evidence、
+  hold/control 标志及 retired tombstones；Python 无 operation/retired map
+  权威，inspection 返回 detached 副本。旧 Python owner 仅留 tests/oracles
+  对拍，生产没有 fallback。REMOTE_GATE_VERSION=1 拒绝扩展混用。
+- 原生 owner 实际执行 claim/replay、control identity conflict、bind/sign、
+  unknown/not-started、restore、reconcile、snapshot/result、epoch change、
+  release；先保留 tombstone 再删除 live evidence。输出/session 冲突和
+  stale epoch 不得替换已知证据，退役后 restore 不能 resurrection，
+  unsigned preparation 与 signing/unknown effect 分别处理。
+- Slot 的 session busy 扫描移到同一 native owner，status reasons 也在
+  native 计算；普通热路径不再为这些判断跨边界 materialize 全部字典。
+  native entry 规范化已知字段，不保留任意动态 Python metadata。
+- native/domain/remote_gate_generated.hpp 由 checked TLC export 机械生成，
+  生产使用其中的 typed Kind/Phase/Event 转换及 permitted identity/epoch
+  guards。独立 Jacquard audit 仍保留对拍；不以 detached audit 代替本轮
+  实际生产 owner。check_remote_tla.py 同时校验 native 产物漂移。
+- 新原生 noexception fixture 验证 claim、foreign identity、late snapshot、
+  output conflict、wrong-epoch release、tombstone、control busy、epoch change、
+  signed unknown 不可 cancel 与 owner 隔离。5,000步随机 public API traces
+  与旧 owner 对拍，包含10个独立 owner 生命周期；比较 known evidence、
+  phase、error/effect、retired、current epoch、status 和 busy decisions。
+- 原 formal typed-transition 测试改为直接调用编译后的生产 reducer，
+  任意内存注入不再是 facade API；旧可变字典测试改走 claim_control 或
+  restore，并新增 inspection mutation 不可改写权威的负例。
+- Worker 全集180 passed / 2 skipped；gate/admission/formal 专项48 passed。
+  modern/legacy 构建与 native/generated fixtures 通过。TLC v1.7.4 经原
+  pinned SHA256 校验，14项 safety/liveness/mutant/witness checks 全通过，
+  Python 与 native production facts 都与 TLC 导出一致。Valgrind 0 errors、
+  6 allocations 全释放、退出0 bytes。Portal __module__ warning 仍存在。
+- 本增量不等于 Phase 4 完成：Hub sidecar/Slot 的连接、generation pin、
+  admission waiter、RPC exactly-once/teardown，以及 Router tickets/contexts
+  仍有 Python ownership；完整 Host 与 package 回归另记最终结果。
+- 最终完整 Host 271 passed / 1 skipped（157.56s）；本地 prefix 安装后
+  5,000步对拍与 inspection 负例通过。新增 claim 不能注入 delivery/session/
+  output evidence 的原生负例，所有 fresh claim 从 absent 开始；最终
+  core/generated fixture 与48项 gate/admission/formal 专项复验通过。

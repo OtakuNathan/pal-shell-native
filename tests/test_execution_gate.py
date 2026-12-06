@@ -154,14 +154,14 @@ class ExecutionGateTests(unittest.TestCase):
         gate.restore([dict(operation_id='op', epoch='epoch', state='unknown', unsigned=False)])
         gate.cancel_prepared('op')
         self.assertTrue(gate.status()['has_work'])
-        gate.operations['op']['unsigned'] = True
-        gate.cancel_prepared('op')
-        self.assertFalse(gate.status()['has_work'])
+        unsigned = ExecutionGate(1)
+        unsigned.restore([dict(operation_id='op', epoch='epoch', state='unknown', unsigned=True)])
+        unsigned.cancel_prepared('op')
+        self.assertFalse(unsigned.status()['has_work'])
 
     def test_completion_event_cannot_confirm_an_inflight_control(self):
         gate = ExecutionGate(1)
-        gate.claim('input', 'epoch')
-        gate.operations['input'].update(session_id=1, control=True)
+        gate.claim_control('input', 'epoch', 1)
         gate.snapshot({'session_id': 1, 'status': 'exited', 'output_id': 'output'}, 'epoch')
         self.assertEqual(gate.status()['reasons'], ['submitting'])
         gate.failed('input', 'unknown')

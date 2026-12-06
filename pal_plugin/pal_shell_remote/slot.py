@@ -202,11 +202,7 @@ class RemoteSlot:
             if method == 'commit_privileged':
                 tracked = self.execution.sign(oid, epoch or self.epoch)
             if method == 'session' and params.get('action') not in {'read', 'release', 'terminate'}:
-                if any((item['state'] == 'unknown' or
-                        (item.get('control') and item['state'] in {'submitting', 'pending'}))
-                       and item.get('epoch') == control_epoch
-                       and item.get('session_id') == params['session_id']
-                       for item in self.execution.operations.values()):
+                if self.execution.busy(control_epoch, params['session_id']):
                     raise RemoteError('target_busy', 'Reconcile pending or unknown controls for this session before another mutation')
             if method == 'session' and params.get('action') != 'read':
                 session_key = (control_epoch, params['session_id'])

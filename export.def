@@ -235,3 +235,22 @@ BEGIN_CLASS(pal_shell, FileTransfers)
         DECL_MEMBER_FUNCTION(void, std::string)
     END_MEMBER_CALLABLE_GROUP
 END_CLASS
+
+BEGIN_CLASS(pal_shell, RemoteGate)
+    BEGIN_MEMBER_CALLABLE_GROUP(status)
+        DECL_MEMBER_FUNCTION(pal_shell::GateStatus)
+    END_MEMBER_CALLABLE_GROUP
+    DECL_CONSTRUCTOR(pal_shell::id_t)
+    BEGIN_MEMBER_CALLABLE_GROUP(apply)
+        DECL_MEMBER_FUNCTION(pal_shell::GateReply, std::string, pal_shell::GateRequest)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(view)
+        DECL_MEMBER_FUNCTION(pal_shell::GateView)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(busy)
+        DECL_MEMBER_FUNCTION(bool, std::string, bool, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(reduce)
+        DECL_MEMBER_FUNCTION(std::string, std::string, bool, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS

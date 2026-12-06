@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 from export_remote_transitions import DESTINATION, ROOT, export
@@ -92,6 +93,9 @@ def main():
             DESTINATION.write_text(rendered)
         elif not DESTINATION.exists() or DESTINATION.read_text() != rendered:
             raise SystemExit("Runtime reducer differs from TLA; rerun with --write-table")
+        subprocess.run([sys.executable, str(ROOT / "scripts/export_native_remote_gate.py"),
+                        *([] if args.write_table else ["--check"])], check=True)
+        summary["native_gate_table_matches"] = True
         summary["runtime_table_matches"] = True
         summary["runtime_table_sha256"] = hashlib.sha256(rendered.encode()).hexdigest()
         (directory / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
