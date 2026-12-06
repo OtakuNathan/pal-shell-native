@@ -91,6 +91,9 @@ public:
   [[nodiscard]] EngineAdmission try_release_write(id_t request, id_t lease);
   void close();
   int callback_errors() const;
+  // Query the actual Engine image through Portal, independently of a build
+  // cache or of the Python adapter's own compilation flags.
+  [[nodiscard]] unsigned owner_version() const noexcept;
 
 private:
   struct Uninitialized {};

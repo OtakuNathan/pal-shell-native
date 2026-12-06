@@ -146,12 +146,18 @@ has a local `linux_*` tag; release CI builds and repairs `manylinux_2_28` wheels
 with cibuildwheel. The source archive includes the build files and patch; building
 it still requires fetching the pinned third-party archives.
 
-The in-progress native-domain development profile is described in
-[the staged migration plan](docs/native-shell-migration-plan.md).
-It is opt-in while the production engine still has legacy ownership
-boundaries. It requires exact local Jacquard and Lease source trees.
-Set `PAL_SHELL_GENERATED_CLOCK=ON` with the domain profile to exercise the
-Jacquard clock in both local and remote worker engines.
+The default build uses the generated Engine owner/clock, Lease session access
+and FF nonblocking local input/output. Jacquard and Lease archives are fetched
+at checksum-pinned revisions; no sibling checkout is required. The remaining
+migration work is tracked in [the migration plan](docs/native-shell-migration-plan.md).
+For offline builds, supply exact `FETCHCONTENT_SOURCE_DIR_FF`,
+`FETCHCONTENT_SOURCE_DIR_PORTAL`, `FETCHCONTENT_SOURCE_DIR_LIBUV`,
+`FETCHCONTENT_SOURCE_DIR_JACQUARD` and `FETCHCONTENT_SOURCE_DIR_LEASE` roots.
+`PAL_SHELL_JACQUARD_ROOT` and `PAL_SHELL_LEASE_ROOT` remain compatible overrides.
+For explicit legacy behavior comparison, configure a separate build with
+`-DPAL_SHELL_LEGACY_ORACLE=ON`. Existing cached OFF flags require this explicit
+oracle choice, or must be cleared for the default native build. `Runtime.owner_version()`
+reports the actual Engine image: 1 for native ownership, 0 for the oracle.
 For the 1,000-capture embedded-Python GIL lifetime regression, also install the
 Python embedding development library and run:
 

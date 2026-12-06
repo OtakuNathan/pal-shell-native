@@ -2,6 +2,8 @@
 
 状态：独立 development worktree 已完成多批 Engine、Worker journal/output、Host route/gate、Slot admission 和 native RPC lifetime 迁移，最新证据见文末施工记录。Phase 4/5 仍有 Python ownership，Phase 6 的单一 Native File authority 尚未完成；完整 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，当时与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
 
+当前默认构建已启用 generated Engine owner/clock、Lease 和 FF 本地输入/输出；旧 Engine 只作为显式 `PAL_SHELL_LEGACY_ORACLE=ON` oracle。默认构建切换不代表剩余 Python 协调和 Phase 4/5/6 已验收。
+
 ## 1. 现状盘点
 
 当前 Shell Native 不是纯 Python shell：实际进程、PTY、IO、计时和输出文件已在 C++。但从 Pal 工具到 engine，再到观察/历史提交的很多 ownership 仍由 Python 维持。Remote worker 也是 Python 事件循环包住 C++ Runtime 与 C++ RPC extension。
@@ -1826,3 +1828,40 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   blocking/mutex oracle 仍保留；默认 profile/Windows 残余锁、Python
   协调与手写 FFI、Host receipt、共用 Native File authority 均未清账。
   用户要求的完整 FF/Portal/Lease 终态以及 Phase 4/5/6 仍未完成。
+
+### 默认 native Engine 构建与可验证 artifact
+
+- fresh CMake / wheel 构建默认启用 native domain 和 generated Engine
+  owner/clock，因此实际私有 local input/output 走 FF 路径。旧 Engine
+  必须显式 `PAL_SHELL_LEGACY_ORACLE=ON`；缓存的 OFF flags 未选 oracle
+  会报错，native 启动失败也没有运行时 fallback。独立 oracle 新目录
+  默认不启用 domain，也不下载 Lease。
+- Lease `f99738a7` 现在与其他依赖一样用 revision + 归档 SHA256 固定，
+  无需开发者的 sibling checkout；下载归档的27个普通文件与现有 pinned
+  源码逐字节一致。Worker 和 Engine 解析同一 Jacquard source root。
+  原 PAL_*_ROOT alias 通过 FetchContent 的 non-populating source override
+  适配，避免把下载/extraction 指向调用者源码。冲突或缺失 header 直接
+  报错；带空格路径和本地 README 修改的源码树配置前后 hash 不变。
+- domain codec fixture 缺少系统 nlohmann/json 3.11.3 时获取 checksum
+  pinned 归档，仅用于测试。强制禁用系统包的独立配置/build/实际 codec
+  CTest 通过；该库没有进入生产 native image。
+- `Engine::owner_version()` 在实际 Engine translation unit 中报告1/0，
+  通过现有 Portal .def 导出；CTest 和 wheel test-command 查询 actual
+  Runtime，不拿 Python 模块自己的编译宏代替被链接 Engine。新增离线
+  构建配置检查通过 CMake File API 检查实际 Engine/worker definitions
+  与 Lease include root，覆盖默认/显式 oracle/隐式旧 flags 拒绝和
+  caller-owned source override。fresh native 与显式 legacy Runtime
+  查询分别返回1/0，checked profile 的同组检查也通过。
+- 无 profile flags、无 local dependency overrides 的全新 Release 配置
+  下载验证依赖并构建通过。完整 CTest92/92（含 TLC），Worker 全集217
+  passed / 2 skipped，Host 全集275 passed / 1 skipped（155.39s）。
+  现有 Portal 类型的 __module__ warnings 仍在，未隐藏。工作区独立
+  prefix 的 native component 包含 Lease
+  LICENSE；从该 prefix 导入 Runtime 检查、4组 host facade 脚本19项与
+  安装后 worker 对 legacy 私有 wire trace 对拍全部通过。这里是本机
+  install/component 验证，没有冒充跨平台 cibuildwheel 发布。
+- Release Engine object 的 undefined symbols 检查未发现 mutex/CV/Future
+  symbol；范围仅为该 Engine object，不推断 libuv、检查 registry 或
+  Windows 整个进程无内部锁。Windows process registry、Python Future/
+  asyncio 协调、手写 FFI、Host receipts 与单一 Native File authority
+  仍有工作；默认构建切换不意味着 Phase 4/5/6 完成，未生产激活。

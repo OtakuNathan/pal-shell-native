@@ -3,6 +3,28 @@ project(pal_shell_native VERSION 0.9.2 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+option(PAL_SHELL_LEGACY_ORACLE "Explicitly build the old Engine ownership for behavior comparison" OFF)
+if(PAL_SHELL_LEGACY_ORACLE)
+  set(_shell_default_domain OFF)
+else()
+  set(_shell_default_domain ON)
+endif()
+option(PAL_SHELL_NATIVE_DOMAIN "Build the native domain" ${_shell_default_domain})
+option(PAL_SHELL_GENERATED_CLOCK "Use generated Engine ownership and FF local I/O" ${PAL_SHELL_NATIVE_DOMAIN})
+set(PAL_SHELL_JACQUARD_PIN "d5296bb0dff255f929968d741efe7b69e44f3f0c")
+set(PAL_SHELL_LEASE_PIN "f99738a73fdfef0fcd3684b6e63e746273283345")
+set(PAL_SHELL_JACQUARD_ROOT "" CACHE PATH "Exact local Jacquard root; empty fetches the pinned archive")
+set(PAL_SHELL_LEASE_ROOT "" CACHE PATH "Exact local Lease root; empty fetches the pinned archive")
+set(PAL_SHELL_TLA_JAR "" CACHE FILEPATH "Pinned TLC jar for guarded native domain checks")
+if(PAL_SHELL_GENERATED_CLOCK AND NOT PAL_SHELL_NATIVE_DOMAIN)
+  message(FATAL_ERROR "PAL_SHELL_GENERATED_CLOCK requires PAL_SHELL_NATIVE_DOMAIN")
+endif()
+if(NOT PAL_SHELL_GENERATED_CLOCK AND NOT PAL_SHELL_LEGACY_ORACLE)
+  message(FATAL_ERROR "Legacy Engine flags require PAL_SHELL_LEGACY_ORACLE=ON; clear old cached OFF flags for the default native build")
+endif()
+if(PAL_SHELL_GENERATED_CLOCK AND PAL_SHELL_LEGACY_ORACLE)
+  message(FATAL_ERROR "PAL_SHELL_LEGACY_ORACLE requires PAL_SHELL_GENERATED_CLOCK=OFF")
+endif()
 option(PAL_SHELL_LEASE_CHECKING "Retain native assertion/access checks in optimized builds" OFF)
 # Header-only infrastructure must use the same assertion mode in every
 # linked native translation unit, including the binding and worker images.
@@ -24,6 +46,26 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
 find_package(Threads REQUIRED)
 option(BUILD_TESTING "Build the embedded-Python GIL lifetime regression" OFF)
 include(FetchContent)
+function(shell_use_local_root dependency root_option header)
+  if(NOT ${root_option})
+    return()
+  endif()
+  file(REAL_PATH "${${root_option}}" requested BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(NOT EXISTS "${requested}/${header}")
+    message(FATAL_ERROR "${root_option} source root is missing ${header}")
+  endif()
+  string(TOUPPER "${dependency}" dependency_upper)
+  set(override_name "FETCHCONTENT_SOURCE_DIR_${dependency_upper}")
+  if(${override_name})
+    file(REAL_PATH "${${override_name}}" overridden BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    if(NOT requested STREQUAL overridden)
+      message(FATAL_ERROR "${root_option} conflicts with ${override_name}")
+    endif()
+  endif()
+  # This is FetchContent's non-populating source override. SOURCE_DIR alone
+  # would instead permit download/extraction into the caller's source tree.
+  set(${override_name} "${requested}" PARENT_SCOPE)
+endfunction()
 # Archive checksums lock the dependency contents as well as their revisions.
 # SOURCE_SUBDIR keeps header-only dependencies' own projects out of this build.
 FetchContent_Declare(ff
@@ -40,11 +82,45 @@ set(LIBUV_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(libuv
   URL https://codeload.github.com/libuv/libuv/tar.gz/refs/tags/v1.50.0
   URL_HASH SHA256=b1ec56444ee3f1e10c8bd3eed16ba47016ed0b94fe42137435aaf2e0bd574579)
+shell_use_local_root(jacquard PAL_SHELL_JACQUARD_ROOT include/jacquard/machine.hpp)
 FetchContent_Declare(jacquard
-  URL https://codeload.github.com/OtakuNathan/Jacquard/tar.gz/d5296bb0dff255f929968d741efe7b69e44f3f0c
+  URL "https://codeload.github.com/OtakuNathan/Jacquard/tar.gz/${PAL_SHELL_JACQUARD_PIN}"
   URL_HASH SHA256=07e1f151e255bf2d4dfac54639fe6f1ab1f7b7c9c35e9013ec1842efcd768ea2
   SOURCE_SUBDIR _headers_only)
 FetchContent_MakeAvailable(ff portal libuv jacquard)
+# FetchContent's explicit source override and the historical PAL_*_ROOT option
+# must resolve to one root, so Worker and Engine never use different headers.
+function(shell_resolve_dependency_root dependency root_option header)
+  if(${root_option})
+    file(REAL_PATH "${${root_option}}" requested BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    file(REAL_PATH "${${dependency}_SOURCE_DIR}" resolved)
+    if(NOT requested STREQUAL resolved)
+      string(TOUPPER "${dependency}" dependency_upper)
+      message(FATAL_ERROR "${root_option} conflicts with FETCHCONTENT_SOURCE_DIR_${dependency_upper}")
+    endif()
+  endif()
+  if(NOT EXISTS "${${dependency}_SOURCE_DIR}/${header}")
+    message(FATAL_ERROR "${dependency} source root is missing ${header}")
+  endif()
+  set(${root_option} "${${dependency}_SOURCE_DIR}" PARENT_SCOPE)
+endfunction()
+shell_resolve_dependency_root(jacquard PAL_SHELL_JACQUARD_ROOT include/jacquard/machine.hpp)
+if(PAL_SHELL_NATIVE_DOMAIN)
+  shell_use_local_root(lease PAL_SHELL_LEASE_ROOT lease/lease.hpp)
+  FetchContent_Declare(lease
+    URL "https://codeload.github.com/OtakuNathan/lease/tar.gz/${PAL_SHELL_LEASE_PIN}"
+    URL_HASH SHA256=5d79fcd29d595cad25d11cfa4e6a2c47b4d22ae87a3c4b12edbf556417edad06
+    SOURCE_SUBDIR _headers_only)
+  FetchContent_MakeAvailable(lease)
+  shell_resolve_dependency_root(lease PAL_SHELL_LEASE_ROOT lease/lease.hpp)
+  install(FILES "${lease_SOURCE_DIR}/LICENSE" DESTINATION pal_shell_native_licenses
+    RENAME lease-LICENSE COMPONENT native)
+endif()
+if(PAL_SHELL_GENERATED_CLOCK)
+  message(STATUS "Shell Engine profile: generated owner, Lease access, FF local input/output")
+else()
+  message(STATUS "Shell Engine profile: explicit legacy oracle")
+endif()
 add_library(pal-shell-worker-state INTERFACE)
 target_include_directories(pal-shell-worker-state INTERFACE . "${jacquard_SOURCE_DIR}/include")
 add_library(pal-shell-engine STATIC runtime.cpp runtime_compat.cpp ${PROCESS_SOURCE})
@@ -130,6 +206,22 @@ if(BUILD_TESTING)
   set_tests_properties(shell_native_observation_projection PROPERTIES ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:_pal_shell_observation>" TIMEOUT 30)
   add_test(NAME backend COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_backend.py")
   set_tests_properties(backend PROPERTIES ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:_pal_shell_runtime>" TIMEOUT 60)
+  if(PAL_SHELL_GENERATED_CLOCK)
+    set(_shell_owner_version 1)
+  else()
+    set(_shell_owner_version 0)
+  endif()
+  add_test(NAME shell_build_profile COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_build_profile.py" "${_shell_owner_version}")
+  set_tests_properties(shell_build_profile PROPERTIES ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:_pal_shell_runtime>" TIMEOUT 30)
+  if(PAL_SHELL_NATIVE_DOMAIN)
+    add_test(NAME shell_build_configuration COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/build_profiles.py"
+      --source "${CMAKE_CURRENT_SOURCE_DIR}" --cmake "${CMAKE_COMMAND}" --python "${Python3_EXECUTABLE}"
+      --generator "${CMAKE_GENERATOR}" --ff "${ff_SOURCE_DIR}" --portal "${portal_SOURCE_DIR}"
+      --libuv "${libuv_SOURCE_DIR}" --jacquard "${jacquard_SOURCE_DIR}" --lease "${lease_SOURCE_DIR}")
+    set_tests_properties(shell_build_configuration PROPERTIES TIMEOUT 180)
+  endif()
   add_executable(shell_gil_lifetime "${portal_SOURCE_DIR}/tests/python_executor_lifetime.cpp")
   target_include_directories(shell_gil_lifetime PRIVATE "${portal_SOURCE_DIR}" "${ff_SOURCE_DIR}")
   target_link_libraries(shell_gil_lifetime PRIVATE Python3::Python Threads::Threads)
@@ -311,25 +403,9 @@ if(BUILD_TESTING)
   endif()
 endif()
 
-# The staged domain is built independently from the legacy engine. Published
-# workers still use the existing ABI and do not require unreleased headers.
-option(PAL_SHELL_NATIVE_DOMAIN "Build the staged native domain and formal emitter" OFF)
-option(PAL_SHELL_GENERATED_CLOCK "Integrate the native generated clock into the staged engine" OFF)
-set(PAL_SHELL_JACQUARD_PIN "d5296bb0dff255f929968d741efe7b69e44f3f0c")
-set(PAL_SHELL_LEASE_PIN "f99738a73fdfef0fcd3684b6e63e746273283345")
-set(PAL_SHELL_JACQUARD_ROOT "" CACHE PATH "Exact local Jacquard source root")
-set(PAL_SHELL_LEASE_ROOT "" CACHE PATH "Exact local Lease source root")
-set(PAL_SHELL_TLA_JAR "" CACHE FILEPATH "Pinned TLC jar for guarded native domain checks")
-if(PAL_SHELL_GENERATED_CLOCK AND NOT PAL_SHELL_NATIVE_DOMAIN)
-  message(FATAL_ERROR "PAL_SHELL_GENERATED_CLOCK requires PAL_SHELL_NATIVE_DOMAIN")
-endif()
+# The domain is enabled by default. Legacy remains a deliberately selected
+# behavior oracle; it is never a runtime fallback when native startup fails.
 if(PAL_SHELL_NATIVE_DOMAIN)
-  if(NOT EXISTS "${PAL_SHELL_JACQUARD_ROOT}/include/jacquard/machine.hpp")
-    message(FATAL_ERROR "Supply PAL_SHELL_JACQUARD_ROOT at ${PAL_SHELL_JACQUARD_PIN}")
-  endif()
-  if(NOT EXISTS "${PAL_SHELL_LEASE_ROOT}/lease/lease.hpp")
-    message(FATAL_ERROR "Supply PAL_SHELL_LEASE_ROOT at ${PAL_SHELL_LEASE_PIN}")
-  endif()
   if(PAL_SHELL_GENERATED_CLOCK)
     # Engine still has legacy exception/CPython boundaries; the pure domain
     # driver separately proves the same reducer builds with exceptions off.
@@ -378,7 +454,22 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       target_link_libraries(shell_local_event_projection_test PRIVATE pal-shell-domain)
       add_test(NAME shell_local_event_projection COMMAND shell_local_event_projection_test)
     endif()
-    find_package(nlohmann_json 3.11.3 EXACT REQUIRED)
+    find_package(nlohmann_json 3.11.3 EXACT QUIET)
+    if(NOT nlohmann_json_FOUND)
+      # This codec is used by domain conformance fixtures only. Do not add a
+      # system development-package prerequisite to the default native build.
+      if(TARGET nlohmann_json::nlohmann_json)
+        message(FATAL_ERROR "Domain fixtures require nlohmann_json 3.11.3")
+      endif()
+      FetchContent_Declare(shell_test_json
+        URL https://codeload.github.com/nlohmann/json/tar.gz/refs/tags/v3.11.3
+        URL_HASH SHA256=0d8ef5af7f9794e3263480193c491549b2ba6cc74bb018906202ada498a79406
+        SOURCE_SUBDIR _headers_only)
+      FetchContent_MakeAvailable(shell_test_json)
+      add_library(shell-test-json INTERFACE)
+      target_include_directories(shell-test-json INTERFACE "${shell_test_json_SOURCE_DIR}/single_include")
+      add_library(nlohmann_json::nlohmann_json ALIAS shell-test-json)
+    endif()
     add_executable(shell_v3_observation_adapter_test tests/v3_observation_adapter.cpp)
     target_link_libraries(shell_v3_observation_adapter_test PRIVATE pal-shell-domain nlohmann_json::nlohmann_json)
     add_test(NAME shell_v3_observation_adapter COMMAND shell_v3_observation_adapter_test)

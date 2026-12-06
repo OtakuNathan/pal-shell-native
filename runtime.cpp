@@ -63,6 +63,13 @@
 
 namespace portal::pal_shell {
 namespace ff = flux_foundry;
+unsigned Engine::owner_version() const noexcept {
+#ifdef PAL_SHELL_GENERATED_CLOCK
+  return 1;
+#else
+  return 0;
+#endif
+}
 using UvExecutor = flux_foundry::uv_executor;
 static ::pal::shell::domain::BoundedIdSource next_ids{1, std::numeric_limits<id_t>::max()};
 

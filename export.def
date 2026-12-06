@@ -4,6 +4,9 @@ END_CALLABLE_GROUP
 
 BEGIN_CLASS(pal_shell, Runtime)
     DECL_CONSTRUCTOR(unsigned)
+    BEGIN_MEMBER_CALLABLE_GROUP(owner_version)
+        DECL_MEMBER_FUNCTION(unsigned)
+    END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(run)
         DECL_MEMBER_FUNCTION(void, pal_shell::id_t, std::string, std::string, std::string, bool, int, int, int)
     END_MEMBER_CALLABLE_GROUP
