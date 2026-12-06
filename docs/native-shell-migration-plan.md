@@ -2461,3 +2461,45 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   and to_thread. Queued cancellation, exception-disabled linked service,
   whole-process memory attribution, Phase 4/5 ownership and final paired
   acceptance remain open. No full suite rerun, activation, push or release.
+
+### Protected helper intents — shared native mutation policy
+
+- Pal `f3abec67` / `3f6088af` / `85bd20e7` now routes protected write/edit
+  through the same native observation, authorization and planning service.
+  The existing host callback runs on its original caller thread. Python
+  forwards the authorized preimage/replacement and presents the result;
+  it no longer reads snapshots, hashes, plans edits or publishes snapshots
+  for this path. Parent creation is an explicit protected-host request.
+- A bounded FF-owner Lease cell owns 32 stamped intents. Prepare moves the
+  presentation values out before effects and retains native digest/line facts.
+  Claim rechecks revision/liveness and the original FF controller, then
+  retains UNKNOWN before exposing the host submission. Finish accepts one
+  matching intent/controller, joins the real host return and reconciles its
+  physical receipt before publication. Unused/unclaimed intents are released
+  on scope exit; an unclaimed failure preserves the existing read authority.
+- FF cancellation before claim prevents the host call. After a host call has
+  started, cancellation and close wait for its real return. APPLIED and known
+  directory synchronization survive cancellation, including a simultaneous
+  host cleanup failure. No extra executor, app mutex/CV/Future or cancellation
+  state machine was added. Existing Jacquard-generated mutation topology is
+  reused; guard TLC includes unknown host receipts and an additional expected
+  unknown-to-applied upgrade counterexample.
+- A refused native completion never repeats the host call. The cold bridge
+  preserves an already confirmed APPLIED host receipt and emits no new
+  snapshot. In that refusal case the native prepared receipt remains
+  conservatively UNKNOWN until reconciliation; the async completion ingress
+  remains part of the next Worker work.
+- Focused evidence: resident helper/mutation/cancel 13 passed; after preserving
+  host diagnostics alongside cancellation, the two affected cases passed.
+  Real mounted-editor companion compatibility 2 passed; standalone Worker
+  files 7 passed; two-DSO import-order checks 2 passed; shared mutation fixture
+  and generated/guarded models 2 passed. The exception-disabled checked native
+  fixture passed; ASan+UBSan passed; unsuppressed Valgrind reports zero access
+  errors and zero definite/indirect/possible loss (200 bytes Lease registry
+  reachable, zero suppressions). Changed wire modules passed strict mypy.
+  Evidence logs are `file-helper-*` under Pal build/ and Shell build/modern/.
+- Paired verification uses the frozen source worktree at `85bd20e7` (its C++
+  matches `3f6088af`) and the checked resident build; exporter conformance is
+  clean. No full suite rerun. Worker to_thread/sync-scope ingress, queued
+  cancellation and the remaining Phase 4/5/6 acceptance are still open.
+  No activation, push or release.
