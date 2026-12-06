@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <thread>
 
 using Writer = pal::shell::io::LocalReplyWriter;
 #define CHECK(x)                                                                                                                                               \
@@ -54,14 +55,15 @@ Writer::Frame read_exact(int fd, std::size_t size) {
 
 int main() {
   std::signal(SIGPIPE, SIG_IGN);
-  try {
-    Writer invalid(-1, 1024);
-    CHECK(false);
-  } catch(const std::runtime_error&) {}
+  auto invalid = Writer::create(-1, 1024);
+  CHECK(std::holds_alternative<Writer::InitFailure>(invalid));
+  CHECK(std::get<Writer::InitFailure>(invalid).stage == Writer::InitStage::poll);
 
   {
     Pair pair;
-    Writer writer(pair.fd[0], 512 * 1024);
+    auto created = Writer::create(pair.fd[0], 512 * 1024);
+    CHECK(std::holds_alternative<std::unique_ptr<Writer>>(created));
+    auto& writer = *std::get<std::unique_ptr<Writer>>(created);
     Writer::Frame expected;
     for(unsigned i = 1; i <= 4; ++i) {
       Writer::Frame frame(48 * 1024, static_cast<std::uint8_t>(i));
@@ -78,7 +80,9 @@ int main() {
   {
     Pair pair;
     constexpr unsigned limit = 64 * 1024;
-    Writer writer(pair.fd[0], limit);
+    auto created = Writer::create(pair.fd[0], limit);
+    CHECK(std::holds_alternative<std::unique_ptr<Writer>>(created));
+    auto& writer = *std::get<std::unique_ptr<Writer>>(created);
     writer.enqueue(Writer::Frame(limit, 1));
     CHECK(can_read(pair.fd[1]));             // active frame has started, peer still stalled
     writer.enqueue(Writer::Frame(limit, 2)); // exactly fits queued byte budget
@@ -98,7 +102,9 @@ int main() {
 
   {
     Pair pair;
-    Writer writer(pair.fd[0], 1024 * 1024);
+    auto created = Writer::create(pair.fd[0], 1024 * 1024);
+    CHECK(std::holds_alternative<std::unique_ptr<Writer>>(created));
+    auto& writer = *std::get<std::unique_ptr<Writer>>(created);
     constexpr unsigned lanes = 4, frames = 60, frame_size = 512;
     std::array<std::thread, lanes> producers;
     for(unsigned i = 0; i < lanes; ++i) {
@@ -122,7 +128,9 @@ int main() {
   // edge as publishers overlap the consumer. No command frames are involved.
   for(unsigned round = 0; round < 8; ++round) {
     Pair pair;
-    Writer writer(pair.fd[0], 128 * 1024);
+    auto created = Writer::create(pair.fd[0], 128 * 1024);
+    CHECK(std::holds_alternative<std::unique_ptr<Writer>>(created));
+    auto& writer = *std::get<std::unique_ptr<Writer>>(created);
     constexpr unsigned lanes = 4, frames = 50, frame_size = 32;
     std::latch launch{1};
     std::array<std::thread, lanes> producers;
@@ -152,7 +160,9 @@ int main() {
   // joins them before destroying the writer, which then reclaims its suffix.
   for(unsigned round = 0; round < 8; ++round) {
     Pair pair;
-    Writer writer(pair.fd[0], 128 * 1024);
+    auto created = Writer::create(pair.fd[0], 128 * 1024);
+    CHECK(std::holds_alternative<std::unique_ptr<Writer>>(created));
+    auto& writer = *std::get<std::unique_ptr<Writer>>(created);
     std::latch race{1};
     std::array<std::thread, 4> producers;
     for(auto& producer : producers) {
@@ -172,7 +182,9 @@ int main() {
 
   {
     Pair pair;
-    Writer writer(pair.fd[0], 128 * 1024);
+    auto created = Writer::create(pair.fd[0], 128 * 1024);
+    CHECK(std::holds_alternative<std::unique_ptr<Writer>>(created));
+    auto& writer = *std::get<std::unique_ptr<Writer>>(created);
     CHECK(::shutdown(pair.fd[1], SHUT_RDWR) == 0);
     writer.enqueue(Writer::Frame(64 * 1024, 42));
     // Destruction joins the writer even if the peer failed before delivery.

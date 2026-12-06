@@ -64,18 +64,18 @@ w::bytes make_reply_frame(std::uint64_t id, w::bytes body) {
 
 #ifdef PAL_SHELL_GENERATED_CLOCK
 class Replies {
-  pal::shell::io::LocalReplyWriter writer_;
+  std::unique_ptr<pal::shell::io::LocalReplyWriter> writer_;
 
 public:
-  explicit Replies(int fd) : writer_(fd, queue_limit) {}
-  void stop() noexcept { writer_.stop(); }
+  explicit Replies(std::unique_ptr<pal::shell::io::LocalReplyWriter> writer) : writer_(std::move(writer)) {}
+  void stop() noexcept { writer_->stop(); }
   void send(std::uint64_t id, w::bytes body) {
     auto frame = make_reply_frame(id, std::move(body));
     if(frame.empty()) {
       stop();
       return;
     }
-    writer_.enqueue(std::move(frame));
+    writer_->enqueue(std::move(frame));
   }
 };
 #else
@@ -157,7 +157,16 @@ int main(int argc, char** argv) {
       throw std::invalid_argument("invalid local engine launch context");
     if(fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) throw std::runtime_error("cannot protect control socket");
     std::signal(SIGPIPE, SIG_IGN);
+#ifdef PAL_SHELL_GENERATED_CLOCK
+    auto writer = pal::shell::io::LocalReplyWriter::create(fd, queue_limit);
+    if(auto failure = std::get_if<pal::shell::io::LocalReplyWriter::InitFailure>(&writer)) {
+      std::cerr << "pal-shell-local-worker: " << failure->diagnostic() << '\n';
+      return 1;
+    }
+    Replies replies(std::move(std::get<std::unique_ptr<pal::shell::io::LocalReplyWriter>>(writer)));
+#else
     Replies replies(fd);
+#endif
     auto created = Engine::create(capacity, first, end, output);
     if(auto failure = std::get_if<portal::pal_shell::EngineInitFailure>(&created)) {
       std::cerr << "pal-shell-local-worker: " << failure->diagnostic() << '\n';

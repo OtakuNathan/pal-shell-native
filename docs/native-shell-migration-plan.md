@@ -1205,3 +1205,29 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   271 passed / 1 skipped，156.77s；Worker 158 passed / 2 skipped。
   未运行线上激活。两 profile 构建通过；相关 CTest modern 4/4、legacy
   3/3 通过，本轮未重新运行无变更的全部 TLC/Engine 竞态测试。
+
+### Typed reply writer startup and dependency allocation boundary
+
+- 实际 modern local worker 使用 LocalReplyWriter::create，返回 owning
+  writer 或 invalid_limit/allocation/thread/loop/executor/poll failure。
+  writer 用 OwnerThread 替代 std::thread；启动失败先 join，失败对象
+  析构不提交正常 stop，也不 shutdown 调用者的继承 socket。
+- LocalReplyQueue 提供 nothrow 初始 sentinel 分配；空 owner 的清理安全。
+  Writer 内联持有 optional executor，移除额外 executor owner 分配及
+  exception_ptr。无使用者的旧 writer 抛异常构造器已删除。
+- FF 内部 std::make_shared 分配仍在独立 local_reply_writer.cpp 中
+  将 bad_alloc 转为 typed allocation。该依赖边界仍需异常支持，不能
+  把本项称作完整服务 noexception；writer 业务头与调用 fixture 已在
+  -fno-exceptions 下编译、执行。
+- 故障 fixture 覆盖 writer/queue allocation、线程、loop、executor、
+  poll 及真实 FF bad_alloc；每项验证 loop close 平衡、失败后原 socket
+  可收发，最终成功 writer 能送出字节、重复 stop 并物理 join。
+- queue/writer/startup/TLC 4/4 通过；原 writer 压力、并发、背压、peer
+  close fixture 改用 factory 后继续通过。startup Valgrind 0 errors，
+  32 allocations 全释放，退出 0 bytes。
+- modern、legacy 构建通过；新增 build/modern-service 的 Release +
+  BUILD_TESTING=OFF + generated/Lease checked worker 构建通过，确保
+  新 writer 库不依赖测试目标存在。仅本地构建，未激活安装。
+- 实际 modern worker 的 native/package/lifecycle host 回归 36 passed；
+  删除最后旧 writer 构造器后，native host package 再跑 1 passed。
+  本轮未重跑完整 host/worker 全集，上一轮完整结果不能替代本轮全集。

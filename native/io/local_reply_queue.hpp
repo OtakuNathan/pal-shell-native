@@ -40,6 +40,9 @@ private:
 
 public:
   explicit LocalReplyQueue(std::size_t limit) : limit_(limit), head_(std::make_unique<Node>(Frame{})), tail_(head_.get()) {}
+  LocalReplyQueue(std::nothrow_t, std::size_t limit) noexcept
+      : limit_(limit), head_(new(std::nothrow) Node(Frame{})), tail_(head_.get()) {}
+  [[nodiscard]] bool available() const noexcept { return bool(head_); }
   LocalReplyQueue(const LocalReplyQueue&) = delete;
   LocalReplyQueue& operator=(const LocalReplyQueue&) = delete;
   ~LocalReplyQueue() {
@@ -79,6 +82,7 @@ public:
   // Empty is also the explicit temporary result for an unpublished head
   // link. The publisher must notify AFTER linking; never spin on the owner.
   [[nodiscard]] Frame pop() noexcept {
+    if(!head_) return {};
     auto* next = head_->next.load(std::memory_order_acquire);
     if(!next) return {};
     auto frame = std::move(next->frame);

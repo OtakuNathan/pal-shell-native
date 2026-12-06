@@ -1,6 +1,7 @@
 #pragma once
 #include "native/domain/reply_writer.hpp"
 #include "native/io/local_reply_queue.hpp"
+#include "native/io/owner_thread.hpp"
 #include <executor/uv_executor.h>
 #include <atomic>
 #include <cerrno>
@@ -8,9 +9,9 @@
 #include <exception>
 #include <latch>
 #include <memory>
-#include <stdexcept>
+#include <optional>
+#include <variant>
 #include <sys/socket.h>
-#include <thread>
 
 namespace pal::shell::io {
 // Output-only writer for an existing private Unix socket. The caller retains
@@ -19,6 +20,17 @@ namespace pal::shell::io {
 class LocalReplyWriter final {
 public:
   using Frame = LocalReplyQueue::Frame;
+  enum class InitStage { invalid_limit, allocation, thread, loop, executor, poll };
+  struct InitFailure {
+    InitStage stage;
+    int code = 0;
+    const char* diagnostic() const noexcept {
+      if(stage == InitStage::invalid_limit) return "reply queue limit must be positive";
+      if(stage == InitStage::allocation) return "reply writer allocation failed";
+      return uv_strerror(code);
+    }
+  };
+  using CreateOutcome = std::variant<std::unique_ptr<LocalReplyWriter>, InitFailure>;
 
 private:
   using Executor = flux_foundry::uv_executor;
@@ -27,11 +39,10 @@ private:
   Lifetime lifetime_;
   uv_loop_t loop_{};
   uv_poll_t poll_{};
-  std::unique_ptr<Executor> executor_;
+  std::optional<Executor> executor_;
   std::latch ready_{1};
-  std::exception_ptr init_exception_;
-  int init_error_ = 0;
-  std::thread writer_;
+  std::optional<InitFailure> init_failure_;
+  OwnerThread writer_;
   std::atomic<bool> wake_pending_{false};
   LocalReplyQueue pending_;
   Frame active_;
@@ -91,20 +102,20 @@ private:
       }
     }
   }
+  // FF's STL allocation is isolated in the exception-enabled dependency TU.
+  std::optional<InitFailure> initialize_executor() noexcept;
   void run() noexcept {
-    init_error_ = uv_loop_init(&loop_);
-    if(init_error_) {
+    if(const auto code = uv_loop_init(&loop_)) {
+      init_failure_ = InitFailure{InitStage::loop, code};
       ready_.count_down();
       return;
     }
-    try {
-      // Object lifetime extends through every external publisher, even after
-      // its libuv handle has closed on the owner lane.
-      executor_ = std::make_unique<Executor>(std::nothrow, &loop_, 4);
-      init_error_ = executor_->error();
-      if(!init_error_) init_error_ = uv_poll_init_socket(&loop_, &poll_, fd_);
-    } catch(...) { init_exception_ = std::current_exception(); }
-    if(init_error_ || init_exception_) {
+    init_failure_ = initialize_executor();
+    if(!init_failure_) {
+      if(const auto code = uv_poll_init_socket(&loop_, &poll_, fd_))
+        init_failure_ = InitFailure{InitStage::poll, code};
+    }
+    if(init_failure_) {
       if(executor_) executor_->close();
       if(uv_loop_alive(&loop_)) uv_run(&loop_, UV_RUN_DEFAULT);
       require(uv_loop_close(&loop_) == 0);
@@ -118,20 +129,30 @@ private:
     require(uv_loop_close(&loop_) == 0);
   }
 
-public:
-  LocalReplyWriter(int fd, std::size_t limit) : fd_(fd), pending_(limit) {
-    if(!limit) throw std::invalid_argument("reply queue limit must be positive");
-    writer_ = std::thread([this] { run(); });
+  struct Uninitialized {};
+  LocalReplyWriter(Uninitialized, int fd, std::size_t limit) noexcept : fd_(fd), pending_(std::nothrow, limit) {}
+  std::optional<InitFailure> initialize(std::size_t limit) noexcept {
+    if(!limit) return InitFailure{InitStage::invalid_limit};
+    if(!pending_.available()) return InitFailure{InitStage::allocation};
+    if(auto failure = writer_.start([](void* owner) { static_cast<LocalReplyWriter*>(owner)->run(); }, this))
+      return InitFailure{InitStage::thread, failure->code};
     ready_.wait();
-    if(init_error_ || init_exception_) {
-      writer_.join();
-      if(init_exception_) std::rethrow_exception(init_exception_);
-      throw std::runtime_error(uv_strerror(init_error_));
-    }
+    if(init_failure_) writer_.join();
+    return init_failure_;
+  }
+
+public:
+  [[nodiscard]] static CreateOutcome create(int fd, std::size_t limit) noexcept {
+    if(!limit) return InitFailure{InitStage::invalid_limit};
+    auto owner = std::unique_ptr<LocalReplyWriter>(new(std::nothrow) LocalReplyWriter(Uninitialized{}, fd, limit));
+    if(!owner) return InitFailure{InitStage::allocation};
+    if(auto failure = owner->initialize(limit)) return *failure;
+    return owner;
   }
   LocalReplyWriter(const LocalReplyWriter&) = delete;
   LocalReplyWriter& operator=(const LocalReplyWriter&) = delete;
   ~LocalReplyWriter() {
+    if(!writer_.joinable()) return;
     stop();
     writer_.join();
     require(lifetime_.joined());
