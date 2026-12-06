@@ -737,7 +737,7 @@ passive Reply mailbox microbench 有局部 ~30% improvement，不能
 | 3 Worker | 实际 native reservation、operation identity/generation、generated journal state/result、事件 cursor/最新载荷、输出 token/归属 owner；v3/worker 回归 | task/receipt、query/event waiter、transport 与授权适配仍在 Python；尚非完整 standalone native worker |
 | 4 Hub/Slot/Router | 已有 detached contracts/guards | 现有生产 Hub/Slot/Router 和 RPC 生命周期仍未完成迁移 |
 | 5 Observation/Output | 实际 local file capture/read/release，passive metadata contracts | Python ObservationOwner/NativeShellOwner 仍拥有 host receipts/claims/delivery |
-| 6 File | 既有共享 File Core 和旧回归仍在 | 尚未建立并切换 Pal/worker 单一 Native File authority |
+| 6 File | native transfer retention/预算/分片/退役已接入；共享 File Core 和旧回归仍在 | 尚未建立并切换 Pal/worker 单一 Native File authority |
 | 7 release | 实验提交、本机回归及 scoped sanitizer/Valgrind | 最终 package、完整平台/旧新版矩阵、线上激活均未完成；Jacquard pinned archive 许可待上游澄清 |
 
 不将 detached state/codec fixture 当作实际生产所有权迁移。现有
@@ -1378,3 +1378,34 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   54组投影一致。legacy profile 不注册该 passive-adapter 测试。
 - 修复控制回执后的完整 host 回归271 passed / 1 skipped（163.03s），
   包括 detach/reconnect PTY 和真实 sidecar 保留会话路径。未执行生产激活。
+
+### Native file transfer retention (Phase 6 increment)
+
+- WorkerFiles 的 uploads/blob/reserved 三份 Python 状态已移除，实际
+  protocol-v1 使用 native/service/FileTransfers。C++ 统一持有原始 bytes、
+  expected digest、声明大小、pending/complete 状态及 byte reservation。
+  Python 不保留上传或 blob 副本，仅做 JSON/base64/crypto ABI 适配。
+- 保留原128KiB分片、32MiB blob、offset/no-gap、重复分片比较、完成后
+  不再接受 upload chunk、digest mismatch 保留 pending 且不可读取、
+  release 幂等与 quota 缩小不驱逐已有结果。只有完成验证才发布 blob。
+  chunk read 只跨 ABI 复制所需分片；完成时 hashlib 暂需完整 bytes 副本，
+  尚不是最终全部 native crypto/codec 边界。
+- result retirement 在 native transfer owner 内先准备新摘要再删除原 blob；
+  预算或插入分配失败保留旧内容。operation receipt 仍通过 native journal
+  setter 更新；这不是跨两个 owner 的整体无分配事务。
+- FileRegistry/共享 File Core 继续拥有 scope/revision/编辑授权及文件效果；
+  本增量不宣称建立了 Pal/worker 单一 Native File authority，Phase 6
+  总体仍未完成。journal capability 升为4，拒绝混用旧模块。
+- noexception native fixture 与2,500步旧实现 oracle 对拍通过；binary bytes、
+  digest failure、分片上界、replacement failure 和独立 owner 均覆盖。
+  新增真实 file_result_release 容量故障测试，原 operation receipt/文本保持
+  可读，恢复预算后可退役并保留 effect receipt。Worker 全集178 passed /
+  2 skipped；modern/legacy 构建通过，工作区安装后3项专项通过。
+- Valgrind 0 errors、5 allocations 全释放、退出0 bytes。Portal 的
+  __module__ warning 仍存在。package verify 只导入 FILE_PROTOCOL_VERSION，
+  native owner 导入延迟至 WorkerFiles 构造，避免纯 manifest 检查加载扩展。
+- 两个 package 路径修复后单独复验2 passed（Native resident 与真实 remote
+  package discover/reload）；实际 file worker+transfer 专项8 passed。
+- 当前 Pal 主线1dd8d0f5 的 export --check 检出 file_state.py、
+  session_state.py 和 SOURCE.json 相对既有68b4f963 pin 漂移；这属于
+  共享引擎后续同步项，不能把 transfer owner 迁移当作 export 门禁完成。

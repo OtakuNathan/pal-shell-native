@@ -248,7 +248,7 @@ class Worker:
         self.runtime = native.Runtime(32)
         if (native.API_VERSION != 2 or not hasattr(self.runtime, "watch")
                 or not hasattr(native, "OutputReservations") or not hasattr(native, "OperationIndex")
-                or getattr(native, "WORKER_JOURNAL_VERSION", 0) != 3
+                or getattr(native, "WORKER_JOURNAL_VERSION", 0) != 4
                 or getattr(native, 'PRIVILEGE_GATE_VERSION', 0) != 1):
             self.runtime.close()
             raise RemoteError("native_incompatible", "Worker requires the matching native extension with privilege admission")

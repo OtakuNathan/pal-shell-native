@@ -189,3 +189,49 @@ BEGIN_CLASS(pal_shell, WorkerOutputs)
         DECL_MEMBER_FUNCTION(std::string, std::string)
     END_MEMBER_CALLABLE_GROUP
 END_CLASS
+
+BEGIN_CLASS(pal_shell, FileTransfers)
+    BEGIN_MEMBER_CALLABLE_GROUP(status)
+        DECL_MEMBER_FUNCTION(int, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(size)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(replace)
+        DECL_MEMBER_FUNCTION(int, std::string, std::string, pal_shell::TransferBytes)
+    END_MEMBER_CALLABLE_GROUP
+    DECL_CONSTRUCTOR(pal_shell::id_t)
+    BEGIN_MEMBER_CALLABLE_GROUP(set_limit)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(reserved)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(begin)
+        DECL_MEMBER_FUNCTION(int, std::string, pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(store)
+        DECL_MEMBER_FUNCTION(int, std::string, pal_shell::TransferBytes)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(append)
+        DECL_MEMBER_FUNCTION(int, std::string, pal_shell::id_t, pal_shell::TransferBytes)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(received)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(ready)
+        DECL_MEMBER_FUNCTION(bool, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(finish)
+        DECL_MEMBER_FUNCTION(int, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(read)
+        DECL_MEMBER_FUNCTION(pal_shell::TransferRead, std::string, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(chunk)
+        DECL_MEMBER_FUNCTION(pal_shell::TransferRead, std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(release)
+        DECL_MEMBER_FUNCTION(void, std::string)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS

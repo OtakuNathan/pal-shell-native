@@ -3,11 +3,33 @@
 #include "native/service/operation_index.hpp"
 #include "native/service/worker_events.hpp"
 #include "native/service/worker_outputs.hpp"
+#include "native/service/file_transfers.hpp"
 #include "portal/extensions/flux_foundry/python_interpreter_executor.h"
 #include <atomic>
 
 namespace portal::pal_shell {
 // Python ABI adapters over transport-independent native resource owners.
+struct TransferBytes { std::string value; };
+using TransferRead = std::optional<std::string>;
+class FileTransfers {
+  ::pal::shell::service::FileTransfers owner_;
+public:
+  explicit FileTransfers(id_t limit) : owner_(limit) {}
+  int status(std::string token) const { return owner_.status(token); }
+  id_t size(std::string token) const { return owner_.size(token); }
+  void set_limit(id_t limit) { owner_.set_limit(limit); }
+  id_t reserved() const { return owner_.reserved(); }
+  int begin(std::string token, id_t size, std::string digest) { return static_cast<int>(owner_.begin(std::move(token), size, std::move(digest))); }
+  int store(std::string token, TransferBytes data) { return static_cast<int>(owner_.store(std::move(token), std::move(data.value))); }
+  int replace(std::string old_token, std::string token, TransferBytes data) { return static_cast<int>(owner_.replace(old_token, std::move(token), std::move(data.value))); }
+  int append(std::string token, id_t offset, TransferBytes data) { return static_cast<int>(owner_.append(token, offset, data.value)); }
+  id_t received(std::string token) const { return owner_.received(token); }
+  bool ready(std::string token) const { return owner_.ready(token); }
+  int finish(std::string token, std::string digest) { return static_cast<int>(owner_.finish(token, digest)); }
+  TransferRead read(std::string token, bool pending) const { return owner_.read(token, pending); }
+  TransferRead chunk(std::string token, id_t offset) const { return owner_.chunk(token, offset); }
+  void release(std::string token) { owner_.release(token); }
+};
 using OutputRecord = std::optional<::pal::shell::service::WorkerOutputs::Record>;
 class WorkerOutputs {
   ::pal::shell::service::WorkerOutputs owner_;
@@ -197,6 +219,18 @@ template <> struct py_backend::converter<bool> {
     return optional<bool>(value == Py_True);
   }
 };
+template <> struct py_backend::converter<pal_shell::TransferBytes> {
+  static optional<pal_shell::TransferBytes> from(context_t&, PyObject* value) {
+    if(!PyBytes_Check(value)) return {};
+    return optional<pal_shell::TransferBytes>(pal_shell::TransferBytes{
+      std::string(PyBytes_AS_STRING(value), static_cast<std::size_t>(PyBytes_GET_SIZE(value)))});
+  }
+};
+template <> struct py_backend::converter<pal_shell::TransferRead> {
+  static PyObject* to(context_t&, const pal_shell::TransferRead& value) {
+    return value ? PyBytes_FromStringAndSize(value->data(), value->size()) : Py_NewRef(Py_None);
+  }
+};
 template <> struct py_backend::converter<pal_shell::OutputRecord> {
   static PyObject* to(context_t&, const pal_shell::OutputRecord& record) {
     if(!record) return Py_NewRef(Py_None);
@@ -278,7 +312,7 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     Py_DECREF(result);
     return nullptr;
   }
-  if(PyModule_AddIntConstant(result, "WORKER_JOURNAL_VERSION", 3) < 0) {
+  if(PyModule_AddIntConstant(result, "WORKER_JOURNAL_VERSION", 4) < 0) {
     Py_DECREF(result);
     return nullptr;
   }
@@ -303,6 +337,7 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     portal::exports::OperationIndex::register_all(ctx, module);
     portal::exports::WorkerEvents::register_all(ctx, module);
     portal::exports::WorkerOutputs::register_all(ctx, module);
+    portal::exports::FileTransfers::register_all(ctx, module);
     using Signature =
         void(portal::object_param<portal::export_classes::Runtime, portal::export_t>, portal::callable_param<portal::import_symbols::notify, portal::import_t>);
     portal::export_connect<Signature>(ctx, module, [](portal::pal_shell::Runtime& runtime, auto& callback) {

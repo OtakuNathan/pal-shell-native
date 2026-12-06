@@ -112,6 +112,29 @@ class FileWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.code, 'operation_conflict')
         self.assertEqual(path.read_bytes(), content.encode('utf-8'))
 
+    async def test_result_retirement_capacity_failure_keeps_original_receipt(self):
+        await self.sync()
+        path = self.root / 'retained.txt'
+        path.write_text('original text')
+        oid, result = await self.execute('read', {'file_path': str(path)})
+        original_ref = self.worker.operations[oid].result
+        reserved = self.worker.files.reserved
+        # Fault injection: config is immutable during normal operation.
+        object.__setattr__(self.worker.config, 'retained_limit', 0)
+        with self.assertRaises(RemoteError) as error:
+            await self.worker.handle('file_result_release', {'operation_id': oid})
+        self.assertEqual(error.exception.code, 'file_capacity')
+        self.assertEqual(self.worker.operations[oid].result, original_ref)
+        self.assertEqual(await self.query(oid), result)
+        self.assertEqual(self.worker.files.reserved, reserved)
+        object.__setattr__(self.worker.config, 'retained_limit', 64 * 1024 * 1024)
+        await self.worker.handle('file_result_release', {'operation_id': oid})
+        retired = await self.query(oid)
+        self.assertTrue(retired['result_retired'])
+        self.assertEqual(retired['effect_receipt'], result['effect_receipt'])
+        await self.worker.handle('file_result_release', {'operation_id': oid})
+        self.assertEqual(await self.query(oid), retired)
+
     async def test_corrupted_upload_has_no_file_effect(self):
         ref = {'blob': 'bad', 'size': 3, 'sha256': '0' * 64}
         await self.worker.handle('file_upload_begin', ref)

@@ -17,27 +17,43 @@ MAX_BLOB = 32 * 1024 * 1024
 
 class WorkerFiles:
     def __init__(self, worker):
+        import _pal_shell_runtime as native
         self.worker = worker
         self.registry = FileRegistry(capacity=worker.config.operation_limit)
-        self.blobs = {}
-        self.uploads = {}
-        self.reserved = 0
+        self.transfers = native.FileTransfers(worker.config.retained_limit)
 
-    def _reserve(self, size):
-        integer(size, 'size', 0, MAX_BLOB)
-        if self.reserved + size > self.worker.config.retained_limit:
-            raise RemoteError('file_capacity', 'Retained file transfer capacity reached')
-        self.reserved += size
+    @property
+    def reserved(self):
+        return self.transfers.reserved()
 
-    def _store(self, value):
+    def _transfer_result(self, result):
+        if result == 0:
+            return
+        code, message = {
+            1: ('file_capacity', 'Retained file transfer capacity reached'),
+            2: ('file_transfer_conflict', 'Conflicting file transfer ID or repeated chunk'),
+            3: ('invalid_file_blob', 'File transfer is unavailable'),
+            4: ('invalid_file_blob', 'File chunk exceeds transfer bounds'),
+            5: ('invalid_file_blob', 'File upload digest mismatch'),
+        }[result]
+        raise RemoteError(code, message)
+
+    def _transfer_limit(self):
+        self.transfers.set_limit(self.worker.config.retained_limit)
+
+    def _store(self, value, retiring=None):
         data = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-        self._reserve(len(data))
+        integer(len(data), 'size', 0, MAX_BLOB)
         token = uuid4().hex
-        self.blobs[token] = data
-        return {'blob': token, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+        self._transfer_limit()
+        digest = hashlib.sha256(data).hexdigest()
+        self._transfer_result(self.transfers.store(token, data) if retiring is None
+                              else self.transfers.replace(retiring, token, data))
+        return {'blob': token, 'size': len(data), 'sha256': digest}
 
     def _load(self, ref):
-        data = self.blobs.get(ref.get('blob'))
+        token = ref.get('blob')
+        data = self.transfers.read(token, False) if isinstance(token, str) else None
         if data is None or len(data) != ref.get('size') or hashlib.sha256(data).hexdigest() != ref.get('sha256'):
             raise RemoteError('invalid_file_blob', 'File transfer size or digest mismatch')
         return json.loads(data)
@@ -70,56 +86,43 @@ class WorkerFiles:
                     'bytes_written', 'created', 'operation', 'applied_edit_indices') if key in structured}
                 summary = {'status': payload['status'], 'llm_text': 'Original file text retired; operation receipt retained.',
                     'structured': receipt, 'effect_receipt': payload.get('effect_receipt'), 'result_retired': True}
-                data = self.blobs.pop(op.result['blob'])
-                self.reserved -= len(data)
-                op.result = self._store(summary)
+                op.result = self._store(summary, retiring=op.result['blob'])
             return {}
         if method == 'file_upload_begin':
             token = text(args.get('blob'), 'blob', limit=128)
             size = integer(args.get('size'), 'size', 0, MAX_BLOB)
             sha = text(args.get('sha256'), 'sha256', limit=64)
-            if token in self.uploads or token in self.blobs:
-                raise RemoteError('file_transfer_conflict', 'Transfer ID already exists')
-            self._reserve(size)
-            self.uploads[token] = (size, sha, bytearray())
+            self._transfer_limit()
+            self._transfer_result(self.transfers.begin(token, size, sha))
             return {'blob': token}
         if method == 'file_upload_chunk':
             token = text(args.get('blob'), 'blob', limit=128)
-            if token not in self.uploads:
+            if self.transfers.status(token) != 1:
                 raise RemoteError('invalid_file_blob', 'Upload does not exist')
-            size, sha, data = self.uploads[token]
-            offset = integer(args.get('offset'), 'offset', 0, size)
+            offset = integer(args.get('offset'), 'offset', 0, self.transfers.size(token))
             try:
                 chunk = base64.b64decode(args['data'], validate=True)
             except (ValueError, TypeError):
                 raise RemoteError('invalid_file_blob', 'Invalid file chunk encoding') from None
-            if len(chunk) > CHUNK or offset > len(data) or offset + len(chunk) > size:
-                raise RemoteError('invalid_file_blob', 'File chunk exceeds transfer bounds')
-            if offset < len(data):
-                if data[offset:offset + len(chunk)] != chunk:
-                    raise RemoteError('file_transfer_conflict', 'Conflicting repeated file chunk')
-            else:
-                data.extend(chunk)
-            if len(data) == size:
-                if hashlib.sha256(data).hexdigest() != sha:
-                    raise RemoteError('invalid_file_blob', 'File upload digest mismatch')
-                self.blobs[token] = bytes(data)
-                del self.uploads[token]
-            return {'offset': len(data)}
+            self._transfer_result(self.transfers.append(token, offset, chunk))
+            received = self.transfers.received(token)
+            if self.transfers.ready(token):
+                data = self.transfers.read(token, True)
+                self._transfer_result(self.transfers.finish(token, hashlib.sha256(data).hexdigest()))
+            return {'offset': received}
         if method == 'file_blob_read':
-            data = self.blobs.get(args.get('blob'))
-            if data is None:
+            token = args.get('blob')
+            if not isinstance(token, str) or self.transfers.status(token) != 2:
                 raise RemoteError('invalid_file_blob', 'File transfer is unavailable')
-            offset = integer(args.get('offset', 0), 'offset', 0, len(data))
-            return {'data': base64.b64encode(data[offset:offset + CHUNK]).decode('ascii')}
+            offset = integer(args.get('offset', 0), 'offset', 0, self.transfers.size(token))
+            data = self.transfers.chunk(token, offset)
+            if data is None:
+                raise RemoteError('invalid_file_blob', 'File transfer is unavailable or offset exceeds size')
+            return {'data': base64.b64encode(data).decode('ascii')}
         if method == 'file_blob_release':
             token = args.get('blob')
-            data = self.blobs.pop(token, None)
-            if data is not None:
-                self.reserved -= len(data)
-            upload = self.uploads.pop(token, None)
-            if upload is not None:
-                self.reserved -= upload[0]
+            if isinstance(token, str):
+                self.transfers.release(token)
             return {}
         if method == 'file_sync':
             value = self._load(args['payload'])
