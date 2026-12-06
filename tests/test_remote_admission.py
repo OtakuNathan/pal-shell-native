@@ -457,6 +457,67 @@ class SlotQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('detached', self.worker.operations)
         self.assertFalse(self.worker.closed)
 
+    async def test_detach_during_authentication_does_not_publish_or_submit(self):
+        from unittest.mock import patch
+        from pal_shell_worker.client import Connection
+        entered, release, connections = asyncio.Event(), asyncio.Event(), []
+        original = Connection.connect
+        async def blocked(connection):
+            await original(connection)
+            connections.append(connection)
+            entered.set()
+            await release.wait()
+            return connection
+        with patch('pal_shell_remote.slot.Connection.connect', blocked):
+            pending = self.task('submit', {'operation_id': 'detaching', 'cmd': 'printf forbidden', 'wait_ms': 0})
+            await asyncio.wait_for(entered.wait(), 3)
+            closing = asyncio.create_task(self.slot.close())
+            try:
+                await asyncio.sleep(0)
+                self.assertTrue(self.slot.closed)
+            finally:
+                release.set()
+            with self.assertRaises(RemoteError) as error:
+                await pending
+            self.assertEqual(error.exception.effect, 'not_started')
+            await asyncio.wait_for(closing, 3)
+        self.assertTrue(connections[0].closed)
+        self.assertIsNone(self.slot.connection)
+        self.assertNotIn('detaching', self.worker.operations)
+
+    async def test_slot_close_survives_caller_cancel_and_shares_final_drain(self):
+        from unittest.mock import patch
+        entered, release, calls = asyncio.Event(), asyncio.Event(), []
+        original = self.slot._disconnect
+        async def blocked():
+            calls.append(True)
+            entered.set()
+            await release.wait()
+            await original()
+        pending = self.task('hold', {'number': 0})
+        async with asyncio.timeout(3):
+            while not self.started:
+                await asyncio.sleep(.001)
+        with patch.object(self.slot, '_disconnect', blocked):
+            first = asyncio.create_task(self.slot.close())
+            await entered.wait()
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            second = asyncio.create_task(self.slot.close())
+            try:
+                await asyncio.sleep(0)
+                self.assertFalse(second.done())
+            finally:
+                release.set()
+                await asyncio.wait_for(second, 3)
+        self.assertEqual(calls, [True])
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        self.assertEqual(self.slot.transport.native.state, 'Closed')
+        self.assertIsNone(self.slot.connection)
+        self.assertFalse(self.worker.closed)
+
 
 if __name__ == '__main__':
     unittest.main()

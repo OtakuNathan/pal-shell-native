@@ -8,17 +8,12 @@ import os
 from pathlib import Path
 import tempfile
 
-from pal.foundation.fd_lease import FdLease, FdCloseOutcome, FdLeaseInvariantError
 from pal_shell_contracts import Target  # Compatibility export for existing callers.
 from pal_shell_worker.client import Connection, load_private_key
 from pal_shell_worker.protocol import RemoteError
 from .admission import RequestAdmission
 from .capability_cache import capability_summary
-
-
-async def close_connection(connection):
-    await connection.close()
-    return FdCloseOutcome.detached()
+from .transport_owner import TransportOwner
 
 
 class RemoteSlot:
@@ -26,14 +21,13 @@ class RemoteSlot:
         from pal_shell_worker.transport import Executor
         self.executor = executor or Executor()
         self.owns_executor = executor is None
-        self.connection = None
+        self.transport = TransportOwner()
+        self._close_task = None
         from .execution_gate import ExecutionGate
         self.execution = ExecutionGate(config.target)
         self.previous_epoch = None
         self.config = config
-        self.lock = asyncio.Lock()
         self.admission = RequestAdmission()
-        self.lease = None
         self.epoch = None
         self.tunnel = None
         self.tunnel_diagnostics = None
@@ -48,7 +42,14 @@ class RemoteSlot:
         self.probe_details = {}
         self.probed_at = None
         self.expected_offline = False
-        self.closed = False
+
+    @property
+    def connection(self):
+        return self.transport.connection
+
+    @property
+    def closed(self):
+        return self.transport.detached
 
     @staticmethod
     async def _drain_stderr(stream, tail, path):
@@ -104,12 +105,9 @@ class RemoteSlot:
         return preview + (f'; complete SSH stderr: {self.tunnel_stderr_path}' if self.tunnel_stderr_path else '')
 
     async def _disconnect(self):
-        if self.lease:
-            await self.lease.force_revoke_async('transport retired')
-            if not self.lease.closed:
+        if self.connection:
+            if not await self.transport.revoke():
                 raise RemoteError('transport_quarantined', 'Prior transport has not drained')
-            self.lease = None
-        self.connection = None
         if self.tunnel:
             if self.tunnel.returncode is None:
                 self.tunnel.terminate()
@@ -160,17 +158,15 @@ class RemoteSlot:
                                 worker_id=c.worker_id, executor=self.executor)
         try:
             await connection.connect()
+            self.transport.publish(connection)
         except BaseException:
             await connection.close()
             raise
-        self.connection = connection
         if self.epoch and self.epoch != connection.epoch:
             self.previous_epoch = self.epoch
             self.cached = None
         self.epoch = connection.epoch
         self.execution.connected(connection.epoch)
-        self.lease = FdLease('remote_rpc', connection, capacity=32, closer_async=close_connection,
-                             hard_closer_async=close_connection, close_drain_timeout=5)
 
     async def request(self, method, params, epoch=None):
         params = dict(params)
@@ -241,14 +237,14 @@ class RemoteSlot:
         return self.admission.native.view()[1]
 
     async def _request(self, method, params, epoch=None):
-        async with self.lock:
+        async with self.transport.guard():
             if self.closed:
                 raise RemoteError('backend_unavailable', 'Target connection has been detached')
             if self.connection and self.connection.closed:
                 await self._disconnect()
             if epoch and self.epoch and epoch != self.epoch:
                 raise RemoteError('runtime_changed', 'Ticket belongs to another Runtime instance', effect='unknown')
-            if not self.lease:
+            if self.connection is None:
                 try:
                     await self._connect()
                 except ValueError as exc:
@@ -263,29 +259,22 @@ class RemoteSlot:
                     raise
             if epoch and epoch != self.epoch:
                 raise RemoteError('runtime_changed', 'Ticket belongs to another Runtime instance', effect='unknown')
-            lease, connection = self.lease, self.connection
+            connection = self.connection
+            generation = self.transport.generation
             if method in {'submit', 'prepare_privileged', 'commit_privileged', 'session'}:
                 # Bind before sending: an event may arrive before this RPC's
                 # receipt, including on the slot's very first connection.
                 self.execution.bind(params.get('operation_id', ''), connection.epoch)
-            task = asyncio.current_task()
-            loop = asyncio.get_running_loop()
-            try:
-                capability = lease.acquire(operation_id=method,
-                    interrupt=lambda connection, reason: loop.call_soon_threadsafe(task.cancel))
-            except FdLeaseInvariantError as exc:
-                raise RemoteError('transport_unavailable',
-                    'Transport admission changed before sending the request') from exc
+            capability = self.transport.acquire()
         try:
-            result = await capability.call_async(lambda c: c.request(method, params,
-                timeout_ms=max(35000, int(params.get('wait_ms') or 0) + 5000)))
+            result = await self.transport.call(capability, method, params)
             self.last_error = ''
             return result
         finally:
-            await capability.release_async(reuse=not connection.closed)
+            await self.transport.release(capability, reuse=not connection.closed)
             if connection.closed:
-                async with self.lock:
-                    if self.lease is lease:
+                async with self.transport.guard():
+                    if self.transport.generation == generation:
                         await self._disconnect()
 
     async def describe(self, refresh=False, *, wait_ready_ms=0):
@@ -356,7 +345,7 @@ class RemoteSlot:
                 'needs_start': True if self.expected_offline else (False if reachable is True else None)}
 
     async def start(self, action):
-        async with self.lock:
+        async with self.transport.guard():
             argv = self.config.start_actions.get(action)
             if argv is None:
                 raise RemoteError('unsupported_start', 'No such configured start action')
@@ -396,10 +385,15 @@ class RemoteSlot:
                     'returncode': code, 'target': self.config.target,
                     'readiness': 'unverified', **output}
 
-    async def close(self):
-        self.closed = True
-        self.admission.close()
-        async with self.lock:
+    async def _finish_close(self):
+        async with self.transport.guard():
             await self._disconnect()
         if self.owns_executor:
             await self.executor.close()
+
+    async def close(self):
+        self.transport.detach()
+        self.admission.close()
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._finish_close())
+        await asyncio.shield(self._close_task)

@@ -2,6 +2,7 @@
 #include "native/service/remote_gate.hpp"
 #include "native/service/route_registry.hpp"
 #include "native/service/slot_requests.hpp"
+#include "native/bindings/slot_transport.hpp"
 #include "native/contract/receipt.hpp"
 #include <cstdint>
 #include <stdexcept>
@@ -480,6 +481,7 @@ static PyModuleDef definition = {PyModuleDef_HEAD_INIT, "_pal_shell_host", "Nati
 PyMODINIT_FUNC PyInit__pal_shell_host() {
   auto* result = PyModule_Create(&definition);
   if(!result) return nullptr;
+  if(shell_slot_transport::register_type(result)) { Py_DECREF(result); return nullptr; }
   if(PyModule_AddIntConstant(result, "REMOTE_GATE_VERSION", 1) < 0) { Py_DECREF(result); return nullptr; }
   if(PyModule_AddIntConstant(result, "ROUTE_REGISTRY_VERSION", 1) < 0) { Py_DECREF(result); return nullptr; }
   if(PyModule_AddIntConstant(result, "SLOT_REQUEST_VERSION", 1) < 0) { Py_DECREF(result); return nullptr; }

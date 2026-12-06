@@ -1,13 +1,13 @@
 #pragma once
 #include <Python.h>
 #include "native/service/client_requests.hpp"
+#include "native/bindings/python_refs.hpp"
 #include <memory>
 #include <new>
 #include <utility>
 
 namespace shell_client {
-struct PyRelease { void operator()(PyObject* value) const noexcept { Py_XDECREF(value); } };
-using Owned = std::unique_ptr<PyObject, PyRelease>;
+using Owned = pal::shell::python::Owned;
 using Requests = pal::shell::service::ClientRequests<Owned>;
 struct Client {
   PyObject_HEAD

@@ -63,6 +63,8 @@ Shell Host Owner (native, 独立服务边界)
 
 **Local 和 Remote 不再是两套业务实现。** Local 仍可以是独立进程，只是 transport 不同；Remote 使用同一 worker domain，但连接、generation、admission 来自既有认证边界。Role/Bunshin 仍使用分离的最小权限 local owner，不获取 resident remote target 权限。Shell sidecar 不能进入 Pal 常驻模块，两个进程不能直接共享指针。
 
+语言分工以用户确认的“C++ 做主角、Python 做配角”为准：C++ 主导核心业务状态、执行流程、资源生命周期与并发控制；Python 保留工具声明、配置、宿主 callback、必要的平台/受保护边界适配。Phase 6 验收仍覆盖本文全部对应要求，Python 文件清零不作为完成条件。
+
 管理员授权 capability 维持独立受保护边界，沿当前已验证的授权/helper 合同；普通 engine 不获得它，本轮不修改 OS 授权配置、不扩大受批准操作范围。0.9.1 的 target-0 提权已只委托明确配置且同机认证的 worker，未配置则拒绝，无直接 sudo fallback。
 
 ### 工程约束
@@ -1695,3 +1697,72 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
 - Channel/Loop shared lifetime、Slot connection/reconnect/FdLease、Host
   receipt/observation orchestration 仍有后续工作；Phase 6 的单一 Native
   File authority 也未完成。本批只收口实际 client waiter ownership。
+
+### Native Slot connection generations, call scopes and close authority
+
+- 实际 RemoteSlot 的 Python FdLease 被 native/service/SlotTransport 替换。
+  native 独占 owning Connection/actor Task 引用、单调 connection generation、
+  capability ID、32项调用预算、调用中状态、撤销通知与物理关闭权威。
+  Python _Capability 仅传递同一 owner 的 opaque identity；foreign scope、
+  old generation、重复 cleanup/close receipt 不能退役新连接。
+- Jacquard SlotTransport 区分 Closed/Open/Retiring/Closing/Revoking/
+  Joining/Quarantined；TransportCapability 区分 Live/Calling、取消与
+  tombstone 的 idle/calling、Released。退出调用不等于归还 capability；
+  force 先 tombstone/interrupt，必须 inflight=0 才能一次性进入 Joining。
+  只有实际 Connection.close 完成后的 exact-generation receipt 才清空
+  owning resource 并允许下一代；drain timeout/close failure 进入不可重连
+  的 quarantine，不再尝试物理关闭。迟到调用退出仍可退还旧 capability。
+- SlotAttachment 的 native detach fence 拒绝新 admission/publication。
+  已完成认证但尚未 publish 的连接遇 detach 时显式 close，不提交业务
+  RPC。Target detach 不等于先前已接纳请求的结果失效，ready confirmation
+  可按原顺序完成；existing session/Worker 不随 Hub detach 终止。
+- Slot connect/disconnect/start 的 Python asyncio.Lock 移除，复用 native
+  SlotRequests 单容量 FIFO scope，保留无 timeout、取消已授 grant 时
+  归还 scope 的语义。普通并发 RPC 在借用后退出串行 scope，仍可32项
+  独立执行。connection/closed 只提供 native 只读视图，epoch/probe/cache
+  和 SSH process/diagnostics orchestration 尚在 Python。
+- GC-aware _pal_shell_host.SlotTransport 访问 resource/actor/type/registry；
+  open/quarantined graph 另有真实 native intrusive lifetime root 与 owning
+  Python ref，单靠 module-generation GC 不会隐式关闭它。只有已确认
+  Closed 才移除 root；quarantine 的保留是 ownership，不是故障清理泄漏
+  的假成功。ABI thread-state ID 校验限制可变操作到原 owner lane；GIL
+  仅保护 Python ref 访问。该 pin 不授予调用权限，generation/capability
+  clock 继续决定 access。共同 PyObject ref RAII 与 ClientRequests 复用。
+- Python adapter 只执行 Connection.request/close、等待 quiescence、通知
+  interrupt 和 shielded close Task。Slot close caller 取消不取消真实 drain，
+  多个 caller 等同一个结果。中断保留旧 call_soon_threadsafe 排队顺序，
+  避免将已 ready 的确认改成取消；native actor refs/notification identities
+  仍控制通知归属。旧 FdLease recursive detached-value 检查在这条实际
+  Connection 路径由既有 MessagePack decode 边界保证，不复制通用 Pal
+  FdLease，也不改变其他 Pal resource owner。
+- SLOT_TRANSPORT_VERSION=1 加入 hooks、Hub startup 和 adapter 检查。
+  native -fno-exceptions fixture 验证 quiescence/unique physical start、
+  stale cleanup/receipt、旧 tombstone 跨 generation、graceful retire、
+  quarantine、detach、32项容量与 uint64 末值；ABI 仍显式翻译 C++
+  allocation exceptions，不据此宣称整个 Hub 是 exception-disabled。
+- Python 专项覆盖 native pin、closed actor/Future cycle GC、跨线程拒绝、
+  module-generation GC 下 quarantine 保留、真实 adapter drain timeout /
+  close failure 不重试、foreign/stale scope、cancelled grant、shared drain、
+  ready reply、认证期间 detach 和 Slot close caller cancel。隔离失败
+  fixture 使用 subprocess，不在主测试进程撤销真实 quarantine pin。
+  Host 对当时实际使用的 Pal FdLease adapter 做 normal/ready/cancel-one/
+  retire/quiesce/force/capacity 七类对拍：结果、error/effect、close 次数
+  与执行时机一致，物理 close 前 resource 自证 active calls 已清空。
+- 三个模型均检查实际 .inc emitter relation drift、TypeOK/NoStuck；
+  guarded TLC 验证 quiescent/once-only close、current generation 与 attached
+  admission，去掉相应 guard 的 mutant 均给出预期 counterexample。
+  这些有限模型不扩展成整个 Hub/SSH/跨进程交付的形式化证明。
+- modern/legacy Release 构建、纯 native fixture 通过；modern CTest85/85，
+  Worker 全集217 passed / 2 skipped，最终 Host 全集275 passed / 1 skipped
+  （158.08s）。工作区 prefix 安装后专项31 passed；Valgrind native fixture
+  0 errors，85 allocations 全释放、退出0 bytes。quarantine subprocess
+  的有意保留 graph 不计作“整个解释器退出0 bytes”的证据。
+- wheel 只安装 Worker/native modules，owner facade 来自单独 plugin。
+  修正 cibuildwheel owner tests 的入口：专用 runner 仅显式添加
+  pal_plugin 源路径，未添加源 Worker 或 build 路径来冒充 wheel。
+  本地用安装到工作区 prefix 的 native artifacts，在无原 pal_plugin /
+  Pal 源路径的环境运行该入口，19项 owner/facade测试通过；此证据不
+  冒充已运行跨平台 cibuildwheel。原 Portal __module__ warnings 仍存在。
+- 此增量没有把 Hub sidecar、SSH 建立、epoch/reconcile/poll 或 Host
+  receipt/observation 全部迁为 C++ 服务；Channel/Loop shared lifetime 和
+  Phase 6 单一 Native File authority 也仍在清单中。Phase 4/5/6 未完成。

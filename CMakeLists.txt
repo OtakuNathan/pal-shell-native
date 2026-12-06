@@ -143,6 +143,17 @@ install(TARGETS pal-shell-privileged RUNTIME DESTINATION libexec COMPONENT nativ
 endif()
 
 if(BUILD_TESTING)
+  foreach(machine IN ITEMS slot_transport transport_capability slot_attachment)
+    add_executable(shell_${machine}_emit "${jacquard_SOURCE_DIR}/tools/emit_tla.cpp")
+    target_compile_definitions(shell_${machine}_emit PRIVATE SM_DEF="native/domain/${machine}.inc")
+    target_link_libraries(shell_${machine}_emit PRIVATE pal-shell-worker-state)
+  endforeach()
+  add_executable(shell_slot_transport_test tests/slot_transport.cpp)
+  target_link_libraries(shell_slot_transport_test PRIVATE pal-shell-worker-state)
+  if(NOT MSVC)
+    target_compile_options(shell_slot_transport_test PRIVATE -fno-exceptions)
+  endif()
+  add_test(NAME shell_slot_transport COMMAND shell_slot_transport_test)
   add_executable(shell_client_waiter_emit "${jacquard_SOURCE_DIR}/tools/emit_tla.cpp")
   target_compile_definitions(shell_client_waiter_emit PRIVATE SM_DEF="native/domain/client_waiter.inc")
   target_link_libraries(shell_client_waiter_emit PRIVATE pal-shell-worker-state)
@@ -582,6 +593,16 @@ if(PAL_SHELL_NATIVE_DOMAIN)
       "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_session_clock_relation.py"
       "$<TARGET_FILE:shell_session_clock_emit>" "${CMAKE_CURRENT_SOURCE_DIR}/spec/session")
     if(PAL_SHELL_TLA_JAR)
+      add_test(NAME shell_slot_transport_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_slot_transport_emit>" "${PAL_SHELL_TLA_JAR}" ShellSlotTransport QuiescentClose)
+      add_test(NAME shell_transport_capability_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_transport_capability_emit>" "${PAL_SHELL_TLA_JAR}" ShellTransportCapability OnlyCurrent)
+      add_test(NAME shell_slot_attachment_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_slot_attachment_emit>" "${PAL_SHELL_TLA_JAR}" ShellSlotAttachment OnlyAttached)
+      set_tests_properties(shell_slot_transport_tlc shell_transport_capability_tlc shell_slot_attachment_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_client_waiter_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_client_waiter_emit>" "${PAL_SHELL_TLA_JAR}" ShellClientWaiter OnlyCurrent)
