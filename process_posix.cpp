@@ -1,18 +1,16 @@
 #include "process_posix.h"
 #include "native/io/posix_wait_status.hpp"
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <cerrno>
 #include <cstdlib>
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <stdexcept>
-#include <system_error>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <vector>
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
@@ -35,18 +33,19 @@ struct Fds {
     for(auto& item : values)
       if(item == fd) item = -1;
   }
-  void add(int fd) {
-    values.at(count++) = fd;
-    if(fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) throw std::system_error(errno, std::generic_category());
+  int add(int fd) noexcept {
+    values[count++] = fd;
+    return fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ? errno : 0;
   }
-  void pair(int first, int second) {
-    values.at(count++) = first;
-    values.at(count++) = second;
-    if(fcntl(first, F_SETFD, FD_CLOEXEC) || fcntl(second, F_SETFD, FD_CLOEXEC)) throw std::system_error(errno, std::generic_category());
+  int pair(int first, int second) noexcept {
+    values[count++] = first;
+    values[count++] = second;
+    if(fcntl(first, F_SETFD, FD_CLOEXEC) || fcntl(second, F_SETFD, FD_CLOEXEC)) return errno;
+    return 0;
   }
-  void pipe(int (&pair)[2]) {
-    if(::pipe(pair)) throw std::system_error(errno, std::generic_category());
-    this->pair(pair[0], pair[1]);
+  int pipe(int (&pair)[2]) noexcept {
+    if(::pipe(pair)) return errno;
+    return this->pair(pair[0], pair[1]);
   }
 };
 [[noreturn]] void fail_child(int error_fd) {
@@ -55,21 +54,40 @@ struct Fds {
   while(::write(error_fd, &error, sizeof(error)) < 0 && errno == EINTR) {}
   _exit(127);
 }
-std::vector<int> inherited_fds() {
+struct DescriptorList {
+  struct Free { void operator()(int* p) const noexcept { std::free(p); } };
+  std::unique_ptr<int, Free> values;
+  std::size_t count = 0, capacity = 0;
+  bool append(int fd) noexcept {
+    if(count == capacity) {
+      const auto next = capacity ? capacity * 2 : 32;
+      if(next < capacity || next > SIZE_MAX / sizeof(int)) return false;
+      auto* allocated = static_cast<int*>(std::realloc(values.get(), next * sizeof(int)));
+      if(!allocated) return false;
+      (void)values.release();
+      values.reset(allocated);
+      capacity = next;
+    }
+    values.get()[count++] = fd;
+    return true;
+  }
+};
+std::variant<DescriptorList, SpawnFailure> inherited_fds() {
   DIR* directory = opendir("/dev/fd");
-  if(!directory) throw std::system_error(errno, std::generic_category());
+  if(!directory) return SpawnFailure{errno};
   std::unique_ptr<DIR, decltype(&closedir)> owned(directory, &closedir);
-  std::vector<int> result;
+  DescriptorList result;
   while(auto* entry = readdir(directory)) {
     char* end = nullptr;
     long fd = std::strtol(entry->d_name, &end, 10);
-    if(end != entry->d_name && *end == '\0' && fd > 2) result.push_back(static_cast<int>(fd));
+    if(end != entry->d_name && *end == '\0' && fd > 2)
+      if(!result.append(static_cast<int>(fd))) return SpawnFailure{ENOMEM};
   }
   return result;
 }
 }
 
-Child spawn_child(const std::string& shell, const std::string& command, const std::string& cwd, bool tty, int stdout_fd, int stderr_fd, bool capture,
+SpawnOutcome spawn_child_outcome(const std::string& shell, const std::string& command, const std::string& cwd, bool tty, int stdout_fd, int stderr_fd, bool capture,
                   bool allow_privilege, int stdin_fd) {
   Fds owned;
   int output[2] = {-1, stdout_fd}, exec_error[2];
@@ -79,32 +97,34 @@ Child spawn_child(const std::string& shell, const std::string& command, const st
     winsize size{};
     size.ws_row = 24;
     size.ws_col = 80;
-    if(openpty(&output[0], &output[1], nullptr, nullptr, &size)) throw std::system_error(errno, std::generic_category());
-    owned.pair(output[0], output[1]);
+    if(openpty(&output[0], &output[1], nullptr, nullptr, &size)) return SpawnFailure{errno};
+    if(auto error = owned.pair(output[0], output[1])) return SpawnFailure{error};
     input = output[1];
   } else {
     input = stdin_fd;
     if(input < 0) {
       input = open("/dev/null", O_RDONLY | O_CLOEXEC);
-      if(input < 0) throw std::system_error(errno, std::generic_category());
-      owned.add(input);
+      if(input < 0) return SpawnFailure{errno};
+      if(auto error = owned.add(input)) return SpawnFailure{error};
     }
     if(capture) {
-      owned.pipe(output);
-      owned.pipe(errors);
+      if(auto error = owned.pipe(output)) return SpawnFailure{error};
+      if(auto error = owned.pipe(errors)) return SpawnFailure{error};
     }
   }
-  owned.pipe(exec_error);
-  const auto descriptors = inherited_fds();
-  const int* close_list = descriptors.data();
-  const auto close_count = descriptors.size();
+  if(auto error = owned.pipe(exec_error)) return SpawnFailure{error};
+  auto inherited = inherited_fds();
+  if(auto failure = std::get_if<SpawnFailure>(&inherited)) return *failure;
+  const auto& descriptors = std::get<DescriptorList>(inherited);
+  const int* close_list = descriptors.values.get();
+  const auto close_count = descriptors.count;
   const char* shell_path = shell.c_str();
   const char* directory = cwd.c_str();
   // Approved launchers must not execute an account's login startup scripts.
   char* const argv[] = {const_cast<char*>(shell_path), const_cast<char*>(allow_privilege ? "-c" : "-lc"), const_cast<char*>(command.c_str()), nullptr};
   const int error_output = tty ? output[1] : errors[1];
   pid_t pid = fork();
-  if(pid < 0) throw std::system_error(errno, std::generic_category());
+  if(pid < 0) return SpawnFailure{errno};
   if(pid == 0) {
 #ifdef __linux__
     // Set this only in the child: the trusted parent must still be able to
@@ -135,11 +155,11 @@ Child spawn_child(const std::string& shell, const std::string& command, const st
       kill(pid, SIGKILL);
     }
     while(waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
-    throw std::system_error(error ? error : EIO, std::generic_category(), "shell spawn");
+    return SpawnFailure{error ? error : EIO, true};
   }
   if(output[0] >= 0) owned.keep(output[0]);
   if(errors[0] >= 0) owned.keep(errors[0]);
-  return {pid, output[0], errors[0]};
+  return Child{pid, output[0], errors[0]};
 }
 
 int observe_exit(pid_t pid) {
@@ -147,11 +167,6 @@ int observe_exit(pid_t pid) {
   int result;
   do { result = waitid(P_PID, pid, &info, WEXITED | WNOWAIT); } while(result < 0 && errno == EINTR);
   return result == 0 ? 0 : errno;
-}
-int reap_child(pid_t pid) {
-  auto result = ::pal::shell::io::collect_wait_status(pid);
-  if(auto failure = std::get_if<::pal::shell::io::WaitStatusFailure>(&result)) throw std::system_error(failure->error, std::generic_category(), "reap child");
-  return std::get<::pal::shell::io::RawWaitStatus>(result).value;
 }
 void signal_child(pid_t pid, int terminal, int signo) {
   if(pid <= 0) return;

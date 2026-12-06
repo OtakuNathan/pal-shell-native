@@ -956,3 +956,111 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   2 skipped；host 270 passed / 2 skipped（pal-native-core 当前工作树
   `1dd8d0f5`，非此前记录的配对 commit）；fixture ASan/UBSan 2/2（含
   leak检测）、TSan 3/3。未上线，未改 macOS/Windows 路径。
+
+### Engine launch admission typed outcome
+
+- 实际 `Engine::launch` 的 stdin/PTY、budget、timeout、NUL 和命令路径
+  admission 使用 `LaunchAdmission`，纯校验不分配、不提交、不抛异常；
+  OS adapter 仍负责绝对路径解释。已有调用边界暂将拒绝翻译成原异常及诊断。
+- 保留多项参数同时非法时的原拒绝顺序，以及有 stdin 但内容为空的语义。
+  编译期 fixture 在 exception-disabled domain target 验证边界与优先级。
+- 本机 modern 构建及 CTest 56/56 通过；legacy 构建及 CTest 5/5 通过。
+  这不是整个 Engine exception-disabled 验收，spawn、timer/poll 初始化
+  及公开兼容边界仍需迁移；Common Worker/Python journal 所有权未改变。
+
+### POSIX spawn typed OS failures
+
+- `spawn_child_outcome` 返回 Child/SpawnFailure，pipe/PTY/open/fcntl、
+  descriptor enumeration、fork 与 exec handshake 的 OS 失败不再抛异常。
+  Engine 的实际启动路径直接消费该 outcome；Windows 保持原平台路径。
+- 失败保持 RAII fd 释放；handshake 失败保留原 child kill/reap 顺序。
+  兼容 `spawn_child` API 保留原 system_error 类型和诊断。
+- 新增实际 spawn fixture，反复测试 exec ENOENT 后 fd 数量和无遗留 child，
+  验证 cwd 失败及成功退出码。分配、InputFile、线程和 libuv 初始化仍有
+  exception 边界，不能据此宣告整个 Engine noexception 完成。
+- 本机 modern CTest 57/57、legacy CTest 6/6 通过（包括实际 Engine
+  exit/cancel race 和 backend 回归）；本轮未重跑完整 Pal host/worker pytest。
+
+### POSIX input resource typed acquisition
+
+- `InputFile::create` 使用 nothrow owner allocation，返回 owning value 或
+  `InputCreateFailure`（allocation/file/descriptor/write）；错误释放已经取得的
+  FILE，Engine 实际启动路径直接消费 outcome，在 spawn 前拒绝失败输入。
+- helper 的兼容构造路径仍保留异常翻译，Windows 保留原实现。未改授权、
+  stdin 内容或生命周期；本项不表示全 Engine noexception 已完成。
+- Linux fixture 自身以 `-fno-exceptions` 编译，验证空输入、内嵌 NUL、
+  200k 输入、CLOEXEC，以及注入 ENOSPC 后重复创建不泄漏 fd；实际 Engine
+  的 ENOSPC 请求返回 failed/无 returncode，检查命令的 marker 未创建。
+- 本机 modern CTest 58/58、legacy CTest 7/7 通过；未重跑完整平台或
+  Pal host/worker pytest。下一个实际异常路径为 libuv poll/timer 初始化。
+
+### Poll registration typed outcomes and callback retirement
+
+- `arm` 返回 `PollArmOutcome`，显式携带 libuv 错误码。POSIX live
+  callback 的 rearm 失败不再抛过 C callback：owner 保留错误、清空未发送
+  input、关闭失败 watcher、取消进程并进入既有 settle/join 路径。
+- PTY write 的 arm 失败也消费结果并返回请求错误，不能伪造 input_accepted。
+  初始化 poll 的兼容 rollback 边界暂仍将 arm 失败翻译为异常；poll
+  allocation/init 和 timer allocation/init 尚未完成 typed acquisition。
+- 新增真实 Engine fixture，用 wrapped uv_poll_start 分别注入第一次
+  注册失败和 stdout callback 再注册失败，验证错误可见、Engine close
+  完成、callback error 为零。Windows 只更改 arm 返回值及消费，未作平台验收。
+- 本机 modern CTest 59/59、legacy CTest 8/8 通过；完整 host/worker
+  pytest 和其他平台未重跑。
+
+### POSIX poll resource acquisition
+
+- POSIX poll 返回 owning registry handle 或 `PollCreateFailure`，涵盖
+  nothrow allocation、F_GETFL/F_SETFL、uv_poll_init 和 arm。失败同步关闭
+  尚未初始化的 fd；已初始化 handle 通过原 close callback 归还 lifetime pin。
+- Engine spawn 直接消费 typed result，第二个 watcher 失败时退役第一个
+  watcher 并回收 child。共享 rollback 先释放 descriptors/handles/timers，
+  再 reap，避免 reap 错误跳过资源清理；timer 和 reap 兼容异常边界仍待迁移。
+- 故障 fixture 扩展为第一/第二 watcher 初始化失败、第一/第二注册失败，
+  及运行中 callback rearm 失败；未改变 Windows poll 创建路径。
+- 本机 modern CTest 59/59、legacy 8/8 通过。poll fault fixture Valgrind
+  0 errors，definite/indirect/possible lost 均为 0；200 bytes still reachable。
+  未重跑完整 host/worker pytest 或跨平台矩阵。
+
+### Timer typed acquisition and owner-local list
+
+- timer 创建返回 allocation/init/start typed failure，Session 使用同 owner
+  intrusive list 保留原插入顺序，取消/完成/rollback 不再分配 vector 副本。
+  uv_close callback 仍是归还 lifetime pin 和销毁 Timer 的唯一位置。
+- spawn 直接处理 wait/deadline timer failure；read wait 返回明确错误；
+  kill timer 失败直接 SIGKILL；watch 创建失败撤销 watching；deadline
+  重新注册失败显式停止进程，避免丢失有限 deadline 后继续无限运行。
+- rollback 先释放资源再 reap，reap 前消费 pid，避免异常引起二次回收。
+  allocator/FF/thread、公开 API、Windows 平台与 reap 的兼容异常仍存在。
+- 新 fixture 注入第一/第二 timer init/start 失败，覆盖 wait/deadline
+  部分初始化及 Engine close。运行中 watch/extend/kill 的新增故障分支
+  仍需专门注入测试，不能用本 fixture 替代这一验证。
+- 本机 modern CTest 60/60、legacy 9/9 通过。timer startup fault fixture
+  Valgrind 0 errors、0 definite/indirect/possible lost bytes，200 bytes
+  still reachable；未重跑跨平台及完整 host/worker pytest。
+
+### Live timer failure verification and clock submission outcome
+
+- timer fixture 现分别在背景 session 已发布后注入 init/start 失败，覆盖
+  read wait、watch、extend、watch+extend、terminate/kill timer 共 10 条路径。
+  验证 read/watch 失败后仍可 read/re-watch，失败 watch 不保留 watching；
+  deadline 重新注册失败后取消进程，kill timer 失败也能形成真实 terminal。
+- Engine startup 的 clock 拒绝直接返回 `EngineClockOutcome`，不再创建
+  runtime_error；request_stop 直接消费 timer outcome，去除多余 catch。
+- 扩展后的 timer fixture Valgrind 0 errors、0 definite/indirect/possible
+  lost bytes，200 bytes still reachable（该次在移除 clock 异常翻译前运行）。
+- 最终改动本机 modern CTest 60/60、legacy CTest 9/9 通过；完整
+  worker/host pytest、平台矩阵及整个 Engine noexception build 尚未验收。
+
+### Exception-disabled POSIX process boundary
+
+- `process_posix.cpp` 以 `-fno-exceptions` 实际编译；throwing spawn/reap
+  兼容入口移到 `process_posix_compat.cpp`。目标文件 undefined symbols 仅为
+  libc/POSIX 调用，没有 C++ exception runtime 或 allocator 依赖。
+- inherited fd 列表使用 checked realloc owner，分配失败在 fork 前返回
+  ENOMEM。实际 spawn fixture 注入分配失败，验证无 handshake、无 fd 泄漏。
+- Engine startup rollback 消费 typed wait status，reap 失败作为独立错误
+  返回，不丢失 unknown；资源释放及 pid 消费先于 wait status 检查。
+- 此项只验收 POSIX process translation unit；完整 runtime.cpp 的 FF、
+  thread、公开 ABI 和 Windows 异常边界仍未完成，不等于 Phase 2 完成。
+- 最终本机 modern CTest 60/60、legacy CTest 9/9 通过；未验收其他平台。

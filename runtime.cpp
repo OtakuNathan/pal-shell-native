@@ -9,6 +9,9 @@
 #include "native/domain/session_lookup.hpp"
 #include "native/domain/local_state_rejection.hpp"
 #include "native/domain/engine_admission_outcome.hpp"
+#include "native/domain/launch_admission.hpp"
+#include "native/io/poll_arm.hpp"
+#include "native/io/timer_create.hpp"
 #include "native/domain/bounded_id_source.hpp"
 #include "native/contract/identity.hpp"
 #ifdef PAL_SHELL_GENERATED_CLOCK
@@ -96,6 +99,7 @@ struct Engine::Impl {
     RequestIdentity request;
     bool initial;
     id_t generation = 0;
+    Timer* next = nullptr;
   };
   using ExitStatus = ::pal::shell::domain::ExitStatus;
   struct Session {
@@ -123,7 +127,7 @@ struct Engine::Impl {
     std::optional<std::string> stdin_text;
     Poll* output = nullptr;
     Poll* errors = nullptr;
-    std::vector<Timer*> timers;
+    Timer* timers = nullptr;
     std::thread waiter;
     ff::lite_ptr<ff::flow_controller> controller = ff::make_lite_ptr<ff::flow_controller>();
     ProcessAwaitable* awaitable = nullptr;
@@ -205,7 +209,7 @@ struct Engine::Impl {
       session->awaitable = this;
       std::optional<std::string> failure;
       try {
-        if(auto output_failure = session->owner->spawn(session.view())) failure = output_failure->diagnostic();
+        if(auto output_failure = session->owner->spawn(session.view())) failure = std::visit([](const auto& error) { return std::string(error.diagnostic()); }, *output_failure);
       } catch(const std::exception& e) {
         // Remaining allocator/process/library exception boundary.
         failure = e.what();
@@ -518,14 +522,18 @@ struct Engine::Impl {
     else require_lifecycle_transition(retired_sessions.insert(sessions.extract(found)).inserted);
   }
   void cancel_timer(SessionView s, TimerKind kind) {
-    for(auto* t : std::vector<Timer*>(s->timers))
+    for(auto* t = s->timers; t;) {
+      auto* next = t->next;
       if(t->kind == kind) close_timer(t);
+      t = next;
+    }
   }
-  void reset_deadline(SessionView s) {
+  ::pal::shell::io::TimerCreateOutcome reset_deadline(SessionView s) {
     cancel_timer(s, TimerKind::deadline);
     const auto clock = now();
     const auto deadline = s->lifecycle.view().deadline;
-    if(deadline) timer(s, TimerKind::deadline, deadline > clock ? deadline - clock : 0);
+    if(deadline) return timer(s, TimerKind::deadline, deadline > clock ? deadline - clock : 0);
+    return std::nullopt;
   }
   static void advance_observation(SessionView session) noexcept {
     auto next = ::pal::shell::domain::next_event_sequence(session->event_sequence);
@@ -618,7 +626,10 @@ struct Engine::Impl {
   }
   static void close_timer(Timer* timer) {
     auto session = timer->owner->live_session(timer->session_id);
-    std::erase(session->timers, timer);
+    auto** link = &session->timers;
+    while(*link && *link != timer) link = &(*link)->next;
+    require_lifecycle_transition(*link == timer);
+    *link = timer->next;
     uv_timer_stop(&timer->handle);
     uv_close(reinterpret_cast<uv_handle_t*>(&timer->handle), [](uv_handle_t* handle) {
       auto* t = static_cast<Timer*>(handle->data);
@@ -628,21 +639,21 @@ struct Engine::Impl {
       owner->handle_closed(id);
     });
   }
-  void timer(SessionView s, TimerKind kind, id_t ms, RequestIdentity request = {}, bool initial = false) {
-    auto* value = new Timer{{}, this, s->id, kind, request, initial, s->lifecycle.view().generation};
+  ::pal::shell::io::TimerCreateOutcome timer(SessionView s, TimerKind kind, id_t ms, RequestIdentity request = {}, bool initial = false) {
+    using ::pal::shell::io::TimerCreateFailure;
+    using ::pal::shell::io::TimerCreateStage;
+    auto* value = new(std::nothrow) Timer{{}, this, s->id, kind, request, initial, s->lifecycle.view().generation};
+    if(!value) return TimerCreateFailure{TimerCreateStage::allocation, UV_ENOMEM};
     int code = uv_timer_init(&loop, &value->handle);
     if(code) {
       delete value;
-      throw std::runtime_error(uv_strerror(code));
+      return TimerCreateFailure{TimerCreateStage::initialization, code};
     }
     value->handle.data = value;
     require_lifecycle_transition(s->lifetime.pin());
-    try {
-      s->timers.push_back(value);
-    } catch(...) {
-      close_timer(value);
-      throw;
-    }
+    auto** tail = &s->timers;
+    while(*tail) tail = &(*tail)->next;
+    *tail = value;
     uv_update_time(&loop);
     code = uv_timer_start(
         &value->handle,
@@ -672,8 +683,9 @@ struct Engine::Impl {
         ms, 0);
     if(code) {
       close_timer(value);
-      throw std::runtime_error(uv_strerror(code));
+      return TimerCreateFailure{TimerCreateStage::registration, code};
     }
+    return std::nullopt;
   }
   void capture_output(SessionView s, std::span<const char> bytes, bool error_stream) {
     if(!s->error.empty()) return;
@@ -698,7 +710,7 @@ struct Engine::Impl {
     }
   }
 #ifdef _WIN32
-  void arm(Poll* p) {
+  ::pal::shell::io::PollArmOutcome arm(Poll* p) {
     const int code = uv_timer_start(
         &p->handle,
         [](uv_timer_t* h) {
@@ -726,7 +738,7 @@ struct Engine::Impl {
           }
         },
         0, 10);
-    if(code) throw std::runtime_error(uv_strerror(code));
+    return ::pal::shell::io::poll_arm_outcome(code);
   }
   Poll* poll(SessionView s, int fd, bool error) {
     auto* value = new Poll{{}, this, s->id, fd, error};
@@ -739,7 +751,7 @@ struct Engine::Impl {
     value->handle.data = value;
     require_lifecycle_transition(s->lifetime.pin());
     try {
-      arm(value);
+      if(auto failure = arm(value)) throw std::runtime_error(failure->diagnostic());
     } catch(...) {
       close_poll(value);
       throw;
@@ -747,7 +759,7 @@ struct Engine::Impl {
     return value;
   }
 #else
-  void arm(Poll* p) {
+  ::pal::shell::io::PollArmOutcome arm(Poll* p) {
     int events = UV_READABLE;
     auto bound_session = live_session(p->session_id);
     if(!p->error && bound_session->tty && !bound_session->input.empty()) events |= UV_WRITABLE;
@@ -782,54 +794,132 @@ struct Engine::Impl {
         if(poll->error) close_poll(std::exchange(session->errors, nullptr));
         else close_poll(std::exchange(session->output, nullptr));
         owner->settle(session.view());
-      } else owner->arm(poll);
+      } else if(auto failure = owner->arm(poll)) {
+        // The callback must retire the failed watcher on its owning lane;
+        // never propagate an OS registration failure through libuv's C ABI.
+        owner->poll_arm_failed(session.view(), poll, *failure);
+      }
     });
-    if(code) throw std::runtime_error(uv_strerror(code));
+    return ::pal::shell::io::poll_arm_outcome(code);
   }
-  Poll* poll(SessionView s, int fd, bool error) {
-    auto* value = new Poll{{}, this, s->id, fd, error};
-    if(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) {
+  using PollOutcome = std::variant<Poll*, ::pal::shell::io::PollCreateFailure>;
+  PollOutcome poll(SessionView s, int fd, bool error) {
+    using ::pal::shell::io::PollCreateStage;
+    using ::pal::shell::io::PollCreateFailure;
+    auto* value = new(std::nothrow) Poll{{}, this, s->id, fd, error};
+    if(!value) {
+      ::close(fd);
+      return PollCreateFailure{PollCreateStage::allocation, UV_ENOMEM};
+    }
+    const int flags = fcntl(fd, F_GETFL);
+    if(flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+      const int code = errno;
       delete value;
       ::close(fd);
-      throw std::runtime_error("nonblocking setup failed");
+      return PollCreateFailure{PollCreateStage::nonblocking, code};
     }
     int code = uv_poll_init(&loop, &value->handle, fd);
     if(code) {
       delete value;
       ::close(fd);
-      throw std::runtime_error(uv_strerror(code));
+      return PollCreateFailure{PollCreateStage::initialization, code};
     }
     value->handle.data = value;
     require_lifecycle_transition(s->lifetime.pin());
-    try {
-      arm(value);
-    } catch(...) {
+    if(auto failure = arm(value)) {
       close_poll(value);
-      throw;
+      return PollCreateFailure{PollCreateStage::registration, failure->code};
     }
     return value;
   }
 #endif
-  std::optional<::pal::shell::io::OutputCreateFailure> spawn(SessionView s) {
+  void poll_arm_failed(SessionView s, Poll* poll, ::pal::shell::io::PollArmFailure failure) {
+    s->error = failure.diagnostic();
+    s->input.clear();
+    if(poll->error) close_poll(std::exchange(s->errors, nullptr));
+    else close_poll(std::exchange(s->output, nullptr));
+    s->controller->cancel(true);
+    settle(s);
+  }
+  using SpawnError = std::variant<EngineClockOutcome, ::pal::shell::io::OutputCreateFailure, ::pal::shell::io::TimerCreateFailure
+#ifndef _WIN32
+                                 , ::pal::shell::io::WaitStatusFailure, SpawnFailure, InputCreateFailure, ::pal::shell::io::PollCreateFailure
+#endif
+                                 >;
+  std::optional<SpawnError> spawn(SessionView s) {
     auto output = OutputFiles::create(output_dir, s->inline_limit != 0);
     if(auto failure = std::get_if<::pal::shell::io::OutputCreateFailure>(&output)) return *failure;
     s->files = std::get<std::unique_ptr<OutputFiles>>(std::move(output));
     std::unique_ptr<InputFile> input;
     if(s->stdin_text) {
+#ifdef _WIN32
       input = std::make_unique<InputFile>(*s->stdin_text);
+#else
+      auto prepared = InputFile::create(*s->stdin_text);
+      if(auto failure = std::get_if<InputCreateFailure>(&prepared)) return *failure;
+      input = std::get<std::unique_ptr<InputFile>>(std::move(prepared));
+#endif
       s->stdin_text.reset();
     }
+#ifdef _WIN32
     Child child =
         spawn_child(s->shell, s->command, s->cwd, s->tty, s->files->out, s->files->err, s->capture.limited(), s->allow_privilege, input ? input->fd() : -1);
+#else
+    auto outcome = spawn_child_outcome(s->shell, s->command, s->cwd, s->tty, s->files->out, s->files->err,
+                                       s->capture.limited(), s->allow_privilege, input ? input->fd() : -1);
+    if(auto failure = std::get_if<SpawnFailure>(&outcome)) return *failure;
+    Child child = std::get<Child>(outcome);
+#endif
     s->pid = child.pid;
+    auto rollback = [&]() -> std::optional<SpawnError> {
+      if(s->pid <= 0) return std::nullopt;
+      signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL);
+      // Release every acquired descriptor/handle even if wait status is unavailable.
+      if(child.output >= 0) ::close(std::exchange(child.output, -1));
+      if(child.error >= 0) ::close(std::exchange(child.error, -1));
+      close_poll(std::exchange(s->output, nullptr));
+      close_poll(std::exchange(s->errors, nullptr));
+      while(s->timers) close_timer(s->timers);
+#ifdef _WIN32
+      reap_child(std::exchange(s->pid, -1));
+#else
+      auto reaped = ::pal::shell::io::collect_wait_status(std::exchange(s->pid, -1));
+      if(auto failure = std::get_if<::pal::shell::io::WaitStatusFailure>(&reaped)) return *failure;
+#endif
+      return std::nullopt;
+    };
+#ifndef _WIN32
+    if(child.output >= 0) {
+      auto acquired = poll(s, std::exchange(child.output, -1), false);
+      if(auto failure = std::get_if<::pal::shell::io::PollCreateFailure>(&acquired)) {
+        if(auto cleanup = rollback()) return cleanup;
+        return *failure;
+      }
+      s->output = std::get<Poll*>(acquired);
+    }
+    if(child.error >= 0) {
+      auto acquired = poll(s, std::exchange(child.error, -1), true);
+      if(auto failure = std::get_if<::pal::shell::io::PollCreateFailure>(&acquired)) {
+        if(auto cleanup = rollback()) return cleanup;
+        return *failure;
+      }
+      s->errors = std::get<Poll*>(acquired);
+    }
+#endif
     try {
+#ifdef _WIN32
       if(child.output >= 0) s->output = poll(s, std::exchange(child.output, -1), false);
       if(child.error >= 0) s->errors = poll(s, std::exchange(child.error, -1), true);
-      timer(s, TimerKind::wait, s->wait_ms, s->initial_request, true);
+#endif
+      if(auto failure = timer(s, TimerKind::wait, s->wait_ms, s->initial_request, true)) {
+        if(auto cleanup = rollback()) return cleanup; return *failure;
+      }
       // Process setup still has its existing rollback/exception boundary.
       auto clock_start = s->lifecycle.start(now(), s->timeout_ms);
-      if(!clock_start.applied()) throw std::runtime_error(std::string(clock_start.diagnostic()));
-      if(s->timeout_ms) timer(s, TimerKind::deadline, s->timeout_ms);
+      if(!clock_start.applied()) { if(auto cleanup = rollback()) return cleanup; return clock_start; }
+      if(s->timeout_ms) if(auto failure = timer(s, TimerKind::deadline, s->timeout_ms)) {
+        if(auto cleanup = rollback()) return cleanup; return *failure;
+      }
       s->waiter = std::thread([this, id = s->id, pid = s->pid] {
         const int error = observe_exit(pid);
         executor->dispatch(ff::task_wrapper_sbo([this, id, error]() noexcept {
@@ -843,13 +933,7 @@ struct Engine::Impl {
         }));
       });
     } catch(...) {
-      signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL);
-      reap_child(s->pid);
-      if(child.output >= 0) ::close(child.output);
-      if(child.error >= 0) ::close(child.error);
-      close_poll(std::exchange(s->output, nullptr));
-      close_poll(std::exchange(s->errors, nullptr));
-      for(auto* t : std::vector<Timer*>(s->timers)) close_timer(t);
+      if(auto cleanup = rollback()) return cleanup;
       throw;
     }
     return std::nullopt;
@@ -860,9 +944,8 @@ struct Engine::Impl {
     cancel_timer(s, TimerKind::watch);
     s->stop_cause = ::pal::shell::domain::first_stop_cause(s->stop_cause, StopCause::cancelled);
     signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGTERM);
-    try {
-      timer(s, TimerKind::kill, 1000);
-    } catch(...) { signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL); }
+    if(timer(s, TimerKind::kill, 1000))
+      signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL);
   }
   void settle(SessionView s) {
     if(s->result.settled() || !s->result.exit_seen() || s->output || s->errors) return;
@@ -896,7 +979,7 @@ struct Engine::Impl {
     advance_observation(s);
     if(!s->lifecycle.view().watching) s->result_delivered = true;
     bool initial_delivered = s->exposed;
-    for(auto* t : std::vector<Timer*>(s->timers)) {
+    while(auto* t = s->timers) {
       if(t->kind == TimerKind::wait) {
         emit(snapshot(s, t->request, t->initial));
         if(t->initial) initial_delivered = true;
@@ -1041,16 +1124,22 @@ void Engine::run_limited_authorized_with_stdin(id_t request, std::string shell, 
 }
 void Engine::launch(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms, int inline_limit,
                     id_t output_limit, bool allow_privilege, std::optional<std::string> stdin_text) {
-  if(tty && stdin_text) throw std::invalid_argument("stdin_pty_conflict: stdin requires tty=false");
-  if(inline_limit < -1) throw std::invalid_argument("invalid output budget");
-  if(wait_ms < 0 || timeout_ms < 0) throw std::invalid_argument("negative timeout");
-  for(const auto* value : {&shell, &command, &cwd})
-    if(value->find('\0') != std::string::npos) throw std::invalid_argument("NUL in command/path");
+  using namespace ::pal::shell::domain;
+  // Validate bytes before the Windows path adapter can allocate or decode them.
+  auto admission = admit_launch(shell, command, cwd, tty, stdin_text.has_value(),
+                                wait_ms, timeout_ms, inline_limit, true);
+  if(admission == LaunchAdmission::accepted) {
 #ifdef _WIN32
-  if(shell.empty() || !std::filesystem::u8path(shell).is_absolute() || command.empty()) throw std::invalid_argument("absolute shell path and command required");
+    const bool absolute = std::filesystem::u8path(shell).is_absolute();
 #else
-  if(shell.empty() || shell.front() != '/' || command.empty()) throw std::invalid_argument("absolute shell path and command required");
+    const bool absolute = shell.front() == '/';
 #endif
+    admission = admit_launch(shell, command, cwd, tty, stdin_text.has_value(),
+                             wait_ms, timeout_ms, inline_limit, absolute);
+  }
+  // Compatibility boundary for existing CPython/local wire callers.
+  if(admission != LaunchAdmission::accepted)
+    throw std::invalid_argument(std::string(launch_diagnostic(admission)));
   auto allocated = impl_->allocate_id();
   if(!allocated) throw std::runtime_error("local engine ID range exhausted");
   auto session = std::make_unique<Impl::Session>(impl_.get(), SessionIdentity{*allocated}, RequestIdentity{request}, output_limit);
@@ -1074,7 +1163,8 @@ void Engine::read(id_t request, id_t id, int wait_ms) {
     auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
     if(!session) return;
     if(session->result.finished()) impl_->emit(impl_->snapshot(session.view(), RequestIdentity{request}));
-    else impl_->timer(session.view(), Impl::TimerKind::wait, wait_ms, RequestIdentity{request});
+    else if(auto failure = impl_->timer(session.view(), Impl::TimerKind::wait, wait_ms, RequestIdentity{request}))
+      impl_->fail(request, failure->diagnostic());
   });
 }
 void Engine::watch(id_t request, id_t id, int wait_ms, int extend_by_ms) {
@@ -1089,8 +1179,13 @@ void Engine::watch(id_t request, id_t id, int wait_ms, int extend_by_ms) {
       return;
     }
     impl_->cancel_timer(s.view(), Impl::TimerKind::watch);
-    if(extend_by_ms) impl_->reset_deadline(s.view());
-    impl_->timer(s.view(), Impl::TimerKind::watch, wait_ms);
+    if(extend_by_ms) if(auto failure = impl_->reset_deadline(s.view())) {
+      impl_->request_stop(s.view()); impl_->fail(request, failure->diagnostic()); return;
+    }
+    if(auto failure = impl_->timer(s.view(), Impl::TimerKind::watch, wait_ms)) {
+      Impl::require_lifecycle_transition(s->lifecycle.unwatch().applied());
+      impl_->fail(request, failure->diagnostic()); return;
+    }
     impl_->emit(impl_->snapshot(s.view(), RequestIdentity{request}));
   });
 }
@@ -1105,7 +1200,9 @@ void Engine::extend(id_t request, id_t id, int extend_by_ms) {
       impl_->fail(request, std::string(clock_result.diagnostic()));
       return;
     }
-    impl_->reset_deadline(s.view());
+    if(auto failure = impl_->reset_deadline(s.view())) {
+      impl_->request_stop(s.view()); impl_->fail(request, failure->diagnostic()); return;
+    }
     impl_->emit(impl_->snapshot(s.view(), RequestIdentity{request}));
   });
 }
@@ -1131,7 +1228,11 @@ void Engine::write(id_t request, id_t id, std::string input) {
       return impl_->reject(RequestIdentity{request}, LocalStateRejection::stdin_closed);
     if(session->input.size() + input.size() > 65536) return impl_->reject(RequestIdentity{request}, LocalStateRejection::input_buffer_full);
     session->input += input;
-    impl_->arm(session->output);
+    if(auto failure = impl_->arm(session->output)) {
+      impl_->poll_arm_failed(session.view(), session->output, *failure);
+      impl_->fail(request, failure->diagnostic());
+      return;
+    }
     auto event = impl_->snapshot(session.view(), RequestIdentity{request});
     event.status = control_status_name(ControlStatus::input_accepted);
     impl_->emit(std::move(event));
@@ -1224,13 +1325,15 @@ void Engine::cancel_request(id_t request, id_t target) {
       if(found == impl_->sessions.end()) continue;
       auto session = impl_->live_session(id);
       if(session->initial_request == RequestIdentity{target} && !session->delivered && !session->result.finished()) session->controller->cancel(true);
-      for(auto* timer : std::vector<Impl::Timer*>(session->timers)) {
+      for(auto* timer = session->timers; timer;) {
+        auto* next = timer->next;
         if(timer->kind == Impl::TimerKind::wait && timer->request == RequestIdentity{target} && !timer->initial) {
           auto event = impl_->snapshot(session.view(), RequestIdentity{target});
           event.status = control_status_name(ControlStatus::wait_cancelled);
           impl_->emit(std::move(event));
           Impl::close_timer(timer);
         }
+        timer = next;
       }
     }
     Event event;

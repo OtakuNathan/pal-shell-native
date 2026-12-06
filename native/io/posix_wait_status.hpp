@@ -3,6 +3,8 @@
 #include <cerrno>
 #include <sys/wait.h>
 #include <variant>
+#include <string>
+#include <system_error>
 
 namespace pal::shell::io {
 // The raw wait status is evidence distinct from an errno failure.
@@ -11,6 +13,9 @@ struct RawWaitStatus {
 };
 struct WaitStatusFailure {
   int error;
+  std::string diagnostic() const {
+    return "reap child: " + std::error_code(error, std::generic_category()).message();
+  }
 };
 using WaitStatusOutcome = std::variant<RawWaitStatus, WaitStatusFailure>;
 
