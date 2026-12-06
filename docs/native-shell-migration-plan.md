@@ -1518,3 +1518,37 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   real Native resident、real sidecar、package lifecycle、sandbox role 和
   late receipt/epoch fencing；Worker184 passed / 2 skipped。最终 installed
   prefix 的 route/gate专项6项通过。未做生产安装、激活或远端升级。
+
+### Native RPC pending request lifetime
+
+- rpc_transport.h 的 active requests 改由 Channel 的 unique_ptr registry
+  唯一拥有；Pending 内嵌 blueprint/controller，FF runner 使用 borrowed
+  blueprint 与 controller，external_async 的 context/result 都仅借用
+  Pending。删除 shared_ptr<Pending>、shared runner/keepalive 环和对
+  pending holder 的额外 new/delete；FF continuation 保留内部运行状态。
+- response/cancel/timeout/close 先从 active 表取出唯一 node，再发出一次
+  callback；node 进入无分配 intrusive retirement chain，后续 timer 或
+  uv_close callback 在 FF 回调栈退出后迭代销毁。capacity/closed-before-send
+  直接回复，不启动 graph。native request/queue limits 保持32/8MiB。
+- 移除 timeout expired vector 和 retired vector 的回调时分配；receiver
+  直接建立 owning Python bytes envelope，不在 noexcept receiver 再分配
+  C++ frame。入站 response 的 payload 在摘除 node 前准备，分配失败时
+  finish 仍能终结该 awaiter。request timer start 失败进入统一 close。
+- 新增 embedded-CPython/native fixture（不启动 Worker/Engine），真实
+  socketpair + libuv + FF 覆盖重复 cancel、正常/迟到 duplicate reply、
+  deadline、32项容量拒绝、close/drain 和 allocation failures。49次请求
+  结果逐项只完成一次，active/retired 在 drain 后为空；前12个 setup/send
+  allocation 位置加一次入站 frame 故障共实际注入9次失败。
+- Linux 用 linker --wrap 对 operator new 做故障注入，未替换 allocator /
+  deleter，Release 与 Valgrind 都运行同一故障路径。最初全局 new/delete
+  fixture 与 Valgrind interposition 冲突，已替换该夹具；最终没有 suppression。
+  其他 POSIX profile 不启用 Linux linker fault capability；未声明已在
+  macOS/Windows 做故障验收。此 fixture/FF ABI 仍使用 C++ exceptions。
+- modern/legacy 构建、native fixture 通过；工作区 prefix 安装后的真实
+  transport测试8 passed / 1 skipped。Worker 全集184 passed / 2 skipped，
+  Host 全集274 passed / 1 skipped（155.47s）。Valgrind 0 errors，definite /
+  indirect / possible lost 均为0；394,508 bytes / 9 blocks 仍 reachable，
+  栈归于 libpython 的初始化/全局对象，不能报成整个进程退出0 bytes。
+- Loop 的 std::thread/promise/future/mutex、Channel/Loop shared ownership、
+  Python Connection Future/waiter 与 transport/admission 协调仍待后续迁移；
+  这批只完成实际 native pending/FF lifetime，不代表整个 Phase 4 完成。

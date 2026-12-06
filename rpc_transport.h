@@ -10,6 +10,8 @@
 #include <thread>
 #include <atomic>
 #include <functional>
+#include <cstring>
+#include <memory>
 #ifdef _WIN32
 #include <winsock2.h>
 #else
@@ -20,16 +22,46 @@ namespace shell_transport {
 using Buffer = std::vector<unsigned char>;
 constexpr size_t frame_limit = 1024*1024, queue_limit = 8*1024*1024;
 struct Channel;
-struct Pending {
-    uint64_t id=0, deadline=0;
-    Buffer request, response;
-    std::string error;
-    Channel* channel=nullptr;
-    flux_foundry::extension::external_async_callback_fp_t callback=nullptr;
-    void* user=nullptr;
-    std::shared_ptr<void> keepalive;
+struct Pending;
+struct RpcAwaitable {
+    struct context_t { Pending* pending = nullptr; };
+    using result_t = Pending*;
+    static int init_ctx(context_t* c, Pending** input) noexcept { c->pending = *input; return 0; }
+    static void destroy_ctx(context_t*) noexcept {}
+    // Channel owns the node through completion and callback drain.
+    static void free_result(result_t) noexcept {}
+    static result_t collect(context_t* c) noexcept { return std::exchange(c->pending, nullptr); }
+    static int submit(context_t*, flux_foundry::extension::external_async_callback_fp_t, void*) noexcept;
 };
-void start_request(Channel*,uint64_t,Buffer,int);
+struct RpcReceiver {
+    using value_type = flux_foundry::result_t<Pending*, std::exception_ptr>;
+    Channel* channel;
+    uint64_t id;
+    void emplace(value_type&&) noexcept;
+};
+inline auto request_blueprint() {
+    namespace ff = flux_foundry;
+    return ff::make_blueprint<Pending*>() | ff::await_external_async<RpcAwaitable>()
+        | ff::then([](typename ff::extension::external_async_awaitable<RpcAwaitable>::async_result_type&& result) -> RpcReceiver::value_type {
+            if(result.has_error()) return RpcReceiver::value_type(ff::error_tag, result.error());
+            auto borrowed = std::move(result).value();
+            return RpcReceiver::value_type(ff::value_tag, borrowed.get());
+        }) | ff::end();
+}
+struct Pending {
+    uint64_t id = 0, deadline = 0;
+    Buffer request, response;
+    const char* error = ""; // internal literal/libuv diagnostic; read during synchronous delivery
+    Channel* channel = nullptr;
+    flux_foundry::extension::external_async_callback_fp_t callback = nullptr;
+    void* user = nullptr;
+    bool settled = false, delivered = false;
+    using Blueprint = decltype(request_blueprint());
+    Blueprint blueprint = request_blueprint();
+    flux_foundry::flow_controller controller;
+    std::unique_ptr<Pending> retired_next;
+};
+void start_request(Channel*, uint64_t, Buffer, int);
 
 struct Loop {
     uv_loop_t loop{};
@@ -73,9 +105,8 @@ struct Channel : std::enable_shared_from_this<Channel> {
     bool closed=false, poll_ready=false, timer_ready=false, requests_ready=false;
     int close_count=0;
     std::string close_reason;
-    std::map<uint64_t,std::shared_ptr<Pending>> requests;
-    std::vector<std::shared_ptr<void>> retired;
-    uint64_t largest_id=0;
+    std::map<uint64_t,std::unique_ptr<Pending>> requests;
+    std::unique_ptr<Pending> retired;
     Buffer input;
     size_t expected=4, queued_bytes=0;
     struct Write { Buffer bytes; size_t offset=0; };
@@ -90,16 +121,16 @@ struct Channel : std::enable_shared_from_this<Channel> {
     }
     void finish(const char* reason) {
         if(closed) return;
-        closed=true; writes.clear(); input.clear(); queued_bytes=0;
         close_reason=reason;
+        closed=true; writes.clear(); input.clear(); queued_bytes=0;
         auto pending=std::move(requests); requests.clear();
-        for(auto& item:pending) complete(item.second,{},reason);
+        for(auto& item:pending) complete(std::move(item.second),{},reason);
         close_count=int(poll_ready)+int(timer_ready)+int(requests_ready);
         auto done=[](uv_handle_t* h) {
             auto* raw=static_cast<Channel*>(h->data);
             if(--raw->close_count==0) {
                 auto keep=raw->shared_from_this();
-                raw->retired.clear();
+                raw->drain_retired();
                 raw->event("closed",{},raw->close_reason.c_str());
                 auto& channels=raw->owner->channels;
                 channels.erase(std::remove(channels.begin(),channels.end(),keep),channels.end());
@@ -144,39 +175,78 @@ struct Channel : std::enable_shared_from_this<Channel> {
         frame.insert(frame.end(),bytes.begin(),bytes.end()); queued_bytes+=frame.size();
         writes.push_back({std::move(frame),0}); arm();
     }
+    void drain_retired() noexcept {
+        // A timer/uv_close callback runs after every previous FF callback stack.
+        // Unlink iteratively so a completion burst cannot recurse in destructors.
+        while(retired) {
+            auto node = std::move(retired);
+            retired = std::move(node->retired_next);
+        }
+    }
+    void arm_requests() {
+        if(closed) return;
+        const int code = uv_timer_start(&requests_timer, [](uv_timer_t* t) {
+            static_cast<Channel*>(t->data)->tick();
+        }, 1, 10);
+        if(code) finish(uv_strerror(code));
+    }
+    void response_event(uint64_t id, const Buffer& response, const char* error) noexcept {
+        auto g = PyGILState_Ensure();
+        auto* bytes = PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(response.size() + 8));
+        PyObject* value = nullptr;
+        if(bytes) {
+            auto* data = PyBytes_AS_STRING(bytes);
+            for(int i = 0; i < 8; ++i) data[i] = static_cast<char>(id >> ((7-i)*8));
+            if(!response.empty()) std::memcpy(data + 8, response.data(), response.size());
+            value = PyObject_CallFunction(callback, "sOs", "response", bytes, error);
+            Py_DECREF(bytes);
+        }
+        if(!value) PyErr_WriteUnraisable(callback);
+        else Py_DECREF(value);
+        PyGILState_Release(g);
+    }
     void tick() {
-        retired.clear();
+        drain_retired();
         uv_update_time(&owner->loop);
-        auto now=uv_now(&owner->loop);
-        std::vector<std::shared_ptr<Pending>> expired;
-        for(auto it=requests.begin();it!=requests.end();) {
-            if(it->second->deadline<=now) {expired.push_back(it->second);it=requests.erase(it);} else ++it;
+        const auto now = uv_now(&owner->loop);
+        // Detach one node before completion. No expired-vector allocation and
+        // no iterator or owner reference crosses a callback.
+        for(auto it = requests.begin(); it != requests.end();) {
+            if(it->second->deadline > now) { ++it; continue; }
+            auto node = std::move(it->second);
+            it = requests.erase(it);
+            complete(std::move(node), {}, "RPC response timed out");
         }
-        for(auto& p:expired) complete(p,{},"RPC response timed out");
-        if(requests.empty() && retired.empty()) uv_timer_stop(&requests_timer);
+        if(requests.empty() && !retired) uv_timer_stop(&requests_timer);
     }
-    void complete(std::shared_ptr<Pending> p,Buffer response,const char* error) {
-        p->response=std::move(response); p->error=error;
-        retired.push_back(std::move(p->keepalive));
-        p->callback(p->user);
-    }
-    void request(std::shared_ptr<Pending> p) {
-        if(closed) {complete(p,{},"RPC channel closed before send");return;}
-        if(requests.size()>=32 || requests.count(p->id) || queued_bytes+p->request.size()+12>queue_limit) {
-            complete(p,{},"RPC capacity exceeded before send");
-        } else {
-            uv_update_time(&owner->loop); p->deadline+=uv_now(&owner->loop);
-            requests.emplace(p->id,p); largest_id=std::max(largest_id,p->id);
-            Buffer frame;
-            if(p->id) for(int i=7;i>=0;--i) frame.push_back(static_cast<unsigned char>(p->id>>(i*8)));
-            frame.insert(frame.end(),p->request.begin(),p->request.end()); send(std::move(frame));
+    void complete(std::unique_ptr<Pending> node, Buffer response, const char* error) noexcept {
+        if(!node || node->settled) std::terminate();
+        node->settled = true;
+        node->response = std::move(response);
+        node->error = error;
+        auto* borrowed = node.get();
+        node->retired_next = std::move(retired);
+        retired = std::move(node);
+        if(borrowed->callback) borrowed->callback(borrowed->user);
+        else {
+            borrowed->delivered = true;
+            response_event(borrowed->id, {}, error);
         }
-        if(!closed) uv_timer_start(&requests_timer,[](uv_timer_t* t){static_cast<Channel*>(t->data)->tick();},1,10);
     }
-    void cancel(uint64_t id) {
-        auto it=requests.find(id);
-        if(it!=requests.end()) {auto p=it->second;requests.erase(it);complete(p,{},"RPC request cancelled");}
+    void fail_request(uint64_t id, const char* reason) noexcept {
+        auto found = requests.find(id);
+        if(found == requests.end()) return;
+        auto node = std::move(found->second);
+        requests.erase(found);
+        complete(std::move(node), {}, reason);
     }
+    void submit(Pending* node) {
+        Buffer frame;
+        if(node->id) for(int i=7;i>=0;--i) frame.push_back(static_cast<unsigned char>(node->id>>(i*8)));
+        frame.insert(frame.end(),node->request.begin(),node->request.end());
+        send(std::move(frame));
+    }
+    void cancel(uint64_t id) { fail_request(id, "RPC request cancelled"); }
     void progress(int status,int flags) {
         try {
             if(status<0) { finish(uv_strerror(status)); return; }
@@ -231,8 +301,11 @@ struct Channel : std::enable_shared_from_this<Channel> {
                         if(!legacy) for(int i=0;i<8;++i) id=(id<<8)|frame[i];
                         auto found=requests.find(id);
                         if(found!=requests.end()) {
-                            auto p=found->second; requests.erase(found);
-                            complete(p, legacy ? std::move(frame) : Buffer(frame.begin()+8,frame.end()), "");
+                            // Prepare the owning payload before detaching the
+                            // awaiter: allocation failure must leave it settleable.
+                            Buffer response = legacy ? std::move(frame) : Buffer(frame.begin()+8,frame.end());
+                            auto p=std::move(found->second); requests.erase(found);
+                            complete(std::move(p), std::move(response), "");
                         } else event("frame",frame);
                     }
                 }
@@ -241,45 +314,59 @@ struct Channel : std::enable_shared_from_this<Channel> {
         } catch (...) { finish("RPC I/O failure"); }
     }
 };
-struct RpcAwaitable {
-    struct context_t { std::shared_ptr<Pending>* pending=nullptr; };
-    using result_t=std::shared_ptr<Pending>*;
-    static int init_ctx(context_t* c,std::shared_ptr<Pending>* input) noexcept {try {c->pending=new std::shared_ptr<Pending>(*input);return 0;} catch(...) {return -1;}}
-    static void destroy_ctx(context_t* c) noexcept {delete c->pending;}
-    static void free_result(result_t p) noexcept {delete p;}
-    static result_t collect(context_t* c) noexcept {return std::exchange(c->pending,nullptr);}
-    static int submit(context_t* c,flux_foundry::extension::external_async_callback_fp_t cb,void* user) noexcept {
-        auto p=*c->pending;p->callback=cb;p->user=user;
-        try {p->channel->request(p);} catch(...) {p->channel->complete(p,{},"RPC request allocation failed");}
-        return 0;
+inline int RpcAwaitable::submit(context_t* c, flux_foundry::extension::external_async_callback_fp_t cb, void* user) noexcept {
+    auto* node = c->pending;
+    node->callback = cb;
+    node->user = user;
+    try { node->channel->submit(node); }
+    catch(...) { node->channel->fail_request(node->id, "RPC request allocation failed"); }
+    return 0;
+}
+inline void RpcReceiver::emplace(value_type&& result) noexcept {
+    if(result.has_error()) {
+        // A setup/flow failure can arrive before the external callback is armed.
+        auto found = channel->requests.find(id);
+        if(found != channel->requests.end()) {
+            auto node = std::move(found->second);
+            channel->requests.erase(found);
+            node->settled = true;
+            node->delivered = true;
+            node->retired_next = std::move(channel->retired);
+            channel->retired = std::move(node);
+        }
+        channel->response_event(id, {}, "RPC await failed");
+        return;
     }
-};
-struct RpcReceiver {
-    using value_type=flux_foundry::result_t<std::shared_ptr<Pending>,std::exception_ptr>;
-    Channel* channel;
-    uint64_t id;
-    void emplace(value_type&& result) noexcept {
-        Buffer frame;
-        for(int i=7;i>=0;--i) frame.push_back(static_cast<unsigned char>(id>>(i*8)));
-        if(result.has_error()) {channel->event("response",frame,"RPC await failed");return;}
-        auto p=std::move(result).value();
-        frame.insert(frame.end(),p->response.begin(),p->response.end());
-        channel->event("response",frame,p->error.c_str());
+    auto* node = std::move(result).value();
+    if(!node || !node->settled || node->delivered) std::terminate();
+    node->delivered = true;
+    channel->response_event(id, node->response, node->error);
+}
+inline void start_request(Channel* channel, uint64_t id, Buffer frame, int timeout) {
+    if(channel->closed) { channel->response_event(id, {}, "RPC channel closed before send"); return; }
+    if(channel->requests.size() >= 32 || channel->requests.count(id) || channel->queued_bytes + frame.size() + 12 > queue_limit) {
+        channel->response_event(id, {}, "RPC capacity exceeded before send");
+        return;
     }
-};
-inline void start_request(Channel* c,uint64_t id,Buffer frame,int timeout) {
-    namespace ff=flux_foundry;
-    auto bp=ff::make_blueprint<std::shared_ptr<Pending>>() | ff::await_external_async<RpcAwaitable>()
-        | ff::then([](typename ff::extension::external_async_awaitable<RpcAwaitable>::async_result_type&& result) -> RpcReceiver::value_type {
-            if(result.has_error()) return RpcReceiver::value_type(ff::error_tag,result.error());
-            auto holder=std::move(result).value();
-            return RpcReceiver::value_type(ff::value_tag,*holder);
-        }) | ff::end();
-    using BP=decltype(bp);using Runner=ff::flow_runner<BP,RpcReceiver>;
-    auto p=std::make_shared<Pending>();p->channel=c;p->id=id;p->request=std::move(frame);p->deadline=timeout;
-    auto runner=std::make_shared<Runner>(ff::make_lite_ptr<BP>(std::move(bp)),ff::make_lite_ptr<ff::flow_controller>(),RpcReceiver{c,id});
-    p->keepalive=runner;
-    (*runner)(p);
+    try {
+        auto node = std::make_unique<Pending>();
+        node->id = id;
+        node->request = std::move(frame);
+        node->channel = channel;
+        uv_update_time(&channel->owner->loop);
+        node->deadline = uv_now(&channel->owner->loop) + static_cast<uint64_t>(timeout);
+        auto* borrowed = node.get();
+        channel->requests.emplace(id, std::move(node));
+        using BP = Pending::Blueprint;
+        using View = decltype(flux_foundry::runner_impl::borrow_blueprint(static_cast<BP*>(nullptr)));
+        flux_foundry::flow_runner<BP, RpcReceiver, flux_foundry::flow_controller*, View> runner(
+            flux_foundry::runner_impl::borrow_blueprint(&borrowed->blueprint), &borrowed->controller, RpcReceiver{channel, id});
+        if(!runner(borrowed)) channel->fail_request(id, "RPC await failed");
+    } catch(...) {
+        if(channel->requests.count(id)) channel->fail_request(id, "RPC request allocation failed");
+        else channel->response_event(id, {}, "RPC request allocation failed");
+    }
+    channel->arm_requests();
 }
 inline void Loop::close() {
     { std::lock_guard<std::mutex> guard(admission);
