@@ -10,8 +10,10 @@
 #include "native/domain/local_state_rejection.hpp"
 #include "native/domain/engine_admission_outcome.hpp"
 #include "native/domain/launch_admission.hpp"
+#include "native/domain/flow_failure.hpp"
 #include "native/io/poll_arm.hpp"
 #include "native/io/timer_create.hpp"
+#include "native/io/owner_thread.hpp"
 #include "native/domain/bounded_id_source.hpp"
 #include "native/contract/identity.hpp"
 #ifdef PAL_SHELL_GENERATED_CLOCK
@@ -32,7 +34,6 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
-#include <deque>
 #include <exception>
 #include <fcntl.h>
 #include <latch>
@@ -101,6 +102,7 @@ struct Engine::Impl {
     id_t generation = 0;
     Timer* next = nullptr;
   };
+  struct WaitJob { Impl* owner; SessionIdentity id; pid_t pid; };
   using ExitStatus = ::pal::shell::domain::ExitStatus;
   struct Session {
     Impl* owner;
@@ -128,10 +130,11 @@ struct Engine::Impl {
     Poll* output = nullptr;
     Poll* errors = nullptr;
     Timer* timers = nullptr;
-    std::thread waiter;
-    ff::lite_ptr<ff::flow_controller> controller = ff::make_lite_ptr<ff::flow_controller>();
+    ::pal::shell::io::OwnerThread waiter;
+    WaitJob wait_job{};
+    ff::flow_controller controller;
     ProcessAwaitable* awaitable = nullptr;
-    explicit Session(Impl* owner_, SessionIdentity allocated, RequestIdentity request, id_t output_limit)
+    explicit Session(Impl* owner_, SessionIdentity allocated, RequestIdentity request, id_t output_limit) noexcept
         : owner(owner_), id(allocated), capture(output_limit), initial_request(request) {}
   };
   class SessionEntry final {
@@ -194,15 +197,17 @@ struct Engine::Impl {
       std::terminate();
     }
   }
-  using Result = ff::result_t<std::optional<ExitStatus>, std::exception_ptr>;
+  using FlowFailure = ::pal::shell::domain::FlowFailure;
+  using Result = ff::result_t<std::optional<ExitStatus>, FlowFailure>;
   struct SessionJob {
     Impl* owner;
     SessionIdentity id;
   };
-  struct ProcessAwaitable final : ff::awaitable_base<ProcessAwaitable, std::optional<ExitStatus>, std::exception_ptr> {
+  struct ProcessAwaitable final : ff::awaitable_base<ProcessAwaitable, std::optional<ExitStatus>, FlowFailure> {
     using async_result_type = Result;
     SessionJob job;
-    explicit ProcessAwaitable(ff::result_t<SessionJob, std::exception_ptr>&& value) : job(std::move(value).value()) {}
+    explicit ProcessAwaitable(ff::result_t<SessionJob, FlowFailure>&& value) noexcept : job(std::move(value).value()) {}
+    bool available() const noexcept { return true; }
     int submit() noexcept {
       retain();
       auto session = job.owner->live_session(job.id);
@@ -236,19 +241,28 @@ struct Engine::Impl {
   struct Receiver {
     using value_type = Result;
     SessionJob job;
-    void emplace(Result&&) noexcept {
+    void emplace(Result&& result) noexcept {
       auto session = job.owner->live_session(job.id);
+      if(result.has_error() && session->pid <= 0 && !session->result.settled()) {
+        const auto code = result.error().code;
+        if(code == ff::flow_error_code::cancel_hard || code == ff::flow_error_code::cancel_soft)
+          session->stop_cause = ::pal::shell::domain::first_stop_cause(session->stop_cause, StopCause::cancelled);
+        else session->error = ff::flow_error_code_message(code);
+        require_lifecycle_transition(session->result.settled_spawn_failure());
+      }
       require_lifecycle_transition(session->result.flow_completed());
       job.owner->complete(session.view());
     }
   };
 
-  using Blueprint = decltype(ff::make_blueprint<SessionJob>() | ff::via(static_cast<UvExecutor*>(nullptr)) |
+  using Blueprint = decltype(ff::make_blueprint<SessionJob, FlowFailure>() | ff::via(static_cast<UvExecutor*>(nullptr)) |
                              ff::await<ProcessAwaitable>(static_cast<UvExecutor*>(nullptr)) | ff::end());
 
   uv_loop_t loop{};
   UvExecutor* executor = nullptr;    // Constructed and closed on its owning loop thread.
-  ff::lite_ptr<Blueprint> blueprint; // Immutable graph; executor belongs to this runtime.
+  std::optional<Blueprint> blueprint; // Engine-owned; retained through reactor drain/join.
+  using BlueprintView = decltype(ff::runner_impl::borrow_blueprint(static_cast<Blueprint*>(nullptr)));
+  static_assert(std::is_nothrow_move_constructible_v<Blueprint>);
   // The public constructor is synchronous. This one-shot receipt belongs to
   // the Engine (not a caller stack) and is published before work is admitted.
   struct LoopInitFailure {
@@ -257,12 +271,12 @@ struct Engine::Impl {
   struct ExecutorInitFailure {
     int code;
   };
-  using StartupOutcome = std::variant<std::monostate, LoopInitFailure, ExecutorInitFailure, std::exception_ptr>;
+  using StartupOutcome = std::variant<std::monostate, LoopInitFailure, ExecutorInitFailure>;
   struct StartupReceipt {
     std::latch ready{1};
     StartupOutcome outcome;
   } startup;
-  std::thread reactor;
+  ::pal::shell::io::OwnerThread reactor;
 #ifndef NDEBUG
   std::thread::id reactor_identity;
 #endif
@@ -285,7 +299,23 @@ struct Engine::Impl {
   // Unexposed logically retired entries retain their data until all
   // registered libuv handles have delivered their physical close receipts.
   std::map<SessionIdentity, SessionEntry> retired_sessions;
-  std::deque<SessionIdentity> completed;
+  struct CompletedSessions {
+    std::array<SessionIdentity, 32> values{};
+    std::size_t count = 0;
+    auto begin() noexcept { return values.begin(); }
+    auto end() noexcept { return values.begin() + count; }
+    void push_back(SessionIdentity id) noexcept {
+      require_lifecycle_transition(count < values.size());
+      values[count++] = id;
+    }
+    void erase(decltype(values.begin()) first, decltype(values.begin()) last) noexcept {
+      const auto removed = last - first;
+      std::move(last, end(), first);
+      count -= removed;
+    }
+    void erase(decltype(values.begin()) item) noexcept { erase(item, item + 1); }
+    void clear() noexcept { count = 0; }
+  } completed;
   std::set<WriteLeaseIdentity> write_leases;
   unsigned completed_capacity;
 
@@ -316,7 +346,7 @@ struct Engine::Impl {
     require_lifecycle_transition(retired_sessions.empty());
   }
 
-  StartupOutcome start_reactor() {
+  StartupOutcome start_reactor() noexcept {
 #ifndef NDEBUG
     reactor_identity = std::this_thread::get_id();
 #endif
@@ -325,8 +355,8 @@ struct Engine::Impl {
     UvExecutor local(std::nothrow, &loop, executor_capacity);
     if(local.error()) return ExecutorInitFailure{local.error()};
     executor = &local;
-    auto bp = ff::make_blueprint<SessionJob>() | ff::via(executor) | ff::await<ProcessAwaitable>(executor) | ff::end();
-    blueprint = ff::make_lite_ptr<Blueprint>(std::move(bp));
+    auto bp = ff::make_blueprint<SessionJob, FlowFailure>() | ff::via(executor) | ff::await<ProcessAwaitable>(executor) | ff::end();
+    blueprint.emplace(std::move(bp));
     // No fallible startup work after publication. Runtime invariant failures
     // are not an alternate initialization result.
     run_ready();
@@ -334,14 +364,7 @@ struct Engine::Impl {
   }
 
   void reactor_main() noexcept {
-    StartupOutcome outcome;
-    try {
-      outcome = start_reactor();
-    } catch(...) {
-      // FF allocation/library exception boundary only; UV status failures
-      // have their own typed results. All owned resources have unwound.
-      outcome = std::current_exception();
-    }
+    auto outcome = start_reactor();
     if(!std::holds_alternative<std::monostate>(outcome)) {
       executor = nullptr;
       startup.outcome = std::move(outcome);
@@ -349,20 +372,23 @@ struct Engine::Impl {
     }
   }
 
-  explicit Impl(unsigned capacity, id_t first, id_t end, std::string directory)
-      : completed_capacity(capacity), generation_ids(first, end), local_id_range(end != 0), output_dir(std::move(directory)) {
-    if(capacity < 1 || capacity > 32) throw std::invalid_argument("completed capacity must be 1..32");
-    reactor = std::thread([this] { reactor_main(); });
+  explicit Impl(unsigned capacity, id_t first, id_t end, std::string directory) noexcept
+      : completed_capacity(capacity), generation_ids(first, end), local_id_range(end != 0), output_dir(std::move(directory)) {}
+  EngineInitOutcome initialize() noexcept {
+    if(auto failure = reactor.start([](void* state) { static_cast<Impl*>(state)->reactor_main(); }, this))
+      return EngineInitFailure{EngineInitStage::thread, failure->code};
     startup.ready.wait();
     if(!std::holds_alternative<std::monostate>(startup.outcome)) {
       reactor.join();
-      // Existing public C++/CPython ABI is still exception-based.
-      if(std::holds_alternative<LoopInitFailure>(startup.outcome)) throw std::runtime_error("uv_loop_init failed");
-      if(auto failure = std::get_if<ExecutorInitFailure>(&startup.outcome)) throw std::runtime_error(uv_strerror(failure->code));
-      std::rethrow_exception(std::get<std::exception_ptr>(startup.outcome));
+      if(auto failure = std::get_if<LoopInitFailure>(&startup.outcome))
+        return EngineInitFailure{EngineInitStage::loop, failure->code};
+      if(auto failure = std::get_if<ExecutorInitFailure>(&startup.outcome))
+        return EngineInitFailure{EngineInitStage::executor, failure->code};
+      require_lifecycle_transition(false);
     }
+    return std::nullopt;
   }
-  ~Impl() { shutdown(); }
+  ~Impl() { if(reactor.joinable()) shutdown(); }
 
   void emit(Event event) {
     delivering = this;
@@ -434,12 +460,6 @@ struct Engine::Impl {
       return PostAdmission::executor_closed;
     }
     return PostAdmission::accepted;
-  }
-  // The existing synchronous API exposes pre-submission rejection as an
-  // exception. The native publication contract itself is typed.
-  template <class F> void post_compat(id_t request, F work) {
-    auto result = post(request, std::move(work));
-    if(result != PostAdmission::accepted) throw std::runtime_error(std::string(::pal::shell::domain::post_diagnostic(result)));
   }
   void require_owner_lane() const noexcept {
 #ifndef NDEBUG
@@ -675,7 +695,7 @@ struct Engine::Impl {
           close_timer(t);
           if(kind == TimerKind::deadline && !session->result.settled()) {
             session->stop_cause = ::pal::shell::domain::first_stop_cause(session->stop_cause, StopCause::deadline);
-            session->controller->cancel(true);
+            session->controller.cancel(true);
           } else if(kind == TimerKind::kill && !session->result.settled()) {
             signal_child(session->pid, session->tty && session->output ? session->output->fd : -1, SIGKILL);
           }
@@ -699,14 +719,14 @@ struct Engine::Impl {
 #else
       s->error = "PTY output file: " + std::error_code(receipt.error, std::generic_category()).message();
 #endif
-      s->controller->cancel(true);
+      s->controller.cancel(true);
       return;
     }
     require_lifecycle_transition(receipt.written == allowance.writable);
     if(allowance.writable != allowance.requested) {
       s->truncated = true;
       s->error = s->capture.limited() ? "output_limit_exceeded: retained output is incomplete" : "output byte counter overflow";
-      s->controller->cancel(true);
+      s->controller.cancel(true);
     }
   }
 #ifdef _WIN32
@@ -724,7 +744,7 @@ struct Engine::Impl {
             if(count <= 0) {
               if(count < 0) {
                 s->error = "Windows output pipe failed";
-                s->controller->cancel(true);
+                s->controller.cancel(true);
               }
               eof = true;
               break;
@@ -773,7 +793,7 @@ struct Engine::Impl {
         else if(count < 0 && errno != EINTR && errno != EAGAIN) {
           session->error = "PTY input failed";
           session->input.clear();
-          session->controller->cancel(true);
+          session->controller.cancel(true);
         }
       }
       bool eof = status < 0;
@@ -838,10 +858,10 @@ struct Engine::Impl {
     s->input.clear();
     if(poll->error) close_poll(std::exchange(s->errors, nullptr));
     else close_poll(std::exchange(s->output, nullptr));
-    s->controller->cancel(true);
+    s->controller.cancel(true);
     settle(s);
   }
-  using SpawnError = std::variant<EngineClockOutcome, ::pal::shell::io::OutputCreateFailure, ::pal::shell::io::TimerCreateFailure
+  using SpawnError = std::variant<::pal::shell::io::ThreadStartFailure, EngineClockOutcome, ::pal::shell::io::OutputCreateFailure, ::pal::shell::io::TimerCreateFailure
 #ifndef _WIN32
                                  , ::pal::shell::io::WaitStatusFailure, SpawnFailure, InputCreateFailure, ::pal::shell::io::PollCreateFailure
 #endif
@@ -920,18 +940,28 @@ struct Engine::Impl {
       if(s->timeout_ms) if(auto failure = timer(s, TimerKind::deadline, s->timeout_ms)) {
         if(auto cleanup = rollback()) return cleanup; return *failure;
       }
-      s->waiter = std::thread([this, id = s->id, pid = s->pid] {
+      s->wait_job = WaitJob{this, s->id, s->pid};
+      auto thread_failure = s->waiter.start([](void* state) {
+        // Immutable dispatch values live in the retained registry entry until
+        // physical join. The waiter never accesses mutable Session state.
+        const auto job = *static_cast<const WaitJob*>(state);
+        auto* owner = job.owner;
+        const auto id = job.id;
+        const auto pid = job.pid;
         const int error = observe_exit(pid);
-        executor->dispatch(ff::task_wrapper_sbo([this, id, error]() noexcept {
-          auto s = live_session(id);
+        owner->executor->dispatch(ff::task_wrapper_sbo([owner, id, error]() noexcept {
+          auto s = owner->live_session(id);
           s->waiter.join();
           if(error) s->error = "waitid failed: " + std::to_string(error);
           require_lifecycle_transition(s->result.observed_exit());
-          // Retain the unreaped leader while retiring any surviving group members.
           signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL);
-          settle(s.view());
+          owner->settle(s.view());
         }));
-      });
+      }, &s->wait_job);
+      if(thread_failure) {
+        if(auto cleanup = rollback()) return cleanup;
+        return *thread_failure;
+      }
     } catch(...) {
       if(auto cleanup = rollback()) return cleanup;
       throw;
@@ -1017,9 +1047,12 @@ struct Engine::Impl {
       completed.erase(item);
     }
     const SessionJob job{this, s->id};
-    ff::flow_runner<Blueprint, Receiver> runner(blueprint, s->controller, Receiver{job});
+    // Registry ownership lasts through FlowComplete; FF resets its cancel
+    // handler before calling Receiver. Continuations only borrow this owner.
+    ff::flow_runner<Blueprint, Receiver, ff::flow_controller*, BlueprintView> runner(
+        ff::runner_impl::borrow_blueprint(&*blueprint), &s->controller, Receiver{job});
     require_lifecycle_transition(sessions.try_emplace(job.id, std::move(s)).second);
-    runner(job);
+    require_lifecycle_transition(runner(job));
   }
   void maybe_shutdown() {
     if(!stopping) return;
@@ -1048,7 +1081,7 @@ struct Engine::Impl {
         auto found = sessions.find(id);
         if(found != sessions.end()) {
           auto session = live_session(id);
-          if(!session->result.finished()) session->controller->cancel(true);
+          if(!session->result.finished()) session->controller.cancel(true);
         }
       }
       maybe_shutdown();
@@ -1077,54 +1110,39 @@ struct Engine::Impl {
 
 thread_local Engine::Impl* Engine::Impl::delivering = nullptr;
 
-Engine::Engine(unsigned capacity, id_t first, id_t end, std::string directory) : impl_(std::make_unique<Impl>(capacity, first, end, std::move(directory))) {}
+Engine::Engine(Uninitialized) noexcept {}
+EngineInitOutcome Engine::initialize(unsigned capacity, id_t first, id_t end, std::string directory) {
+  if(capacity < 1 || capacity > 32) return EngineInitFailure{EngineInitStage::invalid_capacity};
+  auto owner = std::unique_ptr<Impl>(new(std::nothrow) Impl(capacity, first, end, std::move(directory)));
+  if(!owner) return EngineInitFailure{EngineInitStage::allocation};
+  if(auto failure = owner->initialize()) return failure;
+  impl_ = std::move(owner);
+  return std::nullopt;
+}
+Engine::CreateOutcome Engine::create(unsigned capacity, id_t first, id_t end, std::string directory) {
+  auto owner = std::unique_ptr<Engine>(new(std::nothrow) Engine(Uninitialized{}));
+  if(!owner) return EngineInitFailure{EngineInitStage::allocation};
+  if(auto failure = owner->initialize(capacity, first, end, std::move(directory))) return *failure;
+  return owner;
+}
 Engine::~Engine() = default;
-void Engine::bind(std::function<void(const Event&)> notifier) {
+EngineBindOutcome Engine::try_bind(std::function<void(const Event&)> notifier) {
 #ifdef PAL_SHELL_GENERATED_CLOCK
-  if(!impl_->ingress.begin_bind()) throw std::runtime_error("callback already bound or runtime closed");
+  if(!impl_->ingress.begin_bind()) return EngineBindOutcome::unavailable;
   const bool ready = static_cast<bool>(notifier);
   impl_->notifier = std::move(notifier);
   Impl::require_lifecycle_transition(impl_->ingress.finish_bind(ready));
 #else
   std::lock_guard<std::mutex> lock(impl_->ingress);
-  if(impl_->closed || impl_->notifier) throw std::runtime_error("callback already bound or runtime closed");
+  if(impl_->closed || impl_->notifier) return EngineBindOutcome::unavailable;
   impl_->notifier = std::move(notifier);
 #endif
+  return EngineBindOutcome::bound;
 }
-void Engine::run(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms, int inline_limit) {
-  run_limited(request, std::move(shell), std::move(command), std::move(cwd), tty, wait_ms, timeout_ms, inline_limit, 0);
-}
-void Engine::run_limited(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms, int inline_limit,
-                         id_t output_limit) {
-  launch(request, std::move(shell), std::move(command), std::move(cwd), tty, wait_ms, timeout_ms, inline_limit, output_limit, false);
-}
-void Engine::run_authorized(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms, int inline_limit) {
-  run_limited_authorized(request, std::move(shell), std::move(command), std::move(cwd), tty, wait_ms, timeout_ms, inline_limit, 0);
-}
-void Engine::run_limited_authorized(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms,
-                                    int inline_limit, id_t output_limit) {
-  if(tty) throw std::invalid_argument("privilege_pty_unsupported: approved commands cannot open a PTY");
-  launch(request, std::move(shell), std::move(command), std::move(cwd), tty, wait_ms, timeout_ms, inline_limit, output_limit, true);
-}
-void Engine::run_with_stdin(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms, int inline_limit,
-                            std::string stdin_text) {
-  launch(request, std::move(shell), std::move(command), std::move(cwd), tty, wait_ms, timeout_ms, inline_limit, 0, false, std::move(stdin_text));
-}
-void Engine::run_limited_with_stdin(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms,
-                                    int inline_limit, id_t output_limit, std::string stdin_text) {
-  launch(request, std::move(shell), std::move(command), std::move(cwd), tty, wait_ms, timeout_ms, inline_limit, output_limit, false, std::move(stdin_text));
-}
-void Engine::run_authorized_with_stdin(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms,
-                                       int inline_limit, std::string stdin_text) {
-  launch(request, std::move(shell), std::move(command), std::move(cwd), tty, wait_ms, timeout_ms, inline_limit, 0, true, std::move(stdin_text));
-}
-void Engine::run_limited_authorized_with_stdin(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms,
-                                               int inline_limit, id_t output_limit, std::string stdin_text) {
-  launch(request, std::move(shell), std::move(command), std::move(cwd), tty, wait_ms, timeout_ms, inline_limit, output_limit, true, std::move(stdin_text));
-}
-void Engine::launch(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms, int inline_limit,
+EngineAdmission Engine::try_launch(id_t request, std::string shell, std::string command, std::string cwd, bool tty, int wait_ms, int timeout_ms, int inline_limit,
                     id_t output_limit, bool allow_privilege, std::optional<std::string> stdin_text) {
   using namespace ::pal::shell::domain;
+  if(allow_privilege && tty && !stdin_text) return LaunchAdmission::privilege_pty_conflict;
   // Validate bytes before the Windows path adapter can allocate or decode them.
   auto admission = admit_launch(shell, command, cwd, tty, stdin_text.has_value(),
                                 wait_ms, timeout_ms, inline_limit, true);
@@ -1137,12 +1155,12 @@ void Engine::launch(id_t request, std::string shell, std::string command, std::s
     admission = admit_launch(shell, command, cwd, tty, stdin_text.has_value(),
                              wait_ms, timeout_ms, inline_limit, absolute);
   }
-  // Compatibility boundary for existing CPython/local wire callers.
-  if(admission != LaunchAdmission::accepted)
-    throw std::invalid_argument(std::string(launch_diagnostic(admission)));
+  if(admission != LaunchAdmission::accepted) return admission;
   auto allocated = impl_->allocate_id();
-  if(!allocated) throw std::runtime_error("local engine ID range exhausted");
-  auto session = std::make_unique<Impl::Session>(impl_.get(), SessionIdentity{*allocated}, RequestIdentity{request}, output_limit);
+  if(!allocated) return ::pal::shell::contract::LaunchResourceFailure::identity_exhausted;
+  auto session = std::unique_ptr<Impl::Session>(new(std::nothrow) Impl::Session(
+      impl_.get(), SessionIdentity{*allocated}, RequestIdentity{request}, output_limit));
+  if(!session) return ::pal::shell::contract::LaunchResourceFailure::allocation;
   session->shell = std::move(shell);
   session->command = std::move(command);
   session->cwd = std::move(cwd);
@@ -1152,14 +1170,14 @@ void Engine::launch(id_t request, std::string shell, std::string command, std::s
   session->tty = tty;
   session->wait_ms = wait_ms;
   session->timeout_ms = timeout_ms;
-  impl_->post_compat(request, [owner = impl_.get(), session = std::move(session)]() mutable {
+  return impl_->post(request, [owner = impl_.get(), session = std::move(session)]() mutable {
     // Owning transfer to the reactor; the registry owns the sole Session.
     owner->begin(std::move(session));
   });
 }
-void Engine::read(id_t request, id_t id, int wait_ms) {
-  if(wait_ms < 0) throw std::invalid_argument("negative wait budget");
-  impl_->post_compat(request, [=, this] {
+EngineAdmission Engine::try_read(id_t request, id_t id, int wait_ms) {
+  if(wait_ms < 0) return ::pal::shell::contract::ControlInputFailure::read_wait;
+  return impl_->post(request, [=, this] {
     auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
     if(!session) return;
     if(session->result.finished()) impl_->emit(impl_->snapshot(session.view(), RequestIdentity{request}));
@@ -1167,9 +1185,9 @@ void Engine::read(id_t request, id_t id, int wait_ms) {
       impl_->fail(request, failure->diagnostic());
   });
 }
-void Engine::watch(id_t request, id_t id, int wait_ms, int extend_by_ms) {
-  if(wait_ms <= 0 || wait_ms > 300000 || extend_by_ms < 0) throw std::invalid_argument("invalid watch budget");
-  impl_->post_compat(request, [=, this] {
+EngineAdmission Engine::try_watch(id_t request, id_t id, int wait_ms, int extend_by_ms) {
+  if(wait_ms <= 0 || wait_ms > 300000 || extend_by_ms < 0) return ::pal::shell::contract::ControlInputFailure::watch_budget;
+  return impl_->post(request, [=, this] {
     auto s = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
     if(!s) return;
     if(s->result.exit_seen()) return impl_->reject(RequestIdentity{request}, LocalStateRejection::process_exited);
@@ -1189,9 +1207,9 @@ void Engine::watch(id_t request, id_t id, int wait_ms, int extend_by_ms) {
     impl_->emit(impl_->snapshot(s.view(), RequestIdentity{request}));
   });
 }
-void Engine::extend(id_t request, id_t id, int extend_by_ms) {
-  if(extend_by_ms <= 0) throw std::invalid_argument("positive extension required");
-  impl_->post_compat(request, [=, this] {
+EngineAdmission Engine::try_extend(id_t request, id_t id, int extend_by_ms) {
+  if(extend_by_ms <= 0) return ::pal::shell::contract::ControlInputFailure::extension;
+  return impl_->post(request, [=, this] {
     auto s = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
     if(!s) return;
     if(s->result.exit_seen()) return impl_->reject(RequestIdentity{request}, LocalStateRejection::process_exited);
@@ -1206,8 +1224,8 @@ void Engine::extend(id_t request, id_t id, int extend_by_ms) {
     impl_->emit(impl_->snapshot(s.view(), RequestIdentity{request}));
   });
 }
-void Engine::unwatch(id_t request, id_t id) {
-  impl_->post_compat(request, [=, this] {
+EngineAdmission Engine::try_unwatch(id_t request, id_t id) {
+  return impl_->post(request, [=, this] {
     auto s = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
     if(!s) return;
     auto clock_result = s->lifecycle.unwatch();
@@ -1220,8 +1238,8 @@ void Engine::unwatch(id_t request, id_t id) {
     impl_->emit(impl_->snapshot(s.view(), RequestIdentity{request}));
   });
 }
-void Engine::write(id_t request, id_t id, std::string input) {
-  impl_->post_compat(request, [this, request, id, input = std::move(input)] {
+EngineAdmission Engine::try_write(id_t request, id_t id, std::string input) {
+  return impl_->post(request, [this, request, id, input = std::move(input)] {
     auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
     if(!session) return;
     if(!session->tty || !session->output || session->result.exit_seen() || session->stop_cause != StopCause::none)
@@ -1238,9 +1256,9 @@ void Engine::write(id_t request, id_t id, std::string input) {
     impl_->emit(std::move(event));
   });
 }
-void Engine::resize(id_t request, id_t id, int rows, int columns) {
-  if(rows < 1 || columns < 1 || rows > 65535 || columns > 65535) throw std::invalid_argument("invalid terminal size");
-  impl_->post_compat(request, [=, this] {
+EngineAdmission Engine::try_resize(id_t request, id_t id, int rows, int columns) {
+  if(rows < 1 || columns < 1 || rows > 65535 || columns > 65535) return ::pal::shell::contract::ControlInputFailure::terminal_size;
+  return impl_->post(request, [=, this] {
     auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
     if(!session) return;
     if(!session->tty || !session->output || session->result.exit_seen()) return impl_->reject(RequestIdentity{request}, LocalStateRejection::no_live_pty);
@@ -1253,16 +1271,16 @@ void Engine::resize(id_t request, id_t id, int rows, int columns) {
     impl_->emit(impl_->snapshot(session.view(), RequestIdentity{request}));
   });
 }
-void Engine::terminate(id_t request, id_t id) {
-  impl_->post_compat(request, [=, this] {
+EngineAdmission Engine::try_terminate(id_t request, id_t id) {
+  return impl_->post(request, [=, this] {
     auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
     if(!session) return;
-    if(!session->result.finished()) session->controller->cancel(true);
+    if(!session->result.finished()) session->controller.cancel(true);
     impl_->emit(impl_->snapshot(session.view(), RequestIdentity{request}));
   });
 }
-void Engine::release(id_t request, id_t id) {
-  impl_->post_compat(request, [=, this] {
+EngineAdmission Engine::try_release(id_t request, id_t id) {
+  return impl_->post(request, [=, this] {
     auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id}, Impl::LookupIntent::cleanup_retry);
     if(!session) return;
     if(!session->result.finished()) return impl_->reject(RequestIdentity{request}, LocalStateRejection::session_running);
@@ -1280,8 +1298,8 @@ void Engine::release(id_t request, id_t id) {
     impl_->emit(std::move(event));
   });
 }
-void Engine::release_output(id_t request, id_t id) {
-  impl_->post_compat(request, [=, this] {
+EngineAdmission Engine::try_release_output(id_t request, id_t id) {
+  return impl_->post(request, [=, this] {
     // The current local output allocation is deliberately the same numeric
     // allocation as its session. Convert only at this existing owner map.
     const OutputIdentity output{id};
@@ -1305,8 +1323,8 @@ void Engine::release_output(id_t request, id_t id) {
     impl_->emit(std::move(event));
   });
 }
-void Engine::acknowledge(id_t request, id_t id, bool terminal) {
-  impl_->post_compat(request, [=, this] {
+EngineAdmission Engine::try_acknowledge(id_t request, id_t id, bool terminal) {
+  return impl_->post(request, [=, this] {
     auto session = impl_->lookup_or_reject(RequestIdentity{request}, SessionIdentity{id});
     if(!session) return;
     session->delivered = true;
@@ -1318,13 +1336,13 @@ void Engine::acknowledge(id_t request, id_t id, bool terminal) {
     impl_->emit(std::move(event));
   });
 }
-void Engine::cancel_request(id_t request, id_t target) {
-  impl_->post_compat(request, [=, this] {
+EngineAdmission Engine::try_cancel_request(id_t request, id_t target) {
+  return impl_->post(request, [=, this] {
     for(auto id : impl_->live_ids()) {
       auto found = impl_->sessions.find(id);
       if(found == impl_->sessions.end()) continue;
       auto session = impl_->live_session(id);
-      if(session->initial_request == RequestIdentity{target} && !session->delivered && !session->result.finished()) session->controller->cancel(true);
+      if(session->initial_request == RequestIdentity{target} && !session->delivered && !session->result.finished()) session->controller.cancel(true);
       for(auto* timer = session->timers; timer;) {
         auto* next = timer->next;
         if(timer->kind == Impl::TimerKind::wait && timer->request == RequestIdentity{target} && !timer->initial) {
@@ -1342,8 +1360,8 @@ void Engine::cancel_request(id_t request, id_t target) {
     impl_->emit(std::move(event));
   });
 }
-void Engine::acquire_write(id_t request) {
-  impl_->post_compat(request, [=, this] {
+EngineAdmission Engine::try_acquire_write(id_t request) {
+  return impl_->post(request, [=, this] {
     // Keep API 2 lease tokens for existing callers without excluding other
     // tool calls or shell sessions. State changes stay on the reactor.
     auto allocated = impl_->allocate_id();
@@ -1357,8 +1375,8 @@ void Engine::acquire_write(id_t request) {
     impl_->emit(std::move(event));
   });
 }
-void Engine::release_write(id_t request, id_t lease) {
-  impl_->post_compat(request, [=, this] {
+EngineAdmission Engine::try_release_write(id_t request, id_t lease) {
+  return impl_->post(request, [=, this] {
     if(!impl_->write_leases.erase(WriteLeaseIdentity{lease})) return impl_->reject(RequestIdentity{request}, LocalStateRejection::invalid_write_lease);
     Event event;
     event.request = request;
@@ -1366,9 +1384,10 @@ void Engine::release_write(id_t request, id_t lease) {
     impl_->emit(std::move(event));
   });
 }
-void Engine::close() {
-  if(Impl::delivering == impl_.get()) throw std::runtime_error("close must be scheduled on the host thread, outside the native callback");
+EngineCloseOutcome Engine::try_close() {
+  if(Impl::delivering == impl_.get()) return EngineCloseOutcome::from_callback;
   impl_->shutdown();
+  return EngineCloseOutcome::closed;
 }
 int Engine::callback_errors() const { return impl_->notification_errors.load(); }
 }

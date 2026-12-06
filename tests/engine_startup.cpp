@@ -58,8 +58,8 @@ extern "C" int __wrap_uv_async_init(uv_loop_t* loop, uv_async_t* handle, uv_asyn
 }
 
 extern "C" int __wrap_posix_memalign(void** value, size_t align, size_t size) {
-  // The pinned FF blueprint's lite_ptr uses this allocator, after the
-  // executor's uv_async handle has registered successfully.
+  // Historically the heap-owned blueprint allocated here. Keep the trap
+  // armed to prove inline blueprint startup does not need this allocation.
   if(fail_next_allocation) {
     fail_next_allocation = false;
     ++allocation_faults;
@@ -85,17 +85,24 @@ int main() {
   CHECK(initialized == 1 && closed == 1 && executor_initialized == 0);
 
   fault = Fault::blueprint_allocation;
-  try {
+  {
     Engine engine(1);
-    CHECK(false);
-  } catch(const std::bad_alloc&) {}
-  CHECK(initialized == 2 && closed == 2 && executor_initialized == 1 && allocation_faults == 1);
+    engine.close();
+  }
+  CHECK(initialized == 2 && closed == 2 && executor_initialized == 1 && allocation_faults == 0);
 
+  fault = Fault::loop_init;
+  auto loop_failure = std::get<portal::pal_shell::EngineInitFailure>(Engine::create(1));
+  CHECK(loop_failure.stage == portal::pal_shell::EngineInitStage::loop && loop_failure.code == UV_ENOMEM);
+  fault = Fault::executor_init;
+  auto executor_failure = std::get<portal::pal_shell::EngineInitFailure>(Engine::create(1));
+  CHECK(executor_failure.stage == portal::pal_shell::EngineInitStage::executor && executor_failure.code == UV_ENOMEM);
+  CHECK(initialized == 3 && closed == 3);
   fault = Fault::none;
   for(unsigned i = 0; i < 32; ++i) {
     Engine engine(1);
     engine.close();
     engine.close();
   }
-  CHECK(initialized == 34 && closed == 34 && executor_initialized == 33);
+  CHECK(initialized == 35 && closed == 35 && executor_initialized == 33);
 }

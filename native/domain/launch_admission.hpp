@@ -4,7 +4,7 @@
 
 namespace pal::shell::domain {
 enum class LaunchAdmission : std::uint8_t {
-  accepted, stdin_pty_conflict, output_budget, negative_timeout, embedded_nul, command_path
+  accepted, privilege_pty_conflict, stdin_pty_conflict, output_budget, negative_timeout, embedded_nul, command_path
 };
 // Platform path interpretation belongs to the OS adapter. This reducer consumes
 // its fact only after byte-level validation and never allocates or submits work.
@@ -23,6 +23,7 @@ constexpr LaunchAdmission admit_launch(std::string_view shell, std::string_view 
 constexpr std::string_view launch_diagnostic(LaunchAdmission result) noexcept {
   switch(result) {
   case LaunchAdmission::accepted: return {};
+  case LaunchAdmission::privilege_pty_conflict: return "privilege_pty_unsupported: approved commands cannot open a PTY";
   case LaunchAdmission::stdin_pty_conflict: return "stdin_pty_conflict: stdin requires tty=false";
   case LaunchAdmission::output_budget: return "invalid output budget";
   case LaunchAdmission::negative_timeout: return "negative timeout";

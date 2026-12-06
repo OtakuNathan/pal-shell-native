@@ -1064,3 +1064,126 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
 - 此项只验收 POSIX process translation unit；完整 runtime.cpp 的 FF、
   thread、公开 ABI 和 Windows 异常边界仍未完成，不等于 Phase 2 完成。
 - 最终本机 modern CTest 60/60、legacy CTest 9/9 通过；未验收其他平台。
+
+### Typed physical thread acquisition
+
+- Engine reactor 与 child waiter 使用 `OwnerThread` 包装 uv_thread_create/join，
+  start 返回 ThreadStartFailure，无 std::thread 构造异常；公开构造器仍在
+  ABI 边界翻译 reactor 创建失败。未 join 就销毁属于 invariant violation。
+- waiter 输入为 registry 中保留至 physical join 的不可变 WaitJob
+  （owner/id/pid），不取得跨线程 mutable Session access。结果经 executor
+  回原 owner，join 后才提交 observed_exit。
+- waiter 创建失败直接返回 typed startup failure，回滚已启动 child、
+  timers 和 IO。fixture 注入 reactor/waiter 两处 EAGAIN，验证可见错误、
+  Engine close 和无遗留 child。仍保留每 child 的阻塞 wait lane；本项
+  不声称完成 FF graph/noexception runtime 或 Common Worker。
+- thread fault fixture Valgrind 0 errors、0 definite/indirect/possible lost
+  bytes，200 bytes still reachable；其他平台尚未验证。
+- 本机 modern CTest 61/61、legacy 10/10 通过，包含原 exit/cancel race；
+  完整 host/worker pytest 尚未重跑。
+
+### Typed FF flow error channel
+
+- Engine Blueprint、ProcessAwaitable 和 Receiver 改用 FlowFailure，显式
+  区分 cancellation、awaitable_create_failed 和 async_submission_failed，
+  不再将 std::exception_ptr 作为这条业务 flow 的 error channel。
+- awaitable 构造 noexcept，提供 available；Receiver 对尚未启动进程的
+  flow failure 经既有 SpawnFailed relation 结算，不遗留仅 flow_done 状态。
+- 故障注入探查揭示未解决门禁：Engine 构造/bind 后拒绝下一次
+  posix_memalign，实际命中更早的 FF runner/controller 分配并因 bad_alloc
+  terminate，不能作为 awaitable allocation failure 的成功证据。该临时
+  探查未纳入绿色 CTest；后续必须增加可运行回归并修复 runner admission。
+- 原 startup allocator/library exception boundary、public ABI 和全 Engine
+  noexception gate 仍保留；此提交不是完整无异常验收。
+- 现有本机 modern CTest 61/61、legacy 10/10 通过；这些回归不覆盖上述
+  runner 分配失败，也不证明 awaitable 分配失败的 Engine 集成路径。
+
+### Registry-owned FF controller and allocation probe correction
+
+- gdb catch-throw 确认上轮拒绝 posix_memalign 的抛出发生在调用方
+  Engine::launch 构造 Session（其 controller 的 lite_ptr 分配），不是
+  已进入 reactor 的 runner 调度；临时测试没有捕获公开 API 异常才终止。
+  上轮的 runner/controller 定位只是初步推断，此处更正。
+- flow_controller 直接嵌入 registry-owned Session，不再独立分配或共享
+  ownership。FF runner 使用显式 borrowed controller pointer；当前 FF
+  在 owner continuation 调用 Receiver 前重置 cancel handler，Session
+  由既有 FlowComplete/physical join gate 保留到可退役。
+- 固化原故障触发为实际 Engine fixture：构造/bind 后拒绝下一次
+  posix_memalign，命令正常完成且 fault 仍未消费，证明命令不再发生
+  该独立 controller 分配；随后命令 returncode 7 可正常交付。
+- 不声称所有内存失败已经 covered：Session/registry/FF awaitable 本身
+  的分配与全 Engine noexception gate 仍需继续处理。
+- 该 fixture Valgrind 0 errors，0 definite/indirect/possible lost bytes，
+  200 bytes still reachable。
+- 最终本机 modern CTest 62/62、legacy 11/11 通过，保留 exit/cancel
+  races；完整 host/worker 与其他平台未重跑。
+
+### Engine-owned blueprint and integration refresh
+
+- Blueprint 改为 Engine 内的 optional owning value；runner 使用显式借用
+  view，Engine shutdown drain/join 结束前不销毁 blueprint。去除每图
+  独立 lite_ptr 分配及 continuation 引用计数，startup outcome 不再携带
+  exception_ptr；start_reactor 本身 noexcept。
+- 旧 startup fixture 的 blueprint ENOMEM 期望已改为证明该分配不再发生：
+  trap 保持开启，Engine 仍可启动/关闭，uv loop 正确关闭。首次全 CTest
+  中其旧断言失败，其余 61 项通过；更新 fixture 后定向 1/1 通过。
+- legacy CTest 11/11；flow owner fixture Valgrind 0 errors、0 lost bytes
+  （200 bytes still reachable）。全 runtime noexception gate 仍未完成。
+- 当前 .venv-native（Python 3.13.5）配合 build/modern + 源码 worker
+  跑 tests/test_*.py：158 passed、2 skipped；Pal 对照 checkout 1dd8d0f5。
+- 同一现代构建配合 PAL_SHELL_LOCAL_WORKER 指向 build/modern sidecar、
+  Pal native-full-owner-lease-checked build 和 1dd8d0f5 源码运行完整
+  tests/pal_host：271 passed、1 skipped，157.40s。测试未执行线上激活。
+
+### Typed public session-control admission
+
+- 13 个实际控制入口提供 try_read/watch/extend/unwatch/write/resize/
+  terminate/release/release_output/acknowledge/cancel_request/acquire_write/
+  release_write，返回 EngineAdmission（PostAdmission 或 ControlInputFailure）。
+  已接受 work 仍按原 owner/Event 提交业务结果，accepted 不表示执行成功。
+- 原 C++/Python/Portal 入口移至 runtime_compat.cpp，统一将 typed
+  admission 翻译成原 invalid_argument/runtime_error 及原诊断；不复制业务。
+- 新 fixture 以 -fno-exceptions 编译，调用实际 Engine 检查非法参数与
+  unbound/closed 拒绝无事件，以及合法 unknown-session lookup 先 accepted
+  后产生 rejected Event。runtime.cpp 本身仍有启动/allocator/ABI 异常，
+  本项不宣告整个 Engine exception-disabled。
+- 同现代构建 worker tests/test_*.py 158 passed、2 skipped。
+- 最终 modern CTest 63/63、legacy 12/12 通过；上轮 host 271/1
+  结果不作为本次新 API 的完整 host 重跑。下一项为 launch 的 typed
+  admission 和兼容包装分离。
+
+### Typed launch admission and compatibility isolation
+
+- `try_launch` 返回参数、identity exhaustion、Session allocation 或
+  publication outcome；Session 使用 nothrow allocation，失败不提交且
+  不复用已消费 identity。既有 run 系列与 launch 异常翻译移至
+  runtime_compat.cpp，保留原诊断和 allocation 的 bad_alloc 类型。
+- native launch 保留已授权命令的非 PTY 限制；allow_privilege 仍仅供
+  已经过既有 host 授权的调用者使用，没有新增授权机制或权限。
+- `post_compat` 已移除，原生控制和启动都直接消费 typed PostAdmission。
+  Windows path conversion、Engine 构造/bind/close 和 callback/library
+  边界仍待处理，不能据此宣告整个 Engine noexception。
+- 新 -fno-exceptions fixture 直接调用 Engine，验证非法 shell、授权
+  PTY 拒绝、注入 Session 分配失败、后续正常退出及 range exhaustion；
+  仅成功提交生成 Event，分配失败的 ID 不复用。
+- 最终 modern CTest 64/64、legacy 13/13，worker pytest 158 passed /
+  2 skipped。完整 host 在本轮 API 拆分后尚未重跑。
+
+### Typed Engine lifecycle and bounded completion storage
+
+- Engine::create 返回 owning Engine 或 EngineInitFailure，区分 capacity、
+  allocation、thread、loop、executor；try_bind/try_close 返回生命周期拒绝。
+  原构造器、bind、close 的异常兼容包装移至 runtime_compat.cpp。
+- Impl 分离 construction/start，失败或未启动的 reactor 不进入正常
+  shutdown；启动失败 join 后销毁，成功的 Engine 保持既有 close 协议。
+- 完成队列替换为 32 项内联数组，保持完成顺序、可投递结果淘汰及显式
+  release 的删除行为。实际 admission 已在启动前预留最多 32 个结果槽。
+  Impl construction 不再依赖 deque 分配，移除初始化 bad_alloc catch。
+- -fno-exceptions 调用端验证非法 capacity、两层 owner 分配失败、重复
+  bind/close、关闭后 bind 和回调内 close 拒绝；真实线程/loop/executor
+  故障注入同时验证 typed 与历史异常 API，失败后可以正常启动关闭。
+- modern CTest 64/64、legacy 13/13，Worker 158 passed / 2 skipped；
+  分配 fixture 补充后在两个 profile 单独重跑通过。startup fixture 的
+  Valgrind error summary 为 0；该检查不代表整个 Engine 内存验证完成。
+- 此项仍为 Phase 2 增量：runtime 内部容器/业务分配、callback ABI、
+  Windows 异常路径和后续 Python 服务 owner 迁移仍未全部完成。
