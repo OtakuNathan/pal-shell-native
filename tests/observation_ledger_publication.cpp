@@ -134,6 +134,12 @@ int main() {
     CHECK(Converter::to(context, waiter) == nullptr && PyErr_ExceptionMatches(PyExc_MemoryError));
     PyErr_Clear();
     CHECK(owner.pending() == 0 && owner.inspect(waiter.ticket).code == 2);
+    auto periodic = owner.start_poll("[1,epoch]");
+    CHECK(periodic.code == 0);
+    fail_reply = true;
+    CHECK(Converter::to(context, periodic) == nullptr && PyErr_ExceptionMatches(PyExc_MemoryError));
+    PyErr_Clear();
+    CHECK(owner.pending() == 0 && owner.inspect(periodic.ticket).code == 2);
   }
   {
     auto owner = std::make_unique<portal::pal_shell::ObservationLedger>(true);

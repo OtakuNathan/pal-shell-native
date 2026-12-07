@@ -4,6 +4,7 @@ from __future__ import annotations
 from pal.shared.diagnostics import exception_diagnostic, diagnostic_text
 
 import asyncio
+import json
 import os
 import tempfile
 from uuid import uuid4
@@ -18,16 +19,17 @@ class ShellRouter(ShellRuntime):
     def __init__(self, *, owner, **kwargs):
         super().__init__(**kwargs)
         self.owner = owner
-        self.routes = Routes()
+        self.routes = Routes(changed=lambda: self.resume())
         self.tickets = self.routes.tickets
         self.operations = self.routes.operations
         self.remote_completions = {}
         self.cursors = self.routes.cursors
-        self.poll_task = None
-        self._retirement_retry_targets = set()
+        self._poller = None
+        self._poll_closing = False
+        self._poll_cleanup = None
         self.cache = tempfile.TemporaryDirectory(prefix='pal-shell-output-')
         self.output_cache = None
-        self.poll_targets = {}
+        self._poll_calls = {}  # Callback associations; native FF owns their scopes and waits.
         self.remote_foreground = set()
         self.operation_context = self.routes.contexts
         self.observation_support = {}
@@ -103,7 +105,7 @@ class ShellRouter(ShellRuntime):
                 'transport_lost', 'transport_timeout', 'transport_closed', 'transport_unavailable',
                 'backend_unavailable', 'connection_unavailable',
             }):
-                self._retirement_retry_targets.add((ticket.target, ticket.epoch))
+                self.routes.native.poll_offline(ticket.target, ticket.epoch)
             if exc.code == 'runtime_changed':
                 self.routes.native.reject_epoch(ticket.target, ticket.epoch, sequence)
             # A read's NOT_STARTED describes only that read, never the command
@@ -119,10 +121,43 @@ class ShellRouter(ShellRuntime):
         return result
 
     def resume(self):
-        if not self._closed and self.owner.remote_port and self.remote_work and (self.poll_task is None or self.poll_task.done()):
-            self.poll_task = self.loop.create_task(self._poll())
+        groups = (set(self.routes.native.poll_groups(list(self.owner.retiring_transient_turns)))
+            if not self._closed and not self._poll_closing and self.owner.remote_port and self.remote_work else set())
+        for key in set(self._poll_calls) - groups:
+            self._poll_calls.pop(key)
+            self.routes.native.poll_offline(*key)
+            self._poller.cancel_scope(self._poll_key(key))
+        for key in groups - self._poll_calls.keys():
+            if self._poller is None:
+                from .host_recovery import HostRecovery
+                self._poller = HostRecovery()
+            self.routes.native.poll_offline(*key)
+            from .observation_ledger import NativeObservationError
+            try:
+                self._start_poll(key)
+            except NativeObservationError as error:
+                if error.code != 5:
+                    raise
+                LOGGER.warning('shell event poll admission full target=%s; original execution remains owned', key[0])
 
-    def _adopt(self, ticket, result):
+    @staticmethod
+    def _poll_key(key):
+        return json.dumps(key, ensure_ascii=False, separators=(',', ':'))
+
+    def _start_poll(self, key):
+        async def operation(ticket, attempt):
+            await self._poll_once(*key, permit=(ticket, attempt))
+        def finished(outcome, error, value):
+            if self._poll_calls.get(key) is task:
+                self._poll_calls.pop(key)
+            if outcome not in (0, 3):
+                LOGGER.warning('shell event poll stopped target=%s error=%s', key[0], type(error).__name__ if error else outcome)
+            if outcome == 3 and not self._poll_closing:
+                self.loop.call_soon(self.resume)
+        task = self._poller.start_poll(self._poll_key(key), operation, finished)
+        self._poll_calls[key] = task
+
+    def _adopt(self, ticket, result, *, polling=False):
         result = dict(result)
         if ticket.target_name:
             result['target_name'] = ticket.target_name
@@ -130,7 +165,8 @@ class ShellRouter(ShellRuntime):
         result.update(target=ticket.target, session_id=ticket.public_id,
                       operation_id=ticket.operation_id,
                       output_id=f'{ticket.target}:{ticket.epoch}:{ticket.output_id}')
-        self.resume()
+        if not polling:
+            self.resume()
         return result
 
     async def _outcome(self, ticket, response):
@@ -528,74 +564,60 @@ class ShellRouter(ShellRuntime):
         if ticket.public_id:
             self._mark_consumed(ticket.public_id)
         self.remote_completions.pop(ticket.public_id, None)
+        self.resume()
         return cleanup
 
-    async def _poll_target(self, target, epoch):
-        reachable = False
-        while not self._closed and self.owner.remote_port:
-            ticket = next((t for t in self.operations.values() if (t.target, t.epoch) == (target, epoch)), None)
-            if ticket is None:
-                return
-            try:
-                response = await self._rpc(ticket, 'events', {'after': self.cursors.get((target, epoch), 0), 'wait_ms': 0})
-                if not reachable or (target, epoch) in self._retirement_retry_targets:
-                    self._retirement_retry_targets.discard((target, epoch))
-                    for execution in tuple(self.operations.values()):
-                        if (execution.target, execution.epoch) == (target, epoch):
-                            self.owner.queue_transient_retirement(execution.origin_turn)
-                reachable = True
-                for event in response['events']:
-                    result = event['result']
-                    decision, owner = self.routes.event_owner(target, epoch, result.get('execution_id') or '', result['session_id'])
-                    if decision == 2:
-                        break  # Native ownership may still be getting assigned.
-                    if decision == 1:
-                        # All Pal tickets exist before submission. An event for
-                        # an unowned execution must not starve later owned ones.
-                        self.cursors[(target, epoch)] = event['cursor']
-                        continue
-                    adopted = self._adopt(owner, result)
-                    if owner.origin_turn in self.owner.retiring_transient_turns:
-                        if owner.public_id:
-                            observed = self.owner.sessions.setdefault(owner.public_id,
-                                dict(self.operation_context.get(owner.operation_id, {})))
-                            observed['latest_status'] = adopted['status']
-                        self.owner.queue_transient_retirement(owner.origin_turn)
-                        self.cursors[(target, epoch)] = event['cursor']
-                        continue
-                    observed = self.owner.sessions.setdefault(owner.public_id,
-                        dict(self.operation_context.get(owner.operation_id, {})))
-                    observed['latest_status'] = adopted['status']
-                    if (not self.routes.native.consumed(owner.public_id)
-                        and (adopted['status'] in TERMINAL or (adopted.get('watching', True)
-                        and observed.get('watching', True)
-                        and adopted.get('watch_generation', 0) >= observed.get('watch_generation', 0)))):
-                        self.remote_completions[owner.public_id] = Completion(owner.public_id, owner.origin_turn, adopted)
-                        self.owner.notify()
-                    self.cursors[(target, epoch)] = event['cursor']
-            except RemoteFailure:
-                reachable = False
-                pass  # Reachability is not execution state. Tickets remain resident.
-            await asyncio.sleep(1)
-
-    async def _poll(self):
+    async def _poll_once(self, target, epoch, *, permit):
+        if self._closed or self._poll_closing or self.owner.remote_port is None:
+            self._poller.cancel_scope(self._poll_key((target, epoch)))
+            return
+        ticket = next((t for t in self.operations.values() if (t.target, t.epoch) == (target, epoch)), None)
+        if ticket is None:
+            return
         try:
-            while not self._closed and self.owner.remote_port and self.remote_work:
-                groups = set(self.routes.native.poll_groups(list(self.owner.retiring_transient_turns)))
-                for key in groups:
-                    if key not in self.poll_targets or self.poll_targets[key].done():
-                        self.poll_targets[key] = self.loop.create_task(self._poll_target(*key))
-                for key in set(self.poll_targets) - groups:
-                    task = self.poll_targets.pop(key)
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-                await asyncio.sleep(1)
+            response = await self._rpc(ticket, 'events', {'after': self.cursors.get((target, epoch), 0), 'wait_ms': 0})
+            if not self._poller.current(*permit):
+                return
+            for turn_id in self.routes.native.poll_connected(target, epoch):
+                self.owner.queue_transient_retirement(turn_id)
+            for event in response['events']:
+                if not self._poller.current(*permit):
+                    break
+                result = event['result']
+                decision, owner = self.routes.event_owner(target, epoch, result.get('execution_id') or '', result['session_id'])
+                if decision == 2:
+                    break  # Native ownership may still be getting assigned.
+                if decision == 1:
+                    # All Pal tickets exist before submission. An event for
+                    # an unowned execution must not starve later owned ones.
+                    self.cursors[(target, epoch)] = event['cursor']
+                    continue
+                adopted = self._adopt(owner, result, polling=True)
+                if owner.origin_turn in self.owner.retiring_transient_turns:
+                    if owner.public_id:
+                        observed = self.owner.sessions.setdefault(owner.public_id,
+                            dict(self.operation_context.get(owner.operation_id, {})))
+                        observed['latest_status'] = adopted['status']
+                    self.owner.queue_transient_retirement(owner.origin_turn)
+                    self.cursors[(target, epoch)] = event['cursor']
+                    continue
+                observed = self.owner.sessions.setdefault(owner.public_id,
+                    dict(self.operation_context.get(owner.operation_id, {})))
+                observed['latest_status'] = adopted['status']
+                if (not self.routes.native.consumed(owner.public_id)
+                    and (adopted['status'] in TERMINAL or (adopted.get('watching', True)
+                    and observed.get('watching', True)
+                    and adopted.get('watch_generation', 0) >= observed.get('watch_generation', 0)))):
+                    self.remote_completions[owner.public_id] = Completion(owner.public_id, owner.origin_turn, adopted)
+                    self.owner.notify()
+                self.cursors[(target, epoch)] = event['cursor']
+        except RemoteFailure:
+            self.routes.native.poll_offline(target, epoch)
+        except Exception:
+            self.routes.native.poll_offline(target, epoch)
+            raise
         finally:
-            tasks = list(self.poll_targets.values())
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            self.poll_targets.clear()
+            self.resume()
 
     def drain_completions(self):
         result = super().drain_completions()
@@ -624,20 +646,32 @@ class ShellRouter(ShellRuntime):
             raise ShellRejected("execution_busy: remote operations are still active")
         super().close_idle()
         # No retained tickets remain; this task can only be finishing a read-only poll.
-        if self.poll_task and not self.poll_task.done():
-            self.loop.call_soon_threadsafe(self.poll_task.cancel)
+        self._poll_closing = True
+        if self._poller is not None:
+            self._poller.stop()
+            self._poll_cleanup = self.loop.create_task(self._poller.close())
+            self._poll_cleanup.add_done_callback(self._poll_cleanup_finished)
         if self.output_cache is not None:
             self.output_cache.close_idle()
         self.cache.cleanup()
 
+    @staticmethod
+    def _poll_cleanup_finished(task):
+        if not task.cancelled() and task.exception() is not None:
+            LOGGER.error('shell poll cleanup failed', exc_info=task.exception())
+
     async def close(self):
+        self._poll_closing = True
+        if self._poller is not None:
+            self._poller.stop()
         remote_tasks = [task for task in self.remote_foreground if task is not asyncio.current_task()]
         for task in remote_tasks:
             task.cancel()
         await asyncio.gather(*remote_tasks, return_exceptions=True)
-        if self.poll_task:
-            self.poll_task.cancel()
-            await asyncio.gather(self.poll_task, return_exceptions=True)
+        if self._poller is not None:
+            await self._poller.close()
+        if self._poll_cleanup is not None:
+            await asyncio.shield(self._poll_cleanup)
         if self.output_cache is not None:
             await self.output_cache.close()
         await super().close()

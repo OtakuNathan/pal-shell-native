@@ -415,7 +415,7 @@ PyMODINIT_FUNC PyInit__pal_shell_host() {
     Py_DECREF(result);
     return nullptr;
   }
-  if(PyModule_AddIntConstant(result, "ROUTE_REGISTRY_VERSION", 2) < 0) {
+  if(PyModule_AddIntConstant(result, "ROUTE_REGISTRY_VERSION", 3) < 0) {
     Py_DECREF(result);
     return nullptr;
   }
@@ -427,7 +427,7 @@ PyMODINIT_FUNC PyInit__pal_shell_host() {
     Py_DECREF(result);
     return nullptr;
   }
-  if(PyModule_AddIntConstant(result, "HOST_RECOVERY_VERSION", 2) < 0) {
+  if(PyModule_AddIntConstant(result, "HOST_RECOVERY_VERSION", 3) < 0) {
     Py_DECREF(result);
     return nullptr;
   }

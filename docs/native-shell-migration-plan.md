@@ -3258,3 +3258,81 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   snapshot ingestion, caller-side path canonicalization, Windows asynchronous
   notification and final combined paired acceptance. Phase 4/5/6 remain
   incomplete. No activation, push or release was performed.
+
+### FF-owned resident event polling and callback return permits
+
+- Resident routing no longer runs Python global/per-target `while + sleep`
+  polling tasks. It reuses HostRecovery's existing FF `via(uv_executor)` /
+  awaitable graph for bounded periodic scopes. C++ owns the fixed poll interval,
+  repeat admission, cancellation, accepted callback drain, predecessor ordering
+  and physical timer closure. Ordinary recovery retains its independent maximum
+  of one to five attempts. Periodic scopes repeat successful/read-retry feedback
+  until cancelled; permanent errors end the scope. An exhausted unsigned attempt
+  counter refuses admission and closes instead of wrapping. No new owner thread
+  or application mutex/CV/Future was introduced.
+  Timer rearming refreshes libuv's cached clock after the actual host return;
+  a long host await cannot consume the new poll interval or retry backoff.
+- Native route policy still selects the desired target/epoch groups. Python
+  retains only callback/task associations and dispatches that projection. Route
+  index/context mutations notify the existing callback owner immediately,
+  including an unknown control introduced after a terminal observation; they no
+  longer depend on a global timer discovering new work. Poll capacity refusal
+  retains the original operation and never replaces its execution outcome.
+  Existing native retirement wakes admission after accepted cancellation joins.
+- Each accepted poll receives its exact native ticket/attempt permit. Before
+  accepting a returned event batch and each event, the adapter checks that the
+  native FF scope remains current. Cancelling and quickly reattaching the same
+  port cannot revive the old callback, even if it suppresses cancellation and
+  returns a real worker response later. Its replacement remains behind the old
+  same-key scope until actual callback return and retirement. Event application
+  completes its metadata turn before requesting the next group projection.
+- Reachability/reconnect facts and the originating turns to wake are now owned
+  by RouteRegistry. Read failures preserve tickets, reset only that probe's
+  connectivity evidence, and retry read-only event observation. They do not
+  confirm control effects or repeat commands. Failed host processing also resets
+  the probe evidence before FF retry. `HOST_RECOVERY_VERSION=3` and
+  `ROUTE_REGISTRY_VERSION=3` are required; the package hook checks the new route
+  protocol. Default and explicit legacy host builds pass.
+- Asynchronous closure stops native admission and joins accepted callbacks
+  through repeated caller cancellation. Synchronous idle detach invalidates the
+  read scope immediately and pins its native/Python callback owners in the
+  existing loop's cleanup task through actual return. The detached callback
+  cannot publish an event; it is not discarded merely because logical execution
+  is idle. Output-cache closure also joins an already-started shared recovery
+  close rather than treating its closed-admission flag as physical completion.
+- Initial focused host evidence in `route-poll-host-focused.log`: seventeen
+  cases pass and one exposes the missing mutation wakeup described above. The
+  original failing lost-submit/unknown-control case passes after correction in
+  `route-poll-claim-wakeup-focused.log`. Actual same-port reconnect with a held
+  old worker response passes in `route-poll-reconnect-focused.log`; four
+  post-mutation remote/reconnect/transient/release cases pass in
+  `route-poll-mutation-focused.log`. Twelve idle-detach, privilege and cancelled
+  cache-close checks pass in `route-poll-idle-lifecycle-focused.log`. Five local/
+  remote, old-worker observe and exact-package-loader checks pass in
+  `route-poll-compatibility-focused.log`. Groups overlap; existing builtin-type
+  deprecation warnings remain. No full suite was run.
+- Four CTests pass in `route-poll-final-native-focused.log`: exception-disabled
+  recovery and route drivers, real Lease-checked Portal publication, and guarded
+  generated HostRecovery TLC. The driver verifies twelve periodic cycles beyond
+  the ordinary retry budget, actual uv timer wake, stale-attempt feedback
+  refusal, cancellation/current-permit rejection, same-key reconnect waiting for
+  the accepted predecessor, shared capacity and exact native cleanup. Failed
+  Portal publication of a periodic scope compensates that exact stamp.
+  The Jacquard-generated base relation is reused unchanged; the separate guard
+  adds periodic mode with a finite saturated counter abstraction, preserving
+  ordinary bounded attempts and rejecting the expected missing-join mutant.
+  It does not prove arbitrary identities, 32-bit exhaustion or clock/OS liveness.
+- After correcting that cached-clock edge, the native recovery/publication
+  checks pass in `route-poll-return-deadline-focused.log`, including a real host
+  delay with no intermediate native drive. Periodic cancellation/join and the
+  ordinary retry-budget bridge checks pass in `route-poll-final-bridge-focused.log`
+  (two cases).
+- ASan/UBSan pass (`route-poll-sanitized.log`). Unsuppressed native Memcheck
+  reports zero errors and zero definite/indirect/possible loss; 4,424 reachable
+  bytes in two Lease registry allocations remain (`route-poll-valgrind.log`).
+  These are scoped results, not whole-process memory or performance acceptance.
+- Still open: remaining local/remote transport callback/request ownership,
+  host-file retention ownership, native streaming snapshot ingestion,
+  caller-side path canonicalization, Windows asynchronous notification and final
+  combined paired acceptance. Phase 4/5/6 remain incomplete. No activation,
+  push or release was performed.

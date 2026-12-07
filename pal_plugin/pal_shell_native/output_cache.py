@@ -226,6 +226,7 @@ class OutputCache(HostRecovery):
 
     async def close(self):
         if self.closed:
+            await super().close()
             return
         _checked(self.native.cache_stop())
         self.closing = True

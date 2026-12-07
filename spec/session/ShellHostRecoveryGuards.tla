@@ -1,21 +1,23 @@
 ---- MODULE ShellHostRecoveryGuards ----
 EXTENDS ShellHostRecovery, Naturals
 CONSTANT RequireJoinEvidence
-VARIABLES active, attempts, waiter, maximum
-vars == <<state,event,active,attempts,waiter,maximum>>
+VARIABLES active, attempts, waiter, maximum, periodic
+vars == <<state,event,active,attempts,waiter,maximum,periodic>>
 GuardInit == Init /\ active=FALSE /\ attempts=0 /\ waiter \in BOOLEAN /\ maximum \in 1..5
+             /\ periodic \in BOOLEAN /\ ~(waiter /\ periodic)
 HostReturn == /\ state \in {"InFlight","Draining"} /\ active
-              /\ active'=FALSE /\ UNCHANGED <<state,event,attempts,waiter,maximum>>
+              /\ active'=FALSE /\ UNCHANGED <<state,event,attempts,waiter,maximum,periodic>>
 FlowStep == /\ Next
-  /\ (CASE event'="Claim" -> /\ ~waiter /\ attempts<maximum /\ attempts'=attempts+1 /\ active'=TRUE
-       [] event'="Retry" -> /\ ~active /\ attempts<maximum /\ UNCHANGED <<active,attempts>>
+  /\ (CASE event'="Claim" -> /\ ~waiter /\ (periodic \/ attempts<maximum)
+                             /\ attempts'=(IF periodic /\ attempts=6 THEN 6 ELSE attempts+1) /\ active'=TRUE
+       [] event'="Retry" -> /\ ~active /\ (periodic \/ attempts<maximum) /\ UNCHANGED <<active,attempts>>
        [] event'="Park" -> /\ waiter /\ attempts=0 /\ UNCHANGED <<active,attempts>>
        [] event'="Finish" -> /\ (~RequireJoinEvidence \/ ~active) /\ UNCHANGED <<active,attempts>>
        [] OTHER -> UNCHANGED <<active,attempts>>)
-  /\ UNCHANGED <<waiter,maximum>>
+  /\ UNCHANGED <<waiter,maximum,periodic>>
 GuardSpec == GuardInit /\ [][FlowStep \/ HostReturn]_vars
-GuardType == TypeOK /\ active \in BOOLEAN /\ attempts \in 0..5 /\ waiter \in BOOLEAN /\ maximum \in 1..5
+GuardType == TypeOK /\ active \in BOOLEAN /\ attempts \in 0..6 /\ waiter \in BOOLEAN /\ maximum \in 1..5 /\ periodic \in BOOLEAN
 PhysicalJoin == state="Joined" => ~active
-BoundedAttempts == attempts<=maximum
+BoundedAttempts == periodic \/ attempts<=maximum
 WaiterHasNoHostAttempt == waiter => attempts=0
 ====

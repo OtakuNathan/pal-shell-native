@@ -11,6 +11,12 @@ BEGIN_CLASS(pal_shell, LifecycleReply)
     END_MEMBER_CALLABLE_GROUP
 END_CLASS
 BEGIN_CLASS(pal_shell, HostRecovery)
+    BEGIN_MEMBER_CALLABLE_GROUP(start_poll)
+        DECL_MEMBER_FUNCTION(pal_shell::RecoveryReply, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(current)
+        DECL_MEMBER_FUNCTION(int, std::uint64_t, unsigned)
+    END_MEMBER_CALLABLE_GROUP
     DECL_CONSTRUCTOR(unsigned)
     BEGIN_MEMBER_CALLABLE_GROUP(status)
         DECL_MEMBER_FUNCTION(int)
@@ -351,6 +357,12 @@ BEGIN_CLASS(pal_shell, RouteRegistry)
     END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(poll_groups)
         DECL_MEMBER_FUNCTION(pal_shell::RouteGroups, pal_shell::RouteTurns)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(poll_offline)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(poll_connected)
+        DECL_MEMBER_FUNCTION(pal_shell::RouteTurns, pal_shell::id_t, std::string)
     END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(work)
         DECL_MEMBER_FUNCTION(bool, pal_shell::RouteTurns)

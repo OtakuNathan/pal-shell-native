@@ -62,7 +62,48 @@ int main() {
   CHECK(settle(service, cancelled.ticket).outcome == Outcome::cancelled);
   CHECK(service.pending() == 0 && service.close() == 0);
   CHECK(service.start("closed", "one", true).code == 9);
+  {
+    Service polls(1);
+    CHECK(polls.start_poll("").code == 1);
+    auto poll = polls.start_poll("[1,epoch]");
+    CHECK(poll.code == 0 && polls.start_poll("[1,epoch]").ticket == poll.ticket);
+    for(unsigned cycle = 1; cycle <= 12; ++cycle) {
+      auto accepted = polls.claim(poll.ticket);
+      CHECK(!accepted.code && accepted.attempt == cycle && polls.current(poll.ticket, cycle) == 0);
+      CHECK(polls.current(poll.ticket, cycle + 1) == 7);
+      CHECK(polls.feedback(poll.ticket, cycle, cycle % 2) == 0);
+      CHECK(polls.inspect(poll.ticket).stage == Stage::waiting && polls.current(poll.ticket, cycle) == 7);
+      CHECK(polls.feedback(poll.ticket, cycle, 0) == 8);
+      if(cycle == 1) {
+        uv_sleep(2);
+        CHECK(polls.drive() == 0 && polls.inspect(poll.ticket).stage == Stage::offered);
+      } else CHECK(polls.wake(poll.ticket) == 0);
+    }
+    CHECK(polls.claim(poll.ticket).attempt == 13);
+    CHECK(polls.cancel_scope("[1,epoch]") == 0 && polls.current(poll.ticket, 13) == 7);
+    CHECK(polls.inspect(poll.ticket).stage == Stage::draining && polls.retire(poll.ticket) == 7);
+    auto reconnect = polls.start_poll("[1,epoch]");
+    CHECK(reconnect.ticket != poll.ticket && polls.inspect(reconnect.ticket).stage == Stage::queued);
+    CHECK(polls.feedback(poll.ticket, 13, 0) == 0);
+    CHECK(settle(polls, poll.ticket).outcome == Outcome::cancelled);
+    CHECK(polls.inspect(reconnect.ticket).stage == Stage::queued);
+    CHECK(polls.retire(poll.ticket) == 0 && polls.claim(reconnect.ticket).attempt == 1);
+    CHECK(polls.feedback(reconnect.ticket, 1, 2) == 0);
+    CHECK(settle(polls, reconnect.ticket).outcome == Outcome::permanent);
+    CHECK(polls.retire(reconnect.ticket) == 0 && polls.pending() == 0);
+  }
   Service bounded(1);
+  {
+    Service slow(100);
+    auto poll = slow.start_poll("slow-host-return");
+    CHECK(slow.claim(poll.ticket).attempt == 1);
+    uv_sleep(150); // No native drive while the accepted host callback awaits.
+    const auto returned = uv_hrtime();
+    CHECK(slow.feedback(poll.ticket, 1, 0) == 0 && slow.drive() == 0);
+    CHECK(slow.inspect(poll.ticket).stage == Stage::waiting || uv_hrtime() - returned >= 90000000ULL);
+    CHECK(slow.cancel_scope("slow-host-return") == 0 && settle(slow, poll.ticket).outcome == Outcome::cancelled);
+    CHECK(slow.retire(poll.ticket) == 0);
+  }
   std::array<Id, 256> tickets{};
   for(auto& ticket : tickets) {
     auto offered = bounded.start("", "independent read", false);
@@ -70,6 +111,7 @@ int main() {
     ticket = offered.ticket;
   }
   CHECK(bounded.start("", "capacity", false).code == 5);
+  CHECK(bounded.start_poll("periodic-capacity").code == 5);
   CHECK(bounded.abandon(tickets[0]) == 0);
   CHECK(bounded.start("", "recovered capacity", false).code == 0);
   CHECK(bounded.close() == 0 && bounded.pending() == 0);

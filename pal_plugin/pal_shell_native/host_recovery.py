@@ -26,7 +26,7 @@ class _Call:
 class HostRecovery:
     def __init__(self, *, delay_unit=1000, native=None):
         module = load_host()
-        if getattr(module, 'HOST_RECOVERY_VERSION', 0) != 2:
+        if getattr(module, 'HOST_RECOVERY_VERSION', 0) != 3:
             raise ImportError('matching native host recovery required')
         self.native = module.HostRecovery(delay_unit) if native is None else native
         if self.native.status():
@@ -35,9 +35,25 @@ class HostRecovery:
         self.timer = None
         self.driving = False
         self.closed = False
+        self._closing = None
 
     def start(self, key, identity, terminal, operation, finished, *, propagate=False, maximum=5, scope=''):
         return self._adopt(self.native.start(key, identity, terminal, maximum, scope), operation, finished, propagate=propagate)
+
+    def start_poll(self, key, operation, finished):
+        reply = self.native.start_poll(key)
+        async def invoke():
+            _, ticket, _, attempt, _ = _checked(self.native.inspect(reply[1]))
+            return await operation(ticket, attempt)
+        return self._adopt(reply, invoke, finished)
+
+    def current(self, ticket, attempt):
+        return _checked(self.native.current(ticket, attempt), accepted=(2, 7)) == 0
+
+    def stop(self):
+        self.closed = True
+        _checked(self.native.close())
+        self._drive()
 
     def cancel_scope(self, scope):
         _checked(self.native.cancel_scope(scope))
@@ -237,9 +253,21 @@ class HostRecovery:
             self.timer = None
 
     async def close(self):
-        self.closed = True
-        _checked(self.native.close())
-        self._drive()
+        if self._closing is None:
+            self.stop()
+            self._closing = asyncio.create_task(self._close())
+        cancelled = False
+        while not self._closing.done():
+            try:
+                await asyncio.shield(self._closing)
+            except asyncio.CancelledError:
+                cancelled = True
+        self._closing.result()
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _close(self):
+        self.stop()
         calls = tuple(self.calls.values())
         await asyncio.gather(*(call.done.wait() for call in calls))
         await asyncio.gather(*(call.task for call in calls), return_exceptions=True)

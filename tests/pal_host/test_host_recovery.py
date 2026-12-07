@@ -8,6 +8,45 @@ import _pal_shell_host as native
 from pal_shell_native.host_recovery import HostRecovery
 
 
+def test_periodic_ff_scope_repeats_and_close_joins_through_repeated_cancellation():
+    async def scenario():
+        recovery = HostRecovery(delay_unit=1)
+        entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        attempts = []
+        async def operation(ticket, attempt):
+            assert recovery.current(ticket, attempt)
+            attempts.append(attempt)
+            if attempt < 8:
+                return
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await release.wait()
+            assert not recovery.current(ticket, attempt)
+        poll = recovery.start_poll('periodic', operation, lambda *_: None)
+        await asyncio.wait_for(entered.wait(), 3)
+        marker = object()
+        async def independent():
+            return marker
+        assert await recovery.run(independent, stage='read', identity='independent') is marker
+        closing = asyncio.create_task(recovery.close())
+        await asyncio.wait_for(cancelled.wait(), 2)
+        closing.cancel()
+        await asyncio.sleep(0)
+        closing.cancel()
+        await asyncio.sleep(0)
+        assert not closing.done() and not poll.done() and recovery.native.pending() == 1
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert poll.cancelled() and not recovery.calls and recovery.native.pending() == 0
+        assert recovery.native.start_poll('closed')[0] == 9
+        assert attempts == list(range(1, 9))
+    asyncio.run(scenario())
+
+
 def test_cancelled_result_handoff_compensates_the_returned_value_once():
     async def scenario():
         recovery = HostRecovery(delay_unit=1)

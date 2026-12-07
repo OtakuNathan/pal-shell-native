@@ -226,6 +226,12 @@ public:
   RouteGroups poll_groups(RouteTurns turns) const {
     return read([&](RouteOwner const& core) { return RouteGroups{core.poll_groups(turns.values)}; });
   }
+  void poll_offline(RouteId target, std::string epoch) {
+    write([&](RouteOwner& core) { core.poll_offline(target, epoch); });
+  }
+  RouteTurns poll_connected(RouteId target, std::string epoch) {
+    return write([&](RouteOwner& core) { return RouteTurns{core.poll_connected(target, std::move(epoch))}; });
+  }
   bool work(RouteTurns turns) const {
     return read([&](RouteOwner const& core) { return core.work(turns.values); });
   }

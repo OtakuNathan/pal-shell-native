@@ -83,6 +83,11 @@ int main() {
     t.origin = "turn";
     auto command = owner.create(t);
     CHECK(owner.bind_operation(t.operation, command));
+    CHECK(owner.poll_connected(0, "worker-zero") == std::vector<std::string>{"turn"});
+    CHECK(owner.poll_connected(0, "worker-zero").empty());
+    owner.poll_offline(0, "worker-zero");
+    CHECK(owner.poll_connected(0, "worker-zero") == std::vector<std::string>{"turn"});
+    CHECK(owner.poll_connected(1, "worker-zero").empty());
     CHECK(owner.context_update(command, flags({{F::signed_grant, true}})) == 7);
     CHECK(owner.context_update(command, flags({{F::resolved, true}})) == 7);
     CHECK(owner.execution_records(0, false).empty());

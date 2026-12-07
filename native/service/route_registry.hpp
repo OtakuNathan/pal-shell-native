@@ -65,6 +65,7 @@ private:
   std::map<Id, std::set<std::string, std::less<>>> retired_;
   std::map<std::pair<Id, std::string>, Id> cursors_;
   std::set<Id> consumed_;
+  std::set<std::pair<Id, std::string>> connected_polls_;
   Id next_order_ = 1;
   Id next_ = 1, next_public_ = Id{1} << 48, next_rpc_ = 1;
 
@@ -274,6 +275,17 @@ public:
     return result;
   }
   using Group = std::pair<Id, std::string>;
+  void poll_offline(Id target, std::string const& epoch) { connected_polls_.erase({target, epoch}); }
+  std::vector<std::string> poll_connected(Id target, std::string epoch) {
+    if(connected_polls_.contains({target, epoch})) return {};
+    std::vector<std::string> result;
+    for(auto const& [oid, index] : operations_) {
+      auto const& r = *get(index.handle);
+      if(r.target == target && r.epoch == epoch && std::find(result.begin(), result.end(), r.origin) == result.end()) result.push_back(r.origin);
+    }
+    connected_polls_.emplace(target, std::move(epoch));
+    return result;
+  }
   std::set<Group> poll_groups(std::vector<std::string> const& retiring) const {
     std::set<Group> result;
     for(auto const& [sid, index] : sessions_) {

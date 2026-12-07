@@ -124,6 +124,7 @@ class TicketIndex(MutableMapping):
         self.native.bind(self.sessions, *self._key(key), ticket._handle)
         if previous and previous != ticket._handle and self.removed is not None:
             self.removed(previous)
+        self.native.changed()
 
     def __delitem__(self, key):
         handle = self.native.detach(self.sessions, *self._key(key))
@@ -132,13 +133,16 @@ class TicketIndex(MutableMapping):
         if self.removed is not None:
             self.removed(handle)
         self.native.release(handle)
+        self.native.changed()
 
     def pop(self, key, *default):
         handle = self.native.detach(self.sessions, *self._key(key))
         if handle:
             if self.removed is not None:
                 self.removed(handle)
-            return Ticket._wrap(self.native, handle, transferred=True)
+            ticket = Ticket._wrap(self.native, handle, transferred=True)
+            self.native.changed()
+            return ticket
         if default:
             return default[0]
         raise KeyError(key)
@@ -186,10 +190,15 @@ class _LazyOwner:
         'execution_records': lambda *args: [], 'consumed': lambda *args: False,
     }
 
-    def __init__(self):
+    def __init__(self, changed=None):
         self.owner = None
+        self.changed_callback = changed
         self.thread = None
         self.loop = None
+
+    def changed(self):
+        if self.changed_callback is not None:
+            self.changed_callback()
 
     def release(self, handle):
         if self.owner is None:
@@ -206,7 +215,7 @@ class _LazyOwner:
             if name in self._empty_reads:
                 return self._empty_reads[name]
             module = load_host()
-            if getattr(module, 'ROUTE_REGISTRY_VERSION', 0) != 2:
+            if getattr(module, 'ROUTE_REGISTRY_VERSION', 0) != 3:
                 raise ImportError('shell native route registry version mismatch')
             self.owner = module.RouteRegistry(True)
             self.thread = threading.get_ident()
@@ -298,6 +307,7 @@ class OperationContexts(MutableMapping):
             else:
                 self.payloads[handle] = previous
             raise
+        self.native.changed()
 
     def __delitem__(self, key):
         handle = self._handle(key)
@@ -305,6 +315,7 @@ class OperationContexts(MutableMapping):
             raise KeyError(key)
         self.native.context_erase(handle)
         self.discard(handle)
+        self.native.changed()
 
     def __iter__(self):
         return iter(key for key, handle in self.native.context_index())
@@ -322,8 +333,8 @@ class OperationContexts(MutableMapping):
 
 
 class Routes:
-    def __init__(self):
-        self.native = _LazyOwner()
+    def __init__(self, changed=None):
+        self.native = _LazyOwner(changed)
         self.contexts = OperationContexts(self.native)
         self.operations = TicketIndex(self.native, False, self.contexts.discard)
         self.tickets = TicketIndex(self.native, True)

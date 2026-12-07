@@ -878,6 +878,103 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         await shell.release_output(shell.remote_completions[ticket.public_id].result)
         self.assertIn(control.operation_id, shell.operations)
 
+    async def test_ff_poll_reconnect_joins_old_return_and_rejects_its_late_events(self):
+        shell = self.owner.shell
+        original = self.port.request
+        reply_ready, cancelled, old_return = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        fresh_entered, fresh_return = asyncio.Event(), asyncio.Event()
+        polls = []
+        async def hold(target, method, params, epoch=None, *, binding=''):
+            if method != 'events':
+                return await original(target, method, params, epoch, binding=binding)
+            polls.append(params)
+            if len(polls) == 1:
+                after = params['after']
+                while True:
+                    response = await original(target, method, {**params, 'after': after, 'wait_ms': 50}, epoch, binding=binding)
+                    if any(e['result']['status'] == 'exited' for e in response['events']):
+                        break
+                    after = max((e['cursor'] for e in response['events']), default=after)
+                reply_ready.set()
+                try:
+                    await old_return.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    await old_return.wait()
+                return response
+            fresh_entered.set()
+            await fresh_return.wait()
+            return await original(target, method, params, epoch, binding=binding)
+        self.port.request = hold
+        gate = self.path / 'finish-polled-command'
+        try:
+            raw = await shell.run(f'while [ ! -f {shlex.quote(str(gate))} ]; do sleep .01; done; printf final',
+                                  target=1, wait_ms=0, load_output=False)
+            ticket = shell.operations[raw['operation_id']]
+            gate.touch()
+            await asyncio.wait_for(reply_ready.wait(), 3)
+            self.owner.detach_remote(self.port)
+            await asyncio.wait_for(cancelled.wait(), 2)
+            self.owner.attach_remote(self.port)
+            await asyncio.sleep(0)
+            self.assertEqual(len(polls), 1)
+            self.assertEqual(shell._poller.native.pending(), 2)
+            self.assertEqual(ticket.latest_result['status'], 'running')
+            old_return.set()
+            await asyncio.wait_for(fresh_entered.wait(), 2)
+            self.assertEqual(ticket.latest_result['status'], 'running')
+            self.assertEqual(shell.cursors.get((ticket.target, ticket.epoch)), 0)
+            fresh_return.set()
+            async with asyncio.timeout(3):
+                while ticket.latest_result['status'] != 'exited':
+                    await asyncio.sleep(.01)
+            self.assertEqual(len(polls), 2)
+            self.assertEqual(shell.remote_completions[ticket.public_id].result['status'], 'exited')
+            await shell.release_output(shell.remote_completions[ticket.public_id].result)
+        finally:
+            gate.touch()
+            old_return.set()
+            fresh_return.set()
+            self.port.request = original
+
+    async def test_idle_router_detach_pins_the_ff_poll_until_its_actual_return(self):
+        shell = self.owner.shell
+        original = self.port.request
+        entered, cancelled, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        async def hold(target, method, params, epoch=None, *, binding=''):
+            result = await original(target, method, params, epoch, binding=binding)
+            if method == 'events':
+                entered.set()
+                try:
+                    await returned.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    await returned.wait()
+            return result
+        self.port.request = hold
+        try:
+            raw = await shell.run('sleep .1; printf finished', target=1, wait_ms=0, load_output=False)
+            await asyncio.wait_for(entered.wait(), 2)
+            terminal = await shell.session_snapshot(raw['session_id'], wait_ms=5000)
+            self.assertEqual(terminal['status'], 'exited')
+            await asyncio.wait_for(cancelled.wait(), 2)
+            await shell.release_output(terminal)
+            self.owner.check_idle()
+            shell.close_idle()
+            await asyncio.sleep(0)
+            self.assertFalse(shell._poll_cleanup.done())
+            self.assertEqual(shell._poller.native.pending(), 1)
+            self.assertTrue(shell._closed)
+            self.assertFalse(shell.remote_completions)
+            returned.set()
+            await asyncio.wait_for(asyncio.shield(shell._poll_cleanup), 2)
+            self.assertEqual(shell._poller.native.pending(), 0)
+            self.assertFalse(shell.remote_completions)
+            self.assertFalse(self.owner.sessions)
+        finally:
+            returned.set()
+            self.port.request = original
+
     async def test_late_running_receipt_cannot_replace_latest_terminal_snapshot(self):
         shell = self.owner.shell
         raw = await shell.run('sleep .05; printf final', target=1, wait_ms=0, load_output=False)

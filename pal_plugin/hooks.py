@@ -51,7 +51,7 @@ try:
     import _pal_shell_rpc
     import _pal_shell_host
     if (getattr(_pal_shell_host, "REMOTE_GATE_VERSION", 0) != 1
-            or getattr(_pal_shell_host, "ROUTE_REGISTRY_VERSION", 0) != 2
+            or getattr(_pal_shell_host, "ROUTE_REGISTRY_VERSION", 0) != 3
             or getattr(_pal_shell_host, "SLOT_REQUEST_VERSION", 0) != 1
             or getattr(_pal_shell_host, "SLOT_TRANSPORT_VERSION", 0) != 1
             or (dependency is not None and not Path(_pal_shell_host.__file__).resolve().is_relative_to(dependency))):

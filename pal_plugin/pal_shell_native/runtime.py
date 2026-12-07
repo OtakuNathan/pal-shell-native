@@ -172,6 +172,8 @@ class NativeShellOwner:
     def _detach_remote(self, port):
         if self.remote_port is port:
             self.remote_port = None
+            if self._shell is not None:
+                self._shell.resume()
 
     def notify(self):
         self.observations.collect()

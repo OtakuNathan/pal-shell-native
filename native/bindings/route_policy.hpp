@@ -108,6 +108,16 @@ template <> struct py_backend::converter<pal_shell::RouteEventOwner> {
   }
 };
 template <> struct py_backend::converter<pal_shell::RouteTurns> {
+  static PyObject* to(context_t&, pal_shell::RouteTurns const& value) {
+    py_backend::object_ref result(PyList_New(value.values.size()), py_backend::ref_policy::owned);
+    if(!result) return nullptr;
+    for(std::size_t i = 0; i < value.values.size(); ++i) {
+      auto* text = route_policy_py::text(value.values[i]);
+      if(!text) return nullptr;
+      PyList_SET_ITEM(result.get(), i, text);
+    }
+    return result.release();
+  }
   static optional<pal_shell::RouteTurns> from(context_t&, PyObject* raw) {
     if(!PyList_CheckExact(raw)) {
       PyErr_SetString(PyExc_TypeError, "retiring turns must be an owning list");

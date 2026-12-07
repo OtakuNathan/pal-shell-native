@@ -5,6 +5,7 @@
 #include <lease/lease.hpp>
 #include <array>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <string>
 #include <thread>
@@ -89,6 +90,7 @@ struct State {
   unsigned delay_unit;
   unsigned maximum;
   bool waiter, initially_ready;
+  bool periodic = false;
   Outcome outcome = Outcome::success;
 };
 struct Job {
@@ -147,18 +149,26 @@ public:
         [this](State const& state) noexcept { return Reply{0, job_.ticket, stage(state.phase.state()), state.attempts, state.outcome}; });
   }
   Reply claim() noexcept override {
-    return job_.access.write([this](State& state) noexcept {
+    auto result = job_.access.write([this](State& state) noexcept {
+      if(state.phase.state() == Phase::State::Offered && state.attempts == std::numeric_limits<unsigned>::max()) {
+        state.outcome = Outcome::unavailable;
+        require(state.phase.template dispatch<Phase::Event::Cancel>());
+        return Reply{6, job_.ticket, Stage::closing, state.attempts, state.outcome};
+      }
       if(!state.phase.template dispatch<Phase::Event::Claim>()) return Reply{7, job_.ticket};
       ++state.attempts;
       return Reply{0, job_.ticket, Stage::in_flight, state.attempts};
     });
+    if(result.code == 6) finish();
+    return result;
   }
   int feedback(unsigned attempt, Outcome outcome) noexcept override {
     auto action = job_.access.write([=](State& state) mutable noexcept {
       if(attempt != state.attempts || (state.phase.state() != Phase::State::InFlight && state.phase.state() != Phase::State::Draining)) return -1;
       if(state.phase.state() == Phase::State::Draining) outcome = Outcome::cancelled;
       state.outcome = outcome;
-      if(outcome == Outcome::retryable && state.attempts < state.maximum) {
+      if((state.periodic && (outcome == Outcome::success || outcome == Outcome::retryable)) ||
+         (outcome == Outcome::retryable && state.attempts < state.maximum)) {
         require(state.phase.template dispatch<Phase::Event::Retry>());
         return 1;
       }
@@ -168,8 +178,12 @@ public:
     if(action < 0) return 8;
     if(action == 0) finish();
     else {
-      const auto delay = job_.access.borrow_ro().read(
-          [](State const& state) noexcept -> Id { return (Id{1} << (state.attempts - 1)) * state.delay_unit * (800 + uv_hrtime() % 401) / 1000; });
+      const auto delay = job_.access.borrow_ro().read([](State const& state) noexcept -> Id {
+        return state.periodic ? state.delay_unit : (Id{1} << (state.attempts - 1)) * state.delay_unit * (800 + uv_hrtime() % 401) / 1000;
+      });
+      // uv_now is cached while a host callback awaits. Its elapsed time must
+      // not consume the interval/backoff that starts after actual return.
+      uv_update_time(job_.loop);
       const int code = uv_timer_start(&timer_, [](uv_timer_t* timer) noexcept { static_cast<Awaitable*>(timer->data)->wake(); }, delay, 0);
       if(code) {
         job_.access.write([](State& state) noexcept {
@@ -256,6 +270,7 @@ class Service {
     Reply result;
     unsigned maximum;
     bool waiter, initially_ready;
+    bool periodic;
   };
   struct Inventory {
     std::array<std::unique_ptr<Slot>, capacity> slots{};
@@ -313,6 +328,7 @@ class Service {
         cancellation::Control control;
         unsigned maximum = 5;
         bool waiter = false, initially_ready = false;
+        bool periodic = false;
       };
       auto launch = writer_.write([](Inventory& root) noexcept {
         for(auto& slot : root.slots)
@@ -320,13 +336,14 @@ class Service {
             auto* previous = root.find(slot->predecessor);
             if(previous && cancellation::kind(slot->control) == cancellation::Kind::none) continue;
             slot->launched = true;
-            return Launch{slot->ticket, slot->control, slot->maximum, slot->waiter, slot->initially_ready};
+            return Launch{slot->ticket, slot->control, slot->maximum, slot->waiter, slot->initially_ready, slot->periodic};
           }
         return Launch{};
       });
       if(!launch.ticket) break;
       Receiver receiver{route_owner_.borrow_ro(), launch.ticket, launch.control};
-      auto state = std::unique_ptr<State>(new(std::nothrow) State{Phase{}, 0, delay_unit_, launch.maximum, launch.waiter, launch.initially_ready});
+      auto state =
+          std::unique_ptr<State>(new(std::nothrow) State{Phase{}, 0, delay_unit_, launch.maximum, launch.waiter, launch.initially_ready, launch.periodic});
       if(!state) {
         receiver.emplace(Result(ff::error_tag, domain::FlowFailure{ff::flow_error_code::awaitable_create_failed}));
         continue;
@@ -388,23 +405,26 @@ public:
     return 0;
   }
   int status() const noexcept { return error_; }
+
 protected:
   uv_loop_t* owner_loop() noexcept { return initialized_ && same_thread() ? &loop_ : nullptr; }
   bool owner_thread() const noexcept { return same_thread(); }
+
 public:
   Reply start(std::string key, std::string identity, bool terminal, unsigned maximum = 5, std::string scope = {}) {
-    return begin(std::move(key), std::move(identity), terminal, maximum, false, false, std::move(scope));
+    return begin(std::move(key), std::move(identity), terminal, maximum, false, false, std::move(scope), false);
   }
-  Reply park(bool ready) { return begin({}, "observation-ready", false, 1, true, ready, {}); }
+  Reply start_poll(std::string key) { return begin(key, "route-poll", false, 1, false, false, key, true); }
+  Reply park(bool ready) { return begin({}, "observation-ready", false, 1, true, ready, {}, false); }
 
 private:
-  Reply begin(std::string key, std::string identity, bool terminal, unsigned maximum, bool waiter, bool ready, std::string scope) {
+  Reply begin(std::string key, std::string identity, bool terminal, unsigned maximum, bool waiter, bool ready, std::string scope, bool periodic) {
     if(!same_thread()) return {10};
     if(error_) return {7};
     auto result = writer_.write([&](Inventory& root) noexcept {
       if(root.closed) return Reply{9};
-      if(!maximum || maximum > 5 || identity.empty() || key.size() > 4096 || identity.size() > 4096 || key.find('\0') != std::string::npos ||
-         identity.find('\0') != std::string::npos || scope.size() > 4096 || scope.find('\0') != std::string::npos)
+      if(!maximum || maximum > 5 || (periodic && key.empty()) || identity.empty() || key.size() > 4096 || identity.size() > 4096 ||
+         key.find('\0') != std::string::npos || identity.find('\0') != std::string::npos || scope.size() > 4096 || scope.find('\0') != std::string::npos)
         return Reply{1};
       Slot* previous = nullptr;
       std::size_t empty = root.slots.size();
@@ -416,7 +436,9 @@ private:
         }
         if(!key.empty() && slot->key == key && (!previous || slot->ticket > previous->ticket)) previous = slot.get();
       }
-      if(previous && (terminal || previous->identity == identity)) return Reply{0, previous->ticket};
+      if(previous && previous->periodic == periodic && (terminal || previous->identity == identity) &&
+         (!periodic || (!previous->done && cancellation::kind(previous->control) == cancellation::Kind::none)))
+        return Reply{0, previous->ticket};
       if(empty == root.slots.size()) return Reply{5};
       if(!root.next) return Reply{6};
       auto control = cancellation::make();
@@ -435,7 +457,8 @@ private:
                                                                {},
                                                                maximum,
                                                                waiter,
-                                                               ready});
+                                                               ready,
+                                                               periodic});
       if(!slot) return Reply{5};
       ++root.next;
       root.slots[empty] = std::move(slot);
@@ -462,6 +485,18 @@ public:
     return handle ? handle.claim() : Reply{2};
   }
   int accept(Id ticket) { return claim(ticket).code; }
+  int current(Id ticket, unsigned attempt) {
+    if(!same_thread()) return 10;
+    auto handle = endpoint(ticket);
+    if(!handle) return 2;
+    const auto reply = handle.inspect();
+    if(reply.stage != Stage::in_flight || reply.attempt != attempt) return 7;
+    return writer_.borrow_ro().read([=](Inventory const& root) noexcept {
+      for(auto const& slot : root.slots)
+        if(slot && slot->ticket == ticket) return cancellation::kind(slot->control) == cancellation::Kind::none ? 0 : 7;
+      return 2;
+    });
+  }
   int abandon(Id ticket) {
     if(!same_thread()) return 10;
     (void)cancel(ticket);
