@@ -34,6 +34,8 @@ class NativeShellOwner:
     """Session and delivery owner, shared by immutable registry projections."""
 
     def __init__(self, *, resident=True):
+        from .lifecycle_owner import LifecycleOwner
+        self.lifecycle = LifecycleOwner()
         self._shell = None
         self.local_engine = None
         self.core = None
@@ -109,6 +111,9 @@ class NativeShellOwner:
         return self._shell
 
     def attach_remote(self, port):
+        return self.lifecycle.call(lambda: self._attach_remote(port))
+
+    def _attach_remote(self, port):
         if self.remote_port is not None:
             raise RuntimeError("Remote backend already attached")
         self.remote_port = port
@@ -162,6 +167,9 @@ class NativeShellOwner:
             await asyncio.shield(task)
 
     def detach_remote(self, port):
+        return self.lifecycle.call(lambda: self._detach_remote(port))
+
+    def _detach_remote(self, port):
         if self.remote_port is port:
             self.remote_port = None
 

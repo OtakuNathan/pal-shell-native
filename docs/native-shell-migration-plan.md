@@ -3186,3 +3186,75 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   acceptance. Phase 6's shared native file engine is integrated, but these
   earlier-stage and host-side gates prevent declaring Phase 4/5/6 complete.
   No activation, push or release was performed.
+
+### Native route operation policy, result adoption and event selection
+
+- The real resident RouteRegistry now owns submitted/privileged/signed/resolved,
+  read-only/control/transient flags and latest status under a generated
+  ShellRouteOperation lifecycle. Submitted, signed and resolved facts cannot
+  regress; captured classifications cannot change after submission. A context
+  flag cannot invent a resolved result without an accepted observation.
+  Python operation_context is a view of that native record; its only retained
+  dictionaries associate owning Pal objects and display/input-lease values with
+  native handles. Removing the operation clears those associations. Callers
+  retaining input-use metadata across a suspension capture an owning value.
+- Result adoption is one native metadata turn: validate the ticket and observed
+  worker epoch, reject released/detached ownership, select the monotone snapshot,
+  allocate/retain public-session identity, bind its index and mark only that
+  operation resolved. It reuses the existing shared native observation-order
+  relation. Native ownership retains the original serialized wire payload as an
+  opaque owning value; Python still serializes/decodes that ABI payload. A
+  published observation/identity cannot be overwritten through generic setters.
+- Native projections now decide restore_execution records, delivery versus
+  running/unknown state, unsigned privilege retention, idle work, poll groups,
+  event ownership and adopt/skip/defer. Python's corresponding business loops
+  were removed. Explicit execution identity fences target/epoch/control aliases;
+  older workers' session matching selects the earliest owned execution, never
+  confirms an unknown control. Output retirement matches target/epoch/output,
+  removes resolved aliases and the session index, and retains unresolved
+  controls until their own response settles. Consumed remote-session tombstones
+  now live in the native registry, preventing late-response resurrection.
+- The Portal facade owns the registry through real Lease read/write access on
+  the callback thread. Owning copies/handles leave a turn, never a borrowed
+  record reference. Foreign reads/writes refuse; a Ticket finalizer on a physical
+  thread posts its mandatory release to the captured running callback loop,
+  pinning the native facade until that callback. No new owner thread,
+  application mutex/CV/Future was added. `ROUTE_REGISTRY_VERSION=2` is required
+  by both the facade and package verification hook. Default and explicit legacy
+  host builds pass.
+- Eleven selected route/real remote checks pass in
+  `route-owner-host-focused.log`, including native views, foreign access/finalizer
+  return, lost-submit event recovery, stale snapshots, late ACK/read and worker
+  restart. Package-generation loader checks pass in
+  `route-owner-package-loader-focused.log` (three cases). The first privilege/
+  transient group passed fourteen cases and exposed one pre-existing lifecycle
+  bug: a physical-thread reconnect directly drove HostRecovery. NativeShellOwner
+  attach/detach now reuse the existing LifecycleOwner/native blocking receipt;
+  the original failing case passes in
+  `route-owner-foreign-reconnect-focused.log`, including live, terminal and
+  oneshot unknown transient work. Five final policy/lifecycle/actual package
+  update checks pass in `route-owner-final-lifecycle-focused.log`. Groups overlap;
+  the native field manifest and package-generation loader pass four focused
+  checks in `route-owner-schema-focused.log`; the facade has no second policy
+  field list.
+  existing builtin-type deprecation warnings remain. No full suite was run.
+- Exception-disabled native route and guarded generated TLC checks pass in
+  `route-owner-native-focused.log`. After adding complete output-identity
+  isolation, native route and actual Lease-checked Portal publication checks pass
+  in `route-owner-final-native-focused.log`. Failed Portal publication of an
+  accepted adoption retains its ticket, public index and owning result; it does
+  not lose the output or authorize replay. Jacquard emits
+  ShellRouteOperation.tla/.cfg; its separate guard checks current result/grant
+  feedback and an expected missing-proof mutant. This bounded model assumes
+  truthful feedback and does not prove arbitrary identities, serialization,
+  authorization or physical callback scheduling.
+- ASan/UBSan pass (`route-owner-sanitized.log`). Unsuppressed native-domain
+  Memcheck reports 44 allocations/frees, zero bytes remaining and zero errors
+  (`route-owner-valgrind.log`). These are scoped results; whole-resident memory
+  and performance acceptance remain open. Portal/bootstrap retain their existing
+  exception boundary.
+- Still open: FF ownership of remaining router poll/callback waits, remaining
+  local/remote transport and host-file retention ownership, native streaming
+  snapshot ingestion, caller-side path canonicalization, Windows asynchronous
+  notification and final combined paired acceptance. Phase 4/5/6 remain
+  incomplete. No activation, push or release was performed.

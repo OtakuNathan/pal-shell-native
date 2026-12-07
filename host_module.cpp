@@ -4,7 +4,7 @@
 #include "native/bindings/output_cache.hpp"
 #include "native/bindings/lifecycle_reply.hpp"
 #include "native/service/remote_gate.hpp"
-#include "native/service/route_registry.hpp"
+#include "native/bindings/route_registry.hpp"
 #include "native/service/slot_requests.hpp"
 #include "native/bindings/observation_ledger.hpp"
 #include "native/bindings/slot_transport.hpp"
@@ -61,117 +61,6 @@ public:
     for(const auto& [session, id] : owner_.sessions()) view.sessions.push_back(session);
     return view;
   }
-};
-using RouteOwner = ::pal::shell::service::RouteRegistry;
-struct RouteIndex {
-  bool sessions;
-  std::vector<std::pair<std::string, id_t>> entries;
-};
-struct EpochView {
-  std::map<id_t, RouteOwner::Frontier> workers;
-  std::map<id_t, std::set<std::string, std::less<>>> retired;
-};
-struct CursorView {
-  std::map<std::pair<id_t, std::string>, id_t> entries;
-};
-class RouteRegistry {
-  RouteOwner owner_;
-  RouteOwner::Ticket& record(id_t id) {
-    auto* value = owner_.get(id);
-    if(!value) throw std::invalid_argument("retired route handle");
-    return *value;
-  }
-
-public:
-  explicit RouteRegistry(bool) {}
-  id_t create(id_t target, std::string epoch, std::string operation, std::string origin, std::string kind) {
-    RouteOwner::Ticket value;
-    value.target = target;
-    value.epoch = std::move(epoch);
-    value.operation = std::move(operation);
-    value.origin = std::move(origin);
-    value.kind = std::move(kind);
-    auto id = owner_.create(std::move(value));
-    if(!id) throw std::runtime_error("route handles exhausted");
-    return id;
-  }
-  void retain(id_t id) {
-    if(!owner_.retain(id)) throw std::invalid_argument("invalid route handle");
-  }
-  void release(id_t id) { owner_.release(id); }
-  id_t count() const { return owner_.count(); }
-  std::string read_text(id_t id, std::string field) {
-    auto& r = record(id);
-    if(field == "epoch") return r.epoch;
-    if(field == "operation_id") return r.operation;
-    if(field == "origin_turn") return r.origin;
-    if(field == "output_id") return r.output;
-    if(field == "kind") return r.kind;
-    if(field == "binding") return r.binding;
-    if(field == "target_name") return r.name;
-    if(field == "latest_result") return r.latest;
-    throw std::invalid_argument("unknown route text field");
-  }
-  void write_text(id_t id, std::string field, std::string value) {
-    auto& r = record(id);
-    if(field == "epoch") r.epoch = std::move(value);
-    else if(field == "output_id") r.output = std::move(value);
-    else if(field == "binding") r.binding = std::move(value);
-    else if(field == "target_name") r.name = std::move(value);
-    else if(field == "latest_result") r.latest = std::move(value);
-    else throw std::invalid_argument("immutable or unknown route text field");
-  }
-  id_t read_number(id_t id, std::string field) {
-    auto& r = record(id);
-    if(field == "target") return r.target;
-    if(field == "native_id") return r.native;
-    if(field == "public_id") return r.public_id;
-    throw std::invalid_argument("unknown route numeric field");
-  }
-  void write_number(id_t id, std::string field, id_t value) {
-    auto& r = record(id);
-    if(field == "native_id") r.native = value;
-    else if(field == "public_id") r.public_id = value;
-    else throw std::invalid_argument("immutable or unknown route numeric field");
-  }
-  id_t lookup(bool sessions, id_t session, std::string operation) const {
-    return sessions ? owner_.lookup_session(session) : owner_.lookup_operation(operation);
-  }
-  void bind(bool sessions, id_t session, std::string operation, id_t id) {
-    const auto ok = sessions ? owner_.bind_session(session, id) : owner_.bind_operation(std::move(operation), id);
-    if(!ok) throw std::invalid_argument("invalid route index handle");
-  }
-  id_t detach(bool sessions, id_t session, std::string operation) { return sessions ? owner_.detach_session(session) : owner_.detach_operation(operation); }
-  id_t index_count(bool sessions) const { return sessions ? owner_.sessions().size() : owner_.operations().size(); }
-  bool same_epoch(id_t id, std::string epoch) const { return owner_.same_epoch(id, epoch); }
-  RouteIndex index(bool sessions) const {
-    struct Item {
-      id_t order;
-      std::string key;
-      id_t handle;
-    };
-    std::vector<Item> ordered;
-    if(sessions)
-      for(const auto& [key, value] : owner_.sessions()) ordered.push_back({value.order, std::to_string(key), value.handle});
-    else
-      for(const auto& [key, value] : owner_.operations()) ordered.push_back({value.order, key, value.handle});
-    std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.order < b.order; });
-    RouteIndex result{sessions, {}};
-    for(auto& item : ordered) result.entries.emplace_back(std::move(item.key), item.handle);
-    return result;
-  }
-  id_t allocate(bool public_id) {
-    auto id = public_id ? owner_.allocate_public() : owner_.allocate_rpc();
-    if(!id) throw std::runtime_error("route identity exhausted");
-    return id;
-  }
-  void observe_epoch(id_t target, std::string epoch, id_t sequence) { owner_.observe_epoch(target, std::move(epoch), sequence); }
-  void reject_epoch(id_t target, std::string epoch, id_t sequence) { owner_.reject_epoch(target, epoch, sequence); }
-  EpochView epochs() const { return {owner_.workers(), owner_.retired()}; }
-  id_t cursor(id_t target, std::string epoch) const { return owner_.cursor(target, epoch); }
-  void set_cursor(id_t target, std::string epoch, id_t value) { owner_.cursor(target, std::move(epoch), value); }
-  CursorView cursors() const { return {owner_.cursors()}; }
-  void clear_cursors() { owner_.clear_cursors(); }
 };
 using GateOwner = ::pal::shell::service::RemoteGate;
 struct GateRequest {
@@ -237,6 +126,7 @@ public:
 #include "portal/backends/python.h"
 #include "native/bindings/observation_ledger_reply.hpp"
 #include "native/bindings/observation_snapshot.hpp"
+#include "native/bindings/route_policy.hpp"
 #include "native/bindings/session_policy.hpp"
 #include "native/bindings/pending_output.hpp"
 namespace portal {
@@ -525,7 +415,7 @@ PyMODINIT_FUNC PyInit__pal_shell_host() {
     Py_DECREF(result);
     return nullptr;
   }
-  if(PyModule_AddIntConstant(result, "ROUTE_REGISTRY_VERSION", 1) < 0) {
+  if(PyModule_AddIntConstant(result, "ROUTE_REGISTRY_VERSION", 2) < 0) {
     Py_DECREF(result);
     return nullptr;
   }
@@ -546,7 +436,7 @@ PyMODINIT_FUNC PyInit__pal_shell_host() {
     Py_DECREF(result);
     return nullptr;
   }
-  if(portal::session_policy_py::register_fields(result)) {
+  if(portal::session_policy_py::register_fields(result) || portal::route_policy_py::register_fields(result)) {
     Py_DECREF(result);
     return nullptr;
   }

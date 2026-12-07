@@ -328,6 +328,45 @@ BEGIN_CLASS(pal_shell, RemoteGate)
 END_CLASS
 
 BEGIN_CLASS(pal_shell, RouteRegistry)
+    BEGIN_MEMBER_CALLABLE_GROUP(context_update)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t, pal_shell::RoutePatch)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(context_present)
+        DECL_MEMBER_FUNCTION(bool, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(context_erase)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(context_values)
+        DECL_MEMBER_FUNCTION(pal_shell::RouteContext, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(context_index)
+        DECL_MEMBER_FUNCTION(pal_shell::RouteIndex)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(adopt)
+        DECL_MEMBER_FUNCTION(pal_shell::RouteAdoption, pal_shell::id_t, pal_shell::RouteObservation, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(execution_records)
+        DECL_MEMBER_FUNCTION(pal_shell::RouteExecutions, pal_shell::id_t, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(poll_groups)
+        DECL_MEMBER_FUNCTION(pal_shell::RouteGroups, pal_shell::RouteTurns)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(work)
+        DECL_MEMBER_FUNCTION(bool, pal_shell::RouteTurns)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(event_owner)
+        DECL_MEMBER_FUNCTION(pal_shell::RouteEventOwner, pal_shell::id_t, std::string, std::string, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(consumed)
+        DECL_MEMBER_FUNCTION(bool, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(consume)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(retire_output)
+        DECL_MEMBER_FUNCTION(void, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(index_count)
         DECL_MEMBER_FUNCTION(pal_shell::id_t, bool)
     END_MEMBER_CALLABLE_GROUP

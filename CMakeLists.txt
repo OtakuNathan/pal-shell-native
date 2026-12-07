@@ -295,7 +295,7 @@ if(BUILD_TESTING)
     set_tests_properties(shell_rpc_pending_lifetime PROPERTIES TIMEOUT 20)
   endif()
   add_executable(shell_route_registry_test tests/route_registry.cpp)
-  target_include_directories(shell_route_registry_test PRIVATE .)
+  target_include_directories(shell_route_registry_test PRIVATE . "${PAL_SHELL_JACQUARD_ROOT}/include")
   if(NOT MSVC)
     target_compile_options(shell_route_registry_test PRIVATE -fno-exceptions)
   endif()
@@ -588,6 +588,9 @@ if(PAL_SHELL_NATIVE_DOMAIN)
   add_library(pal-shell-domain INTERFACE)
   target_include_directories(pal-shell-domain INTERFACE
     "${CMAKE_CURRENT_SOURCE_DIR}" "${PAL_SHELL_JACQUARD_ROOT}/include" "${PAL_SHELL_LEASE_ROOT}")
+  add_executable(shell_route_operation_emit "${PAL_SHELL_JACQUARD_ROOT}/tools/emit_tla.cpp")
+  target_compile_definitions(shell_route_operation_emit PRIVATE SM_DEF="native/domain/route_operation.inc")
+  target_link_libraries(shell_route_operation_emit PRIVATE pal-shell-domain)
   if(MSVC)
     target_compile_options(pal-shell-domain INTERFACE /EHs-c-)
   else()
@@ -1084,6 +1087,10 @@ if(PAL_SHELL_NATIVE_DOMAIN)
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_output_cache_emit>" "${PAL_SHELL_TLA_JAR}" ShellOutputCache PhysicalJoin)
       set_tests_properties(shell_output_cache_tlc PROPERTIES TIMEOUT 120)
+      add_test(NAME shell_route_operation_tlc COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
+        "$<TARGET_FILE:shell_route_operation_emit>" "${PAL_SHELL_TLA_JAR}" ShellRouteOperation RouteReceipts)
+      set_tests_properties(shell_route_operation_tlc PROPERTIES TIMEOUT 120)
       add_test(NAME shell_session_result_gate_tlc COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_guarded_relation.py"
         "$<TARGET_FILE:shell_session_result_gate_emit>" "${PAL_SHELL_TLA_JAR}" ShellSessionResultGate OnlyJoinedFacts)

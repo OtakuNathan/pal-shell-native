@@ -10,7 +10,6 @@ from uuid import uuid4
 
 from .adapter import ShellRuntime, ShellRejected, Completion, TERMINAL
 from pal_shell_contracts import RemoteFailure
-from pal_shell_contracts.remote_lifecycle import can_adopt, poll_decision, snapshot_is_older
 from .recovery import LOGGER, retry_read
 from .host_owners import Routes
 
@@ -30,7 +29,7 @@ class ShellRouter(ShellRuntime):
         self.output_cache = None
         self.poll_targets = {}
         self.remote_foreground = set()
-        self.operation_context = {}
+        self.operation_context = self.routes.contexts
         self.observation_support = {}
 
     async def observe(self, session_id):
@@ -63,13 +62,7 @@ class ShellRouter(ShellRuntime):
 
     @property
     def execution_work(self):
-        return (self.output_cache is not None and self.output_cache.has_work) or any(self.owner.sessions.get(sid, {}).get("latest_status") not in TERMINAL
-                   for sid in self.tickets) or any(t.kind == "execution" and not t.native_id and not t.output_id
-                                                 for t in self.operations.values()) or any(
-                       c.get('control') and not c.get('read_only') and not c.get('resolved')
-                       for c in self.operation_context.values()) or any(
-                       c.get('transient') and c.get('origin_turn') in self.owner.retiring_transient_turns
-                       for oid, c in self.operation_context.items() if oid in self.operations)
+        return (self.output_cache is not None and self.output_cache.has_work) or self.routes.native.work(list(self.owner.retiring_transient_turns))
 
     def _port(self):
         if self.owner.remote_port is None:
@@ -133,32 +126,7 @@ class ShellRouter(ShellRuntime):
         result = dict(result)
         if ticket.target_name:
             result['target_name'] = ticket.target_name
-        same_epoch = self.routes.native.same_epoch(ticket._handle, result['runtime_epoch'])
-        if not same_epoch:
-            raise RemoteFailure('runtime_changed', 'Remote result belongs to another Runtime', effect='unknown')
-        if not can_adopt(ticket.operation_id in self.operations,
-                         ticket.public_id in self._consumed,
-                         same_epoch):
-            # A concurrent output acknowledgment can win against a read/control
-            # reply. Settle that control without recreating the retired session.
-            if self.operation_context.get(ticket.operation_id, {}).get('control'):
-                self.operations.pop(ticket.operation_id, None)
-                self.operation_context.pop(ticket.operation_id, None)
-            raise RemoteFailure('output_released', 'Session output was released while awaiting this response', effect='applied')
-        current = self.tickets.get(ticket.public_id)
-        previous = (current.latest_result if current else None) or ticket.latest_result
-        if previous and snapshot_is_older(result, previous):
-            result = dict(previous)
-        ticket.latest_result = dict(result)
-        ticket.epoch = result['runtime_epoch']
-        self.operation_context.setdefault(ticket.operation_id, {}).update(
-            resolved=True, latest_status=result['status'])
-        ticket.output_id = result.get('output_id', '')
-        if result['session_id']:
-            ticket.native_id = result['session_id']
-            if not ticket.public_id:
-                ticket.public_id = self.routes.native.allocate(True)
-            self.tickets[ticket.public_id] = ticket
+        result = self.routes.adopt(ticket, result)
         result.update(target=ticket.target, session_id=ticket.public_id,
                       operation_id=ticket.operation_id,
                       output_id=f'{ticket.target}:{ticket.epoch}:{ticket.output_id}')
@@ -408,37 +376,7 @@ class ShellRouter(ShellRuntime):
             self.resume()
 
     def execution_records(self, target):
-        records = []
-        for ticket in self.operations.values():
-            if ticket.target != target:
-                continue
-            context = self.operation_context.get(ticket.operation_id, {})
-            hold_output = self.owner.require_output_delivery or bool(context.get('transient'))
-            if not context.get('submitted') and not ticket.native_id and not ticket.output_id:
-                continue
-            if context.get('read_only'):
-                continue
-            if context.get('control'):
-                if context.get('resolved'):
-                    continue
-                state = 'unknown'
-            else:
-                state = self.owner.sessions.get(ticket.public_id, {}).get('latest_status', context.get('latest_status'))
-            if context.get('control') and not context.get('resolved'):
-                state = 'unknown'
-            elif ticket.output_id and (not ticket.native_id or state in TERMINAL):
-                if not hold_output:
-                    continue
-                state = 'delivery'
-            else:
-                state = 'running' if ticket.native_id and state not in TERMINAL else 'unknown'
-            records.append(dict(operation_id=ticket.operation_id, epoch=ticket.epoch,
-                state=state, session_id=ticket.native_id, output_id=ticket.output_id,
-                hold_output=hold_output, control=bool(context.get('control')),
-                kind=('control' if context.get('control') else 'shutdown' if ticket.kind == 'shutdown'
-                      else 'privileged' if context.get('privileged') else 'execution'),
-                **({'unsigned': not context.get('signed')} if context.get('privileged') else {})))
-        return records
+        return self.routes.native.execution_records(target, self.owner.require_output_delivery)
 
     async def sync_target(self, target):
         await self._port().call('restore_execution', {'target': target, 'records': self.execution_records(target)})
@@ -466,7 +404,7 @@ class ShellRouter(ShellRuntime):
         """Resolve original tickets before retiring output; never resubmit work."""
         errors = []
         for oid, ticket in tuple(self.operations.items()):
-            context = self.operation_context.get(oid, {})
+            context = dict(self.operation_context.get(oid, {}))
             if ticket.origin_turn != turn_id or not context.get('transient'):
                 continue
             try:
@@ -586,14 +524,7 @@ class ShellRouter(ShellRuntime):
         if ticket is None:
             return
         cleanup = self.output_cache.forget(ticket) if cache and self.output_cache is not None else None
-        for op, item in list(self.operations.items()):
-            if (item.target, item.epoch, item.output_id) == (ticket.target, ticket.epoch, ticket.output_id):
-                context = self.operation_context.get(op, {})
-                if context.get('control') and not context.get('resolved'):
-                    continue
-                self.operations.pop(op)
-                self.operation_context.pop(op, None)
-        self.tickets.pop(ticket.public_id, None)
+        self.routes.retire_output(ticket)
         if ticket.public_id:
             self._mark_consumed(ticket.public_id)
         self.remote_completions.pop(ticket.public_id, None)
@@ -615,18 +546,10 @@ class ShellRouter(ShellRuntime):
                 reachable = True
                 for event in response['events']:
                     result = event['result']
-                    execution_id = result.get('execution_id')
-                    owner = self.operations.get(execution_id) if execution_id else next((
-                        t for t in self.operations.values() if t.target == target and t.epoch == epoch
-                        and result['session_id'] and t.native_id == result['session_id']
-                        and not self.operation_context.get(t.operation_id, {}).get('control')), None)
-                    if owner and ((owner.target, owner.epoch) != (target, epoch)
-                                  or self.operation_context.get(owner.operation_id, {}).get('control')):
-                        owner = None
-                    decision = poll_decision(owner is not None, bool(execution_id))
-                    if decision == 'defer':
+                    decision, owner = self.routes.event_owner(target, epoch, result.get('execution_id') or '', result['session_id'])
+                    if decision == 2:
                         break  # Native ownership may still be getting assigned.
-                    if decision == 'skip':
+                    if decision == 1:
                         # All Pal tickets exist before submission. An event for
                         # an unowned execution must not starve later owned ones.
                         self.cursors[(target, epoch)] = event['cursor']
@@ -643,7 +566,7 @@ class ShellRouter(ShellRuntime):
                     observed = self.owner.sessions.setdefault(owner.public_id,
                         dict(self.operation_context.get(owner.operation_id, {})))
                     observed['latest_status'] = adopted['status']
-                    if (owner.public_id not in self._consumed
+                    if (not self.routes.native.consumed(owner.public_id)
                         and (adopted['status'] in TERMINAL or (adopted.get('watching', True)
                         and observed.get('watching', True)
                         and adopted.get('watch_generation', 0) >= observed.get('watch_generation', 0)))):
@@ -658,13 +581,7 @@ class ShellRouter(ShellRuntime):
     async def _poll(self):
         try:
             while not self._closed and self.owner.remote_port and self.remote_work:
-                groups = {(t.target, t.epoch) for t in self.tickets.values()}
-                groups.update((t.target, t.epoch) for t in self.operations.values()
-                    if t.epoch and t.kind == 'execution'
-                    and self.operation_context.get(t.operation_id, {}).get('submitted')
-                    and not self.operation_context.get(t.operation_id, {}).get('control'))
-                groups.update((t.target, t.epoch) for t in self.operations.values()
-                    if t.epoch and t.origin_turn in self.owner.retiring_transient_turns)
+                groups = set(self.routes.native.poll_groups(list(self.owner.retiring_transient_turns)))
                 for key in groups:
                     if key not in self.poll_targets or self.poll_targets[key].done():
                         self.poll_targets[key] = self.loop.create_task(self._poll_target(*key))
@@ -685,6 +602,12 @@ class ShellRouter(ShellRuntime):
         result.extend(self.remote_completions.values())
         self.remote_completions.clear()
         return result
+
+    def _mark_consumed(self, session_id):
+        if session_id < 1 << 48:
+            return super()._mark_consumed(session_id)
+        self.routes.native.consume(session_id)
+        self.remote_completions.pop(session_id, None)
 
     async def terminate(self, session_id):
         if session_id < 1 << 48:

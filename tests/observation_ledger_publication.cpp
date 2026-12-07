@@ -2,6 +2,7 @@
 #include "native/bindings/host_recovery.hpp"
 #include "native/bindings/lifecycle_reply.hpp"
 #include "native/bindings/output_cache.hpp"
+#include "native/bindings/route_policy.hpp"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,29 @@ extern "C" PyObject* __wrap_Py_BuildValue(char const* format, ...) {
   } while(false)
 int main() {
   Py_Initialize();
+  {
+    portal::pal_shell::RouteRegistry routes(true);
+    portal::py_backend::export_context_t context;
+    auto id = routes.create(1, "epoch", "operation", "turn", "execution");
+    routes.bind(false, 0, "operation", id);
+    auto* raw =
+        Py_BuildValue("{s:s,s:s,s:K,s:s,s:K}", "runtime_epoch", "epoch", "status", "running", "session_id", 7ULL, "output_id", "output", "stdout_total", 2ULL);
+    CHECK(raw);
+    auto input = portal::py_backend::converter<portal::pal_shell::RouteObservation>::from(context, raw);
+    Py_DECREF(raw);
+    CHECK(input);
+    auto accepted = routes.adopt(id, std::move(*input), "owning raw receipt");
+    CHECK(!accepted.code && accepted.session == (1ULL << 48));
+    fail_reply = true;
+    CHECK(portal::py_backend::converter<portal::pal_shell::RouteAdoption>::to(context, accepted) == nullptr && PyErr_ExceptionMatches(PyExc_MemoryError));
+    PyErr_Clear();
+    CHECK(routes.lookup(false, 0, "operation") == id && routes.lookup(true, accepted.session, "") == id);
+    CHECK(routes.read_text(id, "latest_result") == "owning raw receipt");
+    CHECK(routes.context_values(id).policy.flags & ::pal::shell::domain::route_bit(::pal::shell::domain::RouteFlag::resolved));
+    routes.retire_output(id);
+    routes.release(id);
+    CHECK(routes.count() == 0);
+  }
   {
     auto directory = std::filesystem::temp_directory_path() / ("shell-cache-publication-" + std::to_string(uv_hrtime()));
     CHECK(std::filesystem::create_directory(directory));
