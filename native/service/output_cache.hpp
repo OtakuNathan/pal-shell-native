@@ -14,13 +14,14 @@ static_assert(Phase::validate_rulebook());
 struct Key {
   Id target = 0;
   std::string epoch, output;
+  enum class Source { worker, local } source = Source::worker;
   bool operator==(Key const&) const noexcept = default;
 };
 class Service;
 struct Status {
   int code = 0;
   Id ticket = 0;
-  unsigned stage = 0, stream = 0; // 0 physical I/O/planning, 1 RPC offer, 2 accepted RPC, 3 joined, 4 host drain.
+  unsigned stage = 0, stream = 0; // 0 I/O/planning, 1 RPC offer, 2 RPC active, 3 ready/joined, 4 RPC drain, 5 use, 6 use drain.
   Id offset = 0, length = 0, total = 0;
   int error = 0;
   Service* publication = nullptr;
@@ -30,8 +31,15 @@ struct Value {
   std::array<std::string, 2> paths;
   std::array<Buffer, 2> bytes;
 };
+struct LocalInput {
+  std::array<std::string, 2> paths;
+  std::array<Id, 2> totals{}, offsets{};
+  std::array<bool, 2> inlined{};
+  std::array<Buffer, 2> bytes;
+};
 class Service : public host_recovery::Service {
   static constexpr std::size_t cache_capacity = 256, request_capacity = 32, drain_slot = request_capacity;
+  static constexpr std::size_t use_first = drain_slot + 1, use_capacity = 256, request_slots = use_first + use_capacity;
   static constexpr Id output_limit = 8 * 1024 * 1024, retained_limit = 64 * 1024 * 1024, chunk_limit = 256 * 1024;
   struct Stream {
     std::string path;
@@ -43,6 +51,7 @@ class Service : public host_recovery::Service {
     Key key;
     std::array<Stream, 2> streams;
     std::array<Id, 2> maxima{};
+    bool external = false;
   };
   struct Request {
     Id ticket;
@@ -58,12 +67,13 @@ class Service : public host_recovery::Service {
     bool abandoned = false;
     std::array<bool, 2> loaded{};
     std::array<Buffer, 2> bytes;
+    std::array<Id, 2> offsets{};
     Request(Id ticket, std::size_t record, std::array<Id, 2> totals, bool load, bool removing, bool all) noexcept
         : ticket(ticket), record(record), totals(totals), load(load), removing(removing), all(all) {}
   };
   struct Inventory {
     std::array<std::unique_ptr<Record>, cache_capacity> records;
-    std::array<std::unique_ptr<Request>, request_capacity + 1> requests;
+    std::array<std::unique_ptr<Request>, request_slots> requests;
     Id next = 1;
     bool closed = false, accepting = true;
     Request* find(Id id) noexcept {
@@ -88,11 +98,13 @@ class Service : public host_recovery::Service {
   bool drained_ = false;
   static void require(bool b) noexcept { host_recovery::require(b); }
   static unsigned stage(Request const& r) noexcept {
-    return r.phase.state() == Phase::State::Joined         ? 3
-           : r.phase.state() == Phase::State::Offered      ? 1
-           : r.phase.state() == Phase::State::InFlight     ? 2
-           : r.phase.state() == Phase::State::HostDraining ? 4
-                                                           : 0;
+    return r.phase.state() == Phase::State::Joined || r.phase.state() == Phase::State::Ready ? 3
+           : r.phase.state() == Phase::State::Offered                                        ? 1
+           : r.phase.state() == Phase::State::InFlight                                       ? 2
+           : r.phase.state() == Phase::State::HostDraining                                   ? 4
+           : r.phase.state() == Phase::State::Using                                          ? 5
+           : r.phase.state() == Phase::State::UseDraining                                    ? 6
+                                                                                             : 0;
   }
   void completed(Id id, ::pal::native_v1::execution::logical::Receipt<IoResult> result) noexcept {
     owner_.write([&](Inventory& root) noexcept {
@@ -179,11 +191,17 @@ class Service : public host_recovery::Service {
         auto& stream = record->streams[r->stream];
         Mode mode;
         if(r->removing) {
-          if(!stream.exists) {
+          if(record->external || !stream.exists) {
             ++r->stream;
             continue;
           }
           mode = Mode::remove;
+        } else if(record->external) {
+          if(r->load && !r->loaded[r->stream] && !stream.path.empty()) mode = Mode::read;
+          else {
+            ++r->stream;
+            continue;
+          }
         } else if(!stream.exists) mode = Mode::create;
         else if(stream.saved < r->totals[r->stream]) {
           require(r->phase.template dispatch<Phase::Event::Offer>());
@@ -202,7 +220,7 @@ class Service : public host_recovery::Service {
         r->mode = mode;
         r->io = control;
         require(r->phase.template dispatch<Phase::Event::Submit>());
-        return Launch{IoRequest{mode, stream.path, 0, r->totals[r->stream], {}}, std::move(control)};
+        return Launch{IoRequest{mode, stream.path, r->offsets[r->stream], r->totals[r->stream], {}}, std::move(control)};
       }
     });
     if(next.io)
@@ -220,7 +238,7 @@ public:
     // Cold facade destruction also compensates an unpublished request. No host
     // callback can lose its facade: the outer FF bridge pins it through return.
     auto ids = owner_.write([](Inventory& root) {
-      std::array<Id, request_capacity + 1> result{};
+      std::array<Id, request_slots> result{};
       std::size_t n = 0;
       for(auto& r : root.requests)
         if(r) {
@@ -233,7 +251,7 @@ public:
       if(id) {
         (void)cache_cancel(id);
         // Accepted RPC callbacks retain their facade through Returned feedback.
-        require(cache_inspect(id).stage != 4);
+        require(cache_inspect(id).stage != 4 && cache_inspect(id).stage != 6);
         if(cache_inspect(id).stage == 3) (void)cache_retire(id);
       }
     auto drain = [&] {
@@ -265,7 +283,7 @@ public:
     if(!owner_thread()) return {10};
     auto result = owner_.write([&](Inventory& root) noexcept {
       if(root.closed || !root.accepting) return Status{9};
-      if(!target || epoch.empty() || output.empty() || epoch.size() > 4096 || output.size() > 4096 || epoch.find('\0') != std::string::npos ||
+      if(epoch.empty() || output.empty() || epoch.size() > 4096 || output.size() > 4096 || epoch.find('\0') != std::string::npos ||
          output.find('\0') != std::string::npos)
         return Status{1};
       if(out > output_limit || err > output_limit - out) return Status{5};
@@ -321,7 +339,7 @@ public:
     if(!owner_thread()) return {10};
     auto result = owner_.write([&](Inventory& root) noexcept {
       if(root.closed && !all) return Status{9};
-      std::size_t index = cache_capacity, slot = all ? drain_slot : request_capacity;
+      std::size_t index = cache_capacity, slot = all ? drain_slot : request_slots;
       Key key{target, std::move(epoch), std::move(output)};
       for(std::size_t i = 0; i < cache_capacity; ++i)
         if(root.records[i] && (all || root.records[i]->key == key)) {
@@ -339,8 +357,9 @@ public:
             slot = i;
             break;
           }
+      if(!all && slot == request_slots && !root.requests[drain_slot]) slot = drain_slot;
       if(index == cache_capacity) return Status{0, 0, 3};
-      if(slot == request_capacity && !all) return Status{5};
+      if(slot == request_slots) return Status{5};
       if(!root.next) return Status{6};
       auto ticket = root.next++;
       auto request = std::unique_ptr<Request>(new(std::nothrow) Request(ticket, index, {}, false, true, all));
@@ -369,6 +388,54 @@ public:
       }
       return result;
     });
+  }
+  Status cache_local_begin(std::string epoch, std::string output, LocalInput input, bool load) {
+    if(!owner_thread()) return {10};
+    auto result = owner_.write([&](Inventory& root) noexcept {
+      if(root.closed || !root.accepting) return Status{9};
+      if(epoch.empty() || output.empty() || epoch.size() > 4096 || output.size() > 4096 || epoch.find('\0') != std::string::npos ||
+         output.find('\0') != std::string::npos)
+        return Status{1};
+      for(unsigned s = 0; s < 2; ++s) {
+        const auto bound = static_cast<Id>(std::numeric_limits<std::int64_t>::max());
+        if(input.offsets[s] > bound || input.totals[s] > bound - input.offsets[s]) return Status{1};
+        if(!input.paths[s].empty() && (input.paths[s].find('\0') != std::string::npos || !files::native_path(input.paths[s]).is_absolute())) return Status{1};
+        if(input.totals[s] && input.paths[s].empty() && !input.inlined[s]) return Status{1};
+        if(input.inlined[s] && input.bytes[s].size != input.totals[s]) return Status{1};
+      }
+      Key key{0, std::move(epoch), std::move(output), Key::Source::local};
+      std::size_t index = cache_capacity, slot = request_capacity;
+      for(std::size_t i = 0; i < cache_capacity; ++i) {
+        if(!root.records[i]) index = i;
+        else if(root.records[i]->key == key) return Status{7};
+      }
+      for(std::size_t i = 0; i < request_capacity; ++i)
+        if(!root.requests[i]) {
+          slot = i;
+          break;
+        }
+      if(index == cache_capacity || slot == request_capacity) return Status{5};
+      if(!root.next || root.next == std::numeric_limits<Id>::max()) return Status{6};
+      auto ticket = root.next++;
+      auto request = std::unique_ptr<Request>(new(std::nothrow) Request(ticket, index, input.totals, load, false, false));
+      auto record = std::unique_ptr<Record>(new(std::nothrow) Record{root.next++, ticket, 0, std::move(key), {}});
+      if(!request || !record) return Status{5};
+      record->external = true;
+      request->offsets = input.offsets;
+      for(unsigned s = 0; s < 2; ++s) {
+        record->streams[s].path = input.inlined[s] ? std::string{} : std::move(input.paths[s]);
+        request->loaded[s] = input.inlined[s];
+        request->bytes[s] = std::move(input.bytes[s]);
+      }
+      root.records[index] = std::move(record);
+      root.requests[slot] = std::move(request);
+      return Status{0, ticket};
+    });
+    if(!result.code) {
+      pump(result.ticket);
+      result.publication = this;
+    }
+    return result;
   }
   int cache_accept(Id id) {
     if(!owner_thread()) return 10;
@@ -424,6 +491,38 @@ public:
       return r->phase.template dispatch<Phase::Event::Returned>() ? 0 : 7;
     });
   }
+  int cache_use(Id id) {
+    if(!owner_thread()) return 10;
+    return owner_.write([&](Inventory& root) {
+      for(std::size_t i = 0; i < use_first; ++i) {
+        auto* r = root.requests[i].get();
+        if(!r || r->ticket != id) continue;
+        if(r->error || r->removing || r->phase.state() != Phase::State::Ready) return 7;
+        std::size_t use = request_slots;
+        for(std::size_t n = use_first; n < request_slots; ++n)
+          if(!root.requests[n]) {
+            use = n;
+            break;
+          }
+        if(use == request_slots) return 5;
+        require(r->phase.template dispatch<Phase::Event::Use>());
+        // Host file-use loans do not occupy physical I/O slots while Pal or a
+        // nested bounded preview reader is still using the captured files.
+        root.requests[use] = std::move(root.requests[i]);
+        return 0;
+      }
+      return root.find(id) ? 7 : 2;
+    });
+  }
+  int cache_used(Id id) {
+    if(!owner_thread()) return 10;
+    return owner_.write([&](Inventory& root) {
+      auto* r = root.find(id);
+      if(!r) return 2;
+      if(r->phase.state() != Phase::State::Using && r->phase.state() != Phase::State::UseDraining) return 0;
+      return r->phase.template dispatch<Phase::Event::Used>() ? 0 : 7;
+    });
+  }
   Value cache_result(Id id) const {
     if(!owner_thread()) return {10};
     return owner_.borrow_ro().read([&](Inventory const& root) {
@@ -447,7 +546,11 @@ public:
       for(auto& r : root.requests)
         if(r && r->ticket == id) {
           if(stage(*r) != 3) return 7;
-          if(auto* record = root.records[r->record].get(); record && record->busy == id) record->busy = 0;
+          if(r->phase.state() == Phase::State::Ready) require(r->phase.template dispatch<Phase::Event::Retire>());
+          if(auto* record = root.records[r->record].get(); record && record->busy == id) {
+            if(record->external) root.records[r->record].reset();
+            else record->busy = 0;
+          }
           r.reset();
           return 0;
         }

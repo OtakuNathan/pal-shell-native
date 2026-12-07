@@ -15,8 +15,64 @@ public:
 };
 using CacheStatus = ::pal::shell::service::output_cache::Status;
 using CacheValue = ::pal::shell::service::output_cache::Value;
+using LocalOutput = ::pal::shell::service::output_cache::LocalInput;
 }
 namespace portal {
+template <> struct py_backend::converter<pal_shell::LocalOutput> {
+  static optional<pal_shell::LocalOutput> from(context_t&, PyObject* object) {
+    if(!PyDict_CheckExact(object)) {
+      PyErr_SetString(PyExc_TypeError, "local output must be an owning dict");
+      return {};
+    }
+    pal_shell::LocalOutput result;
+    auto counter = [&](char const* name, std::uint64_t& value) {
+      auto* raw = PyDict_GetItemString(object, name);
+      if(!raw) return !PyErr_Occurred();
+      if(!PyLong_CheckExact(raw)) {
+        PyErr_Format(PyExc_TypeError, "%s must be an integer", name);
+        return false;
+      }
+      value = PyLong_AsUnsignedLongLong(raw);
+      return !PyErr_Occurred();
+    };
+    const char* paths[]{"stdout_path", "stderr_path"};
+    const char* totals[]{"stdout_total", "stderr_total"};
+    const char* offsets[]{"stdout_offset", "stderr_offset"};
+    const char* bytes[]{"stdout_bytes", "stderr_bytes"};
+    for(unsigned s = 0; s < 2; ++s) {
+      if(!counter(totals[s], result.totals[s]) || !counter(offsets[s], result.offsets[s])) return {};
+      auto* path = PyDict_GetItemString(object, paths[s]);
+      if(path && path != Py_None) {
+        if(!PyUnicode_CheckExact(path)) {
+          PyErr_SetString(PyExc_TypeError, "output path must be text");
+          return {};
+        }
+        Py_ssize_t size = 0;
+        auto* data = PyUnicode_AsUTF8AndSize(path, &size);
+        if(!data) return {};
+        result.paths[s].assign(data, static_cast<std::size_t>(size));
+      }
+      auto* raw = PyDict_GetItemString(object, bytes[s]);
+      if(raw) {
+        if(!PyBytes_CheckExact(raw)) {
+          PyErr_SetString(PyExc_TypeError, "inline output must be owning bytes");
+          return {};
+        }
+        auto size = static_cast<std::uint64_t>(PyBytes_GET_SIZE(raw));
+        if(result.offsets[s] > size || result.totals[s] > size - result.offsets[s]) {
+          PyErr_SetString(PyExc_ValueError, "inline output is shorter than its snapshot");
+          return {};
+        }
+        if(!result.bytes[s].append(PyBytes_AS_STRING(raw) + result.offsets[s], static_cast<std::size_t>(result.totals[s]))) {
+          PyErr_NoMemory();
+          return {};
+        }
+        result.inlined[s] = true;
+      }
+    }
+    return optional<pal_shell::LocalOutput>(std::move(result));
+  }
+};
 template <> struct py_backend::converter<pal_shell::CacheBytes> {
   static optional<pal_shell::CacheBytes> from(context_t&, PyObject* object) {
     if(!PyBytes_CheckExact(object)) {

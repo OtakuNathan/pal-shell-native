@@ -3126,3 +3126,63 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   Returning a cache path is not evidence that its later consumer has joined;
   final release must also account for that use before Phase 5 can close. No full
   suite, activation, push or release was performed; Phase 4/5/6 remain incomplete.
+
+### Native output use/return scopes and local materialization
+
+- The output-cache Jacquard machine now separates Ready, Using and UseDraining.
+  A successful materialization enters a native use scope around its actual Pal
+  consumer. Backend release remains behind that same FF resource key until the
+  consumer returns; cancellation cannot retire the use. Actual Pal snapshot
+  capture runs on its existing compatibility worker and is joined through
+  repeated caller cancellation before Used feedback. A produced snapshot whose
+  FF result handoff is cancelled is compensated exactly once, including the
+  outer recovery handoff. Pal retains snapshot publication/digest/history
+  authority; this is not yet native streaming snapshot ingestion.
+- Local output prefix/range reads and snapshot inline/preview reads now use the
+  shared native FF/libuv file backend. Native external records own path/range
+  values and use receipts, but never unlink engine-owned or Pal-owned source
+  files. The explicit reference profile retains its separate Python reader.
+  The 32 physical I/O slots are separate from 256 accepted file-use slots, so
+  held consumers do not exhaust the I/O band needed by nested preview reads.
+  The bounded record/use capacities still apply; this does not prove liveness
+  under arbitrary resource saturation.
+- Worker and local sources have distinct native and FF keys. Worker target zero
+  still uses its authenticated output RPC and private native cache; it is not
+  treated as a host-local source. Resident release paths, including cancelled
+  session cleanup, join the corresponding file use before backend deletion.
+  `OUTPUT_CACHE_VERSION=2` is required; no application mutex/CV/Future or new
+  owner thread was introduced by this increment.
+- Reset now replaces the closed observation/recovery owners after their join,
+  rebinds the registered event source's payload associations, and preserves the
+  shared Shell owner identity. The existing production reset regression first
+  reproduced a closed-ledger publication refusal; it and a new repeated-reset
+  background-delivery case pass in `output-use-reset-focused.log` (two cases).
+- Focused host evidence in `build/default-native`: eleven initial cases pass in
+  `output-use-first-focused.log`; five use/local-I/O/actual Pal export cases pass
+  in `output-use-consumer-focused.log`; two cancelled-reference-handoff checks
+  pass in `output-use-handoff-focused.log`; two worker-zero source identity/RPC
+  checks pass in `output-use-worker-zero-focused.log`. After adding source keys,
+  actual local/remote export-release and repeated cancellation pass again in
+  `output-use-final-source-host-focused.log` (three cases). Groups overlap;
+  existing builtin-type deprecation warnings remain. No full suite was run.
+- Three focused CTests pass in `output-use-source-native-focused.log`: the
+  exception-disabled, Lease-checked native cache driver, Portal publication and
+  generated guarded TLC. The driver includes actual positioned reads, refusal
+  to retire an accepted use, source preservation and 32 held consumers with a
+  nested read. The later Portal owning-local-value/unpublished-receipt
+  compensation addition passes in `output-use-publication-focused.log`.
+  Jacquard emits the base relation; the separate guard now includes actual
+  consumer-return evidence and rejects the expected early-join mutant. It
+  assumes honest host/use feedback and does not prove arbitrary identity,
+  byte-count, scheduling or OS I/O behavior.
+- ASan/UBSan pass (`output-use-sanitized.log`). Unsuppressed native Memcheck
+  reports zero errors and zero definite/indirect/possible loss; 200 reachable
+  bytes in two Lease registry allocations remain (`output-use-valgrind.log`).
+  Default and explicit legacy-oracle host builds pass. Whole-process memory
+  and performance acceptance remain open.
+- Still open: remaining native router/transport and host-file retention
+  ownership, native streaming snapshot ingestion, caller-side path
+  canonicalization, Windows asynchronous notification and final combined paired
+  acceptance. Phase 6's shared native file engine is integrated, but these
+  earlier-stage and host-side gates prevent declaring Phase 4/5/6 complete.
+  No activation, push or release was performed.

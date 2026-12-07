@@ -541,7 +541,7 @@ PyMODINIT_FUNC PyInit__pal_shell_host() {
     Py_DECREF(result);
     return nullptr;
   }
-  if(PyModule_AddIntConstant(result, "OUTPUT_CACHE_VERSION", 1) < 0) { Py_DECREF(result); return nullptr; }
+  if(PyModule_AddIntConstant(result, "OUTPUT_CACHE_VERSION", 2) < 0) { Py_DECREF(result); return nullptr; }
   if(PyModule_AddIntConstant(result, "HOST_LIFECYCLE_VERSION", 1) < 0) {
     Py_DECREF(result);
     return nullptr;

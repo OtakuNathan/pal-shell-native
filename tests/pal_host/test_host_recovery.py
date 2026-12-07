@@ -8,6 +8,23 @@ import _pal_shell_host as native
 from pal_shell_native.host_recovery import HostRecovery
 
 
+def test_cancelled_result_handoff_compensates_the_returned_value_once():
+    async def scenario():
+        recovery = HostRecovery(delay_unit=1)
+        marker, discarded = object(), []
+        caller = None
+        async def operation():
+            asyncio.get_running_loop().call_soon(caller.cancel)
+            return marker
+        caller = asyncio.create_task(recovery.run(operation, stage='output', identity='handoff', discard=discarded.append))
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert discarded == [marker]
+        assert not recovery.calls and recovery.native.pending() == 0
+        await recovery.close()
+    asyncio.run(scenario())
+
+
 def test_native_recovery_retries_once_per_attempt_and_reconnect_keeps_budget():
     async def scenario():
         recovery = HostRecovery(delay_unit=1000)

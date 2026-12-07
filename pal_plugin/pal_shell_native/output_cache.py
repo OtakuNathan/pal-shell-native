@@ -20,7 +20,7 @@ def _admission(reply):
 class OutputCache(HostRecovery):
     def __init__(self, directory):
         module = load_host()
-        if getattr(module, 'OUTPUT_CACHE_VERSION', 0) != 1:
+        if getattr(module, 'OUTPUT_CACHE_VERSION', 0) != 2:
             raise ImportError('matching native output cache required')
         self.io_events = {}
         self.closing = False
@@ -51,7 +51,7 @@ class OutputCache(HostRecovery):
 
     @staticmethod
     def _key(ticket):
-        return ticket.target, ticket.epoch, ticket.output_id
+        return 'worker', ticket.target, ticket.epoch, ticket.output_id
 
     @staticmethod
     def _serial(key):
@@ -75,7 +75,7 @@ class OutputCache(HostRecovery):
         await event.wait()
         return _checked(self.native.cache_inspect(ticket))
 
-    async def _consume(self, reply, *, rpc=None, snapshot=None):
+    async def _consume(self, reply, *, rpc=None, snapshot=None, consumer=None):
         ticket = _admission(reply)[1]
         if not ticket:
             return None
@@ -90,6 +90,9 @@ class OutputCache(HostRecovery):
                     code, error, out_path, err_path, out_bytes, err_bytes = _checked(self.native.cache_result(ticket))
                     if error:
                         raise OSError(-error, self._error(error))
+                    if consumer is not None:
+                        _checked(self.native.cache_use(ticket))
+                        return await consumer((out_path, err_path), (out_bytes, err_bytes))
                     return (out_path, err_path), (out_bytes, err_bytes)
                 if stage == 1:
                     if rpc is None:
@@ -111,6 +114,9 @@ class OutputCache(HostRecovery):
             else:
                 # The RPC has returned before this feedback. FF cancellation
                 # requests the physical worker to stop, then waits for its join.
+                # This callback has returned, including its mandatory worker
+                # joins. Cancellation alone could not retire an accepted use.
+                _checked(self.native.cache_used(ticket))
                 _checked(self.native.cache_cancel(ticket))
                 _checked(self.native.cache_returned(ticket))
                 while _checked(self.native.cache_inspect(ticket))[2] != 3:
@@ -124,24 +130,51 @@ class OutputCache(HostRecovery):
     def _error(self, error):
         return self.native.cache_error(error)
 
-    async def materialize(self, ticket, event, rpc, *, load_output):
+    async def materialize(self, ticket, event, rpc, *, load_output, consumer=None):
         if self.closing:
             raise RuntimeError('output cache is closing')
         key = self._key(ticket)
         captured = dict(event)
-        async def operation():
-            reply = self.native.cache_begin(*key, captured.get('stdout_total', 0), captured.get('stderr_total', 0), load_output)
-            paths, data = await self._consume(reply, rpc=rpc, snapshot=captured['snapshot'])
+        async def consume(paths, data):
             result = dict(captured)
             for stream, path, raw in zip(('stdout', 'stderr'), paths, data):
                 result[stream + '_path'] = path
                 if load_output:
                     result[stream + '_bytes'] = raw
                     result[stream] = raw.decode('utf-8', errors='replace')
-            return result
+            return await consumer(result) if consumer is not None else result
+        async def operation():
+            reply = self.native.cache_begin(*key[1:], captured.get('stdout_total', 0), captured.get('stderr_total', 0), load_output)
+            return await self._consume(reply, rpc=rpc, snapshot=captured['snapshot'], consumer=consume)
         task = self.start(self._serial(key), uuid4().hex, False, operation, lambda *_: None,
             propagate=True, maximum=1, scope='cache-read')
         return await task
+
+    @staticmethod
+    def _local_key(event):
+        return 'local', 0, event['runtime_epoch'], json.dumps(event['output_id'], separators=(',', ':'))
+
+    async def materialize_local(self, event, *, load_output, consumer=None):
+        captured = dict(event)
+        key = self._local_key(captured)
+        async def consume(paths, data):
+            result = dict(captured)
+            for stream, path, raw in zip(('stdout', 'stderr'), paths, data):
+                result[stream + '_path'] = path
+                if load_output or stream + '_bytes' in captured:
+                    result[stream + '_bytes'] = raw
+                    result[stream] = raw.decode('utf-8', errors='replace')
+            return await consumer(result) if consumer is not None else result
+        async def operation():
+            reply = self.native.cache_local_begin(key[2], key[3], captured, load_output)
+            return await self._consume(reply, consumer=consume)
+        return await self.start(self._serial(key), uuid4().hex, False, operation, lambda *_: None,
+            propagate=True, maximum=1, scope='cache-read')
+
+    async def read_range(self, path, offset, length):
+        result = await self.materialize_local(dict(runtime_epoch='snapshot-range', output_id=path,
+            stdout_path=path, stdout_offset=offset, stdout_total=length, stderr_total=0), load_output=True)
+        return result['stdout_bytes']
 
     def forget(self, ticket):
         return self._forget(self._key(ticket))
@@ -150,7 +183,7 @@ class OutputCache(HostRecovery):
         if self.closing:
             return None
         async def operation():
-            await self._consume(self.native.cache_forget(*key, False))
+            await self._consume(self.native.cache_forget(*key[1:], False))
         def finished(outcome, error, value):
             if outcome:
                 LOGGER.warning('shell native cache cleanup failed output=%s error=%s', key, type(error).__name__ if error else outcome)
@@ -160,12 +193,18 @@ class OutputCache(HostRecovery):
         # The native FF predecessor owns remote release admission too: an
         # accepted reader must return before its backend output may be freed.
         key = self._key(ticket)
+        return await self._release(key, operation)
+
+    async def release_local(self, event, operation):
+        return await self._release(self._local_key(event), operation)
+
+    async def _release(self, key, operation):
         async def released():
             receipt = [None]
             await operation()
             return receipt
         def finished(outcome, error, value):
-            if outcome == 0:
+            if outcome == 0 and key[0] == 'worker':
                 value[0] = self._forget(key)
         cleanup = await self.start(self._serial(key), 'backend-release', False, released, finished,
             propagate=True, maximum=1, scope='cache-release')

@@ -84,7 +84,7 @@ struct IoOperation {
           std::array<char, 65536> bytes;
           while(result.data.size < r.length) {
             auto chunk = uv_buf_init(bytes.data(), static_cast<unsigned>(std::min<Id>(bytes.size(), r.length - result.data.size)));
-            auto count = files::fs([&](uv_fs_t* req) { return uv_fs_read(nullptr, req, descriptor.value, &chunk, 1, result.data.size, nullptr); });
+            auto count = files::fs([&](uv_fs_t* req) { return uv_fs_read(nullptr, req, descriptor.value, &chunk, 1, r.offset + result.data.size, nullptr); });
             if(count == UV_EINTR) continue;
             if(count <= 0) {
               result.error = count ? static_cast<int>(count) : UV_EIO;

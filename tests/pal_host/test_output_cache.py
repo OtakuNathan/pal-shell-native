@@ -197,3 +197,95 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(native.close(), 0)
         self.assertEqual(native.cache_begin(1, 'epoch', 'closed', 0, 0, False)[0], 9)
         self.assertEqual(native.shutdown(), 0)
+
+    async def test_native_use_receipt_holds_paths_until_consumer_returns(self):
+        entered, gate, released = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        paths = []
+        async def consume(value):
+            paths.append(value['stdout_path'])
+            entered.set()
+            await gate.wait()
+            self.assertEqual(Path(paths[0]).read_bytes(), b'scoped')
+            return 'consumed'
+        read = asyncio.create_task(self.cache.materialize(self.ticket, self.event(b'scoped'), self.rpc(b'scoped'),
+            load_output=False, consumer=consume))
+        await asyncio.wait_for(entered.wait(), 2)
+        self.assertEqual(self.cache.native.io_pending(), 1)
+        self.assertTrue(self.cache.has_work)
+        self.assertEqual(self.cache.native.cache_forget(1, 'epoch', 'output', False)[0], 7)
+        async def backend_release():
+            released.set()
+        cleanup = asyncio.create_task(self.cache.release(self.ticket, backend_release))
+        await asyncio.sleep(0)
+        self.assertFalse(released.is_set())
+        self.assertTrue(Path(paths[0]).exists())
+        gate.set()
+        self.assertEqual(await read, 'consumed')
+        await cleanup
+        self.assertTrue(released.is_set())
+        self.assertFalse(Path(paths[0]).exists())
+
+    async def test_local_prefix_inline_and_range_reads_use_native_io_without_deleting_source(self):
+        source = Path(self.directory.name) / 'engine.stdout'
+        source.write_bytes(b'prefix-suffix')
+        event = dict(runtime_epoch='local-epoch', output_id=3, stdout_path=str(source), stdout_total=6, stderr_total=0)
+        with patch.object(Path, 'open', side_effect=AssertionError('Python file read')), patch(
+                'asyncio.to_thread', side_effect=AssertionError('Python thread')):
+            loaded = await self.cache.materialize_local(event, load_output=True)
+            self.assertEqual(loaded['stdout_bytes'], b'prefix')
+            self.assertEqual(await self.cache.read_range(str(source), 7, 6), b'suffix')
+            inline = await self.cache.materialize_local({**event, 'stdout_bytes': b'owned-inline'}, load_output=True)
+            self.assertEqual(inline['stdout_bytes'], b'owned-')
+            self.assertEqual(inline['stdout_path'], '')
+        self.assertEqual(self.cache.retained, 0)
+        self.assertTrue(source.exists())
+        await self.cache.close()
+        self.assertEqual(source.read_bytes(), b'prefix-suffix')
+
+    async def test_worker_zero_and_local_sources_do_not_share_a_resource_key(self):
+        worker = SimpleNamespace(target=0, epoch='same', output_id='3')
+        source = Path(self.directory.name) / 'local.stdout'
+        source.write_bytes(b'local')
+        entered, gate = asyncio.Event(), asyncio.Event()
+        async def consume(value):
+            entered.set()
+            await gate.wait()
+            return value['stdout_bytes']
+        local = asyncio.create_task(self.cache.materialize_local(dict(runtime_epoch='same', output_id=3,
+            stdout_path=str(source), stdout_total=5, stderr_total=0), load_output=True, consumer=consume))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            loaded = await asyncio.wait_for(self.cache.materialize(worker, self.event(b'worker'), self.rpc(b'worker'), load_output=True), 2)
+            self.assertEqual(loaded['stdout_bytes'], b'worker')
+            await self.cache.forget(worker)
+            self.assertTrue(source.exists())
+            self.assertFalse(local.done())
+        finally:
+            gate.set()
+            self.assertEqual(await local, b'local')
+
+    async def test_router_uses_worker_zero_ticket_instead_of_host_paths(self):
+        from pal_shell_native.runtime import NativeShellOwner
+        owner = NativeShellOwner()
+        try:
+            shell = owner.shell
+            ticket = shell.routes.ticket(0, 'worker-epoch', 'worker-op', 'turn', 0, 'out', 0)
+            shell.operations['worker-op'] = ticket
+            methods = []
+            async def rpc(received, method, params):
+                self.assertEqual(received.target, 0)
+                methods.append(method)
+                if method == 'output':
+                    return {'data': b'worker' if params['stream'] == 'stdout' else b'', 'total': 6}
+                return {'released': True}
+            shell._rpc = rpc
+            raw = dict(target=0, runtime_epoch='worker-epoch', operation_id='worker-op', output_id='0:worker-epoch:out',
+                session_id=0, status='exited', snapshot='snapshot', stdout_path='/worker-only/unreadable', stdout_total=6, stderr_total=0)
+            loaded = await shell.materialize(raw)
+            self.assertEqual(loaded['stdout_bytes'], b'worker')
+            await shell.release_output(raw)
+            self.assertEqual(methods, ['output', 'release'])
+            self.assertEqual(shell.output_cache.retained, 0)
+            self.assertNotIn('worker-op', shell.operations)
+        finally:
+            await owner.close()

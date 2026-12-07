@@ -132,6 +132,9 @@ BEGIN_CLASS(pal_shell, OutputCache)
     BEGIN_MEMBER_CALLABLE_GROUP(cache_begin)
         DECL_MEMBER_FUNCTION(pal_shell::CacheStatus, pal_shell::id_t, std::string, std::string, pal_shell::id_t, pal_shell::id_t, bool)
     END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_local_begin)
+        DECL_MEMBER_FUNCTION(pal_shell::CacheStatus, std::string, std::string, pal_shell::LocalOutput, bool)
+    END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(cache_forget)
         DECL_MEMBER_FUNCTION(pal_shell::CacheStatus, pal_shell::id_t, std::string, std::string, bool)
     END_MEMBER_CALLABLE_GROUP
@@ -148,6 +151,12 @@ BEGIN_CLASS(pal_shell, OutputCache)
         DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
     END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(cache_returned)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_use)
+        DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cache_used)
         DECL_MEMBER_FUNCTION(int, pal_shell::id_t)
     END_MEMBER_CALLABLE_GROUP
     BEGIN_MEMBER_CALLABLE_GROUP(cache_abandon)

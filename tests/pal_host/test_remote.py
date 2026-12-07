@@ -3,6 +3,7 @@ import asyncio
 from pathlib import Path
 import shlex
 import tempfile
+import threading
 import unittest
 from uuid import uuid4
 
@@ -551,6 +552,43 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
                 live = await shell.session_snapshot(second['session_id'])
                 self.assertEqual(live['status'], 'running')
                 self.assertEqual(live['output_id'], second['output_id'])
+
+    async def test_remote_release_waits_for_pal_export_to_return_its_cache_use(self):
+        from pal.execution.contracts import ToolCallBudget
+        self.owner.defer_delivery = True
+        loop = asyncio.get_running_loop()
+        entered, gate = asyncio.Event(), threading.Event()
+        capture = self.runtime.result_snapshots.capture_chunks
+        def paused(chunks, **kwargs):
+            loop.call_soon_threadsafe(entered.set)
+            if not gate.wait(5):
+                raise TimeoutError('test export gate')
+            return capture(chunks, **kwargs)
+        self.runtime.result_snapshots.capture_chunks = paused
+        call = new_tool_call(name='run_shell', args={'target': 1, 'cmd': 'printf retained; head -c 8000 /dev/zero'})
+        task = asyncio.create_task(self.runtime.execute_tool_async(call, turn_id='origin',
+            budget=ToolCallBudget(max_output_chars=100, preview_chars=30)))
+        release = None
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            raw = self.owner.pending[call.call_id].result
+            paths = tuple(Path(self.owner.shell.cache.name).glob('*.stdout'))
+            self.assertEqual(len(paths), 1)
+            release = asyncio.create_task(self.owner.shell.release_output(raw))
+            await asyncio.sleep(.01)
+            self.assertFalse(release.done())
+            self.assertTrue(paths[0].exists())
+            self.assertTrue(self.worker.outputs)
+        finally:
+            gate.set()
+            result = await task
+            if release is not None:
+                await release
+        self.assertTrue(result.ok, result.text)
+        self.assertTrue(result.snapshot_refs)
+        self.assertIn(b'retained', Path(result.snapshot_refs[0].path).read_bytes())
+        self.assertFalse(paths[0].exists())
+        self.assertFalse(self.worker.outputs)
 
     async def test_output_download_resumes_validated_prefix_after_failure(self):
         shell = self.owner.shell

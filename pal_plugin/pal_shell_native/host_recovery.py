@@ -127,13 +127,22 @@ class HostRecovery:
             _checked(self.native.retire(ticket), accepted=(2,))
             self._drive()
 
-    async def run(self, operation, *, stage, identity):
+    async def run(self, operation, *, stage, identity, discard=None):
         # Empty key requests a fresh native stamp, independently of every ACK
         # key or concurrent read with the same diagnostic identity.
+        returned = None
+        async def invoke():
+            nonlocal returned
+            value = await operation()
+            returned = value
+            return value
         try:
-            return await self.start('', str(identity), False, operation, lambda *_: None, propagate=True)
-        except Exception as error:
-            LOGGER.warning('shell recovery exhausted stage=%s identity=%s error=%s', stage, identity, type(error).__name__)
+            return await self.start('', str(identity), False, invoke, lambda *_: None, propagate=True)
+        except BaseException as error:
+            if discard is not None and returned is not None:
+                discard(returned)
+            if isinstance(error, Exception):
+                LOGGER.warning('shell recovery exhausted stage=%s identity=%s error=%s', stage, identity, type(error).__name__)
             raise
 
     async def _invoke(self, ticket, attempt, call, gate):

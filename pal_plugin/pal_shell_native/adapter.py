@@ -109,7 +109,7 @@ class ShellRuntime:
                     session = result["session_id"]
                     await self._discard_cancelled_session(session)
                 elif operation == "run" and result.get("output_id"):
-                    await self._request("release_output", result["output_id"], cleanup=True)
+                    await self.release_output(result)
                 raise
             if result["status"] == "rejected":
                 raise ShellRejected(result["error"])
@@ -150,7 +150,7 @@ class ShellRuntime:
                 await self._request("terminate", sid, cleanup=True)
                 await self._discard_cancelled_session(sid)
             elif result is not None and result.get("output_id"):
-                await self._request("release_output", result["output_id"], cleanup=True)
+                await self.release_output(result)
             raise
         finally:
             self._foreground.pop(task, None)
@@ -171,7 +171,7 @@ class ShellRuntime:
             result = await self._request("read", session_id, 5000, cleanup=True)
             if result["status"] in TERMINAL:
                 break
-        await self._request("release_output", session_id, cleanup=True)
+        await self.release_output(result)
         self._mark_consumed(session_id)
 
     async def materialize(self, event: dict, *, load_output: bool = True) -> dict:
@@ -196,6 +196,17 @@ class ShellRuntime:
                 result[stream] = raw.decode("utf-8", errors="replace")
             return result
         return await asyncio.to_thread(load)
+
+    async def read_output_range(self, path, offset, length):
+        """Explicit reference-profile reader; resident routers use native I/O."""
+        def read():
+            with Path(path).open('rb') as source:
+                source.seek(offset)
+                raw = source.read(length)
+            if len(raw) != length:
+                raise OSError('shell output is shorter than its snapshot')
+            return raw
+        return await asyncio.to_thread(read)
 
     async def release_output(self, result: dict) -> None:
         await self._request("release_output", result["output_id"], cleanup=True)

@@ -54,8 +54,13 @@ class NativeShellOwner:
         self._transient_retirement_again = set()
         from .approval import ShellApprovals
         self.approvals = ShellApprovals(self)
+        self._create_observations(resident=resident)
+
+    def _create_observations(self, *, resident):
         from .observation_owner import ObservationOwner
         self.observations = ObservationOwner(self, resident=resident)
+        self.sessions = {}
+        self.pending = {}
         if self.observations.ledger is not None:
             from .session_contexts import SessionContexts
             from .pending_outputs import PendingOutputs
@@ -189,10 +194,15 @@ class NativeShellOwner:
                     raise RemoteFailure("output_capacity", "Local output retention capacity is exhausted", effect="applied")
             from .snapshot_delivery import materialize_delivery
             recover = self.observations.recovery.run if self.observations.recovery is not None else retry_read
+            runtime = call.meta.get('execution_runtime', getattr(self, 'runtime', None))
+            def discard(value):
+                if runtime is not None and isinstance(value, dict):
+                    runtime.result_snapshots.finish_references(value.get('_output_snapshots', ()))
+            recovery_options = {'discard': discard} if self.observations.recovery is not None else {}
             pending.raw = raw if raw is not None else output_result(await recover(
-                lambda: materialize_delivery(self, result, runtime=call.meta.get('execution_runtime', getattr(self, 'runtime', None)),
+                lambda: materialize_delivery(self, result, runtime=runtime,
                     turn_id=pending.turn_id, call_id=tool_call.call_id, budget=call.meta.get('budget')),
-                stage="output", identity=tool_call.call_id))
+                stage="output", identity=tool_call.call_id, **recovery_options))
         except Exception as exc:
             pending.failure = ("Command output could not be saved: " + exception_reason(exc) +
                 ". Original output is retained. After resolving storage availability, retry exporting this retained output; do not rerun the command.")
@@ -299,7 +309,7 @@ class NativeShellOwner:
             if pending.turn_id == turn_id and pending.borrowed:
                 self.pending.pop(call_id, None)
                 continue
-            if pending.result.get("target"):
+            if pending.result.get("target") or pending.result.get('operation_id'):
                 continue
             if pending.turn_id == turn_id and pending.result["session_id"] not in self.sessions:
                 with suppress(ShellRejected):
@@ -449,7 +459,13 @@ class NativeShellOwner:
     async def reset(self):
         if self._shell is not None and self._shell.remote_work:
             raise ShellRejected("remote_busy: reconcile and release remote operations before reset")
+        resident = self.observations.ledger is not None
         await self.close()
+        self._create_observations(resident=resident)
+        if self.events is not None:
+            self.events.pending = self.observations.pending
+            self.events.failures = self.observations.failures
+            self.events.closed = False
         self.closed = False
 
 

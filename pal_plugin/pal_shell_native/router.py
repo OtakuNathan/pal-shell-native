@@ -528,19 +528,45 @@ class ShellRouter(ShellRuntime):
             raise
 
     async def materialize(self, event, *, load_output=True):
-        if not event.get('target'):
-            return await super().materialize(event, load_output=load_output)
-        ticket = self.operations[event['operation_id']]
+        return await self._materialize_output(event, load_output=load_output)
+
+    def _output_service(self):
         if self.output_cache is None:
             from .output_cache import OutputCache
             self.output_cache = OutputCache(self.cache.name)
+        return self.output_cache
+
+    async def consume_output(self, event, consumer, *, load_output=False):
+        return await self._materialize_output(event, load_output=load_output, consumer=consumer)
+
+    async def _materialize_output(self, event, *, load_output, consumer=None):
+        worker = bool(event.get('operation_id'))
+        if self.owner.observations.ledger is None and not worker:
+            result = await super().materialize(event, load_output=load_output)
+            return await consumer(result) if consumer is not None else result
+        if not worker:
+            captured = dict(event)
+            captured.setdefault('runtime_epoch', self.epoch)
+            return await self._output_service().materialize_local(captured, load_output=load_output, consumer=consumer)
+        ticket = self.operations[event['operation_id']]
         async def rpc(params):
             return await self._rpc(ticket, 'output', params)
-        return await self.output_cache.materialize(ticket, event, rpc, load_output=load_output)
+        return await self._output_service().materialize(ticket, event, rpc, load_output=load_output, consumer=consumer)
+
+    async def read_output_range(self, path, offset, length):
+        if self.owner.observations.ledger is None:
+            return await super().read_output_range(path, offset, length)
+        return await self._output_service().read_range(path, offset, length)
 
     async def release_output(self, result):
-        if not result.get('target'):
-            return await super().release_output(result)
+        if not result.get('operation_id'):
+            if self.output_cache is None:
+                return await super().release_output(result)
+            captured = dict(result)
+            captured.setdefault('runtime_epoch', self.epoch)
+            async def release():
+                return await super(ShellRouter, self).release_output(captured)
+            return await self.output_cache.release_local(captured, release)
         ticket = self.operations.get(result['operation_id'])
         if ticket is None:
             return  # Already acknowledged locally; do not repeat the model delivery.
@@ -554,7 +580,7 @@ class ShellRouter(ShellRuntime):
         self.forget_output(result, cache=False)
 
     def forget_output(self, result, *, cache=True):
-        if not result.get('target'):
+        if not result.get('operation_id'):
             return super().forget_output(result)
         ticket = self.operations.get(result['operation_id'])
         if ticket is None:

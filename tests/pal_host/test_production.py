@@ -4,6 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -479,6 +480,86 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
         schema = self.runtime.registry_generation.record_for_alias('read_shell_session').input_schema
         self.assertNotIn('retry_notification', str(schema))
 
+    async def test_native_local_release_waits_for_actual_pal_export_consumer(self):
+        self.owner.defer_delivery = True
+        loop = asyncio.get_running_loop()
+        entered, gate = asyncio.Event(), threading.Event()
+        capture = self.runtime.result_snapshots.capture_chunks
+        def paused(chunks, **kwargs):
+            loop.call_soon_threadsafe(entered.set)
+            if not gate.wait(5):
+                raise TimeoutError('test export gate')
+            return capture(chunks, **kwargs)
+        self.runtime.result_snapshots.capture_chunks = paused
+        call = new_tool_call(name='run_shell', args={'cmd': 'printf retained; head -c 8000 /dev/zero'})
+        task = asyncio.create_task(self.runtime.execute_tool_async(call, turn_id='origin',
+            budget=ToolCallBudget(max_output_chars=100, preview_chars=30)))
+        release = None
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            raw = self.owner.pending[call.call_id].result
+            path = Path(raw['stdout_path'])
+            release = asyncio.create_task(self.owner.shell.release_output(raw))
+            await asyncio.sleep(.01)
+            self.assertFalse(release.done())
+            self.assertTrue(path.exists())
+            self.assertGreater(self.owner.shell.output_cache.native.io_pending(), 0)
+        finally:
+            gate.set()
+            result = await task
+            if release is not None:
+                await release
+        self.assertTrue(result.ok, result.text)
+        self.assertTrue(result.snapshot_refs)
+        self.assertIn(b'retained', Path(result.snapshot_refs[0].path).read_bytes())
+        self.assertFalse(path.exists())
+
+    async def test_repeated_cancel_waits_for_export_thread_and_returns_its_reference(self):
+        self.owner.defer_delivery = True
+        loop = asyncio.get_running_loop()
+        entered, gate = asyncio.Event(), threading.Event()
+        capture = self.runtime.result_snapshots.capture_chunks
+        finished = self.runtime.result_snapshots.finish_references
+        created, retired = [], []
+        def paused(chunks, **kwargs):
+            loop.call_soon_threadsafe(entered.set)
+            if not gate.wait(5):
+                raise TimeoutError('test export gate')
+            ref = capture(chunks, **kwargs)
+            created.append(ref)
+            return ref
+        def retire(refs):
+            retired.extend(refs)
+            return finished(refs)
+        self.runtime.result_snapshots.capture_chunks = paused
+        self.runtime.result_snapshots.finish_references = retire
+        call = new_tool_call(name='run_shell', args={'cmd': 'head -c 8000 /dev/zero'})
+        task = asyncio.create_task(self.runtime.execute_tool_async(call, turn_id='origin',
+            budget=ToolCallBudget(max_output_chars=100, preview_chars=30)))
+        release = None
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            raw = self.owner.pending[call.call_id].result
+            path = Path(raw['stdout_path'])
+            task.cancel()
+            await asyncio.sleep(.01)
+            task.cancel()
+            release = asyncio.create_task(self.owner.shell.release_output(raw))
+            await asyncio.sleep(.01)
+            self.assertFalse(task.done())
+            self.assertFalse(release.done())
+            self.assertTrue(path.exists())
+            self.assertGreater(self.owner.shell.output_cache.native.io_pending(), 0)
+        finally:
+            gate.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            if release is not None:
+                await release
+        self.assertEqual(len(created), 1)
+        self.assertEqual(retired.count(created[0]), 1)
+        self.assertFalse(path.exists())
+
     async def test_persistent_snapshot_failure_preserves_operation_and_output(self):
         attempts = []
         def fail(*args, **kwargs):
@@ -598,6 +679,29 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
         new = await self.tool("run_shell", {"cmd": "printf reset"})
         self.assertTrue(new.ok, new.text)
         self.assertEqual(new.structured["stdout"], "reset")
+
+    async def test_reset_reopens_observation_delivery_on_the_registered_source(self):
+        source = self.owner.events
+        old_ledger = self.owner.observations.ledger
+        port = self.core.context.module_registry.require("execution").runtime_state_port
+        for _ in range(2):
+            await port.reset_state("soft_reset")
+            self.assertIs(self.runtime.shell_owner, self.owner)
+            self.assertIs(self.owner.events, source)
+            self.assertIsNot(self.owner.observations.ledger, old_ledger)
+            self.assertIs(source.pending, self.owner.observations.pending)
+            self.assertIs(source.failures, self.owner.observations.failures)
+            self.assertFalse(source.closed)
+            old_ledger = self.owner.observations.ledger
+        call = new_tool_call(name="run_shell", args={"cmd": "sleep .03; printf after-reset", "wait_ms": 0})
+        origin = self.origin(call)
+        result = await self.runtime.execute_tool_async(call, turn_id="origin")
+        self.assertTrue(result.ok, result.text)
+        await self.commit_origin(origin, call, result)
+        await self.wait_completion()
+        await self.pump()
+        self.assertEqual(len(self.model_inputs), 1)
+        self.assertIn("after-reset", self.model_inputs[0].text)
 
     async def test_production_overlay_shares_sessions_and_allows_new_execution(self):
         from pal.bunshin.scoped_execution import _ExecutionOverlay

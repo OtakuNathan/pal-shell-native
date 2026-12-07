@@ -54,6 +54,17 @@ int main() {
     CHECK(value && PyTuple_CheckExact(value) && PyTuple_GET_SIZE(value) == 6);
     Py_DECREF(value);
     CHECK(owner->cache_retire(replacement.ticket) == 0);
+    auto* local_dict = Py_BuildValue("{s:y#,s:i,s:i}", "stdout_bytes", "owned", static_cast<Py_ssize_t>(5), "stdout_total", 3, "stdout_offset", 1);
+    CHECK(local_dict);
+    auto local = portal::py_backend::converter<portal::pal_shell::LocalOutput>::from(context, local_dict);
+    Py_DECREF(local_dict);
+    CHECK(local && local->inlined[0] && local->bytes[0].size == 3 && local->bytes[0].bytes[0] == 'w');
+    auto local_reply = owner->cache_local_begin("epoch", "inline", std::move(*local), true);
+    CHECK(local_reply.code == 0 && owner->cache_inspect(local_reply.ticket).stage == 3);
+    fail_reply = true;
+    CHECK(portal::py_backend::converter<portal::pal_shell::CacheStatus>::to(context, local_reply) == nullptr && PyErr_ExceptionMatches(PyExc_MemoryError));
+    PyErr_Clear();
+    CHECK(owner->cache_inspect(local_reply.ticket).code == 2 && owner->cache_count() == 1);
     owner.reset(); // Cold destruction joins native file cleanup before releasing the ABI route.
     CHECK(std::filesystem::is_empty(directory) && std::filesystem::remove(directory));
   }
