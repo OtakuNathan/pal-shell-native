@@ -9,6 +9,7 @@ from uuid import uuid4
 from pal.control.contracts import ControlRoute, ControlDelivery, InteractionMessageSpec, InteractionButtonSpec
 from pal.execution.approval import ExecutionApprovalRequest
 from pal_shell_contracts import RemoteFailure
+from pal_shell_native.async_reply import Reply
 
 logger = logging.getLogger(__name__)
 CLOSE_TIMEOUT_SECONDS = 5
@@ -23,7 +24,7 @@ def _code_block(text, language=''):
 class PendingApproval:
     route: ControlRoute
     actor: str
-    future: asyncio.Future
+    reply: Reply
     expires_at: float | None = None
 
 
@@ -48,8 +49,8 @@ class ShellApprovals:
             impact=f"Execute exactly this {args['action']} request once on {approval['worker_id']}.",
             approval_kind='local_privilege' if target == 0 else 'remote_privilege', metadata={'target': target, 'operation_id': approval['operation_id']})
         identifier = uuid4().hex
-        future = asyncio.get_running_loop().create_future()
-        self.pending[identifier] = PendingApproval(route, actor, future, approval['expires_at'])
+        reply = Reply()
+        self.pending[identifier] = PendingApproval(route, actor, reply, approval['expires_at'])
         def button(label, decision):
             return InteractionButtonSpec(label, 'control.action.dispatch', {'action_kind': 'shell_privilege_decision',
                 'target_scope': 'execution', 'target_id': identifier, 'args': {'decision': decision}})
@@ -72,7 +73,7 @@ class ShellApprovals:
                 raise RemoteFailure('approval_unavailable', 'Channel could not deliver the approval request')
             remaining = max(0, approval['expires_at'] - datetime.now(timezone.utc).timestamp())
             try:
-                decision = await asyncio.wait_for(future, remaining)
+                decision = await asyncio.wait_for(reply.wait(), remaining)
             except TimeoutError:
                 closed_text = 'Approval expired; no authorization was granted.'
                 raise RemoteFailure('approval_expired', 'No approval was received before expiry')
@@ -89,8 +90,7 @@ class ShellApprovals:
             raise RemoteFailure('approval_unavailable', 'Approval could not be completed; no authorization was granted') from exc
         finally:
             self.pending.pop(identifier, None)
-            if not future.done():
-                future.cancel()
+            reply.retire()
             # Closing the presentation must not replace a rejection/cancellation
             # with a delivery error or hold the tool indefinitely.
             try:
@@ -103,18 +103,18 @@ class ShellApprovals:
     def decide(self, action):
         pending = self.pending.get(action.target_id)
         route = action.route
-        if (pending is None or pending.future.done() or route is None or
+        if (pending is None or not pending.reply.pending or route is None or
             route.endpoint_id != pending.route.endpoint_id or route.control_scope_key != pending.route.control_scope_key or
             route.channel_kind != pending.route.channel_kind or
             action.trusted_actor != pending.actor):
             return {'message': 'Approval is unavailable or this actor/route is not its owner.'}
         if pending.expires_at is not None and datetime.now(timezone.utc).timestamp() >= pending.expires_at:
             failure = RemoteFailure('approval_expired', 'Approval expired')
-            pending.future.set_result(failure)
+            pending.reply.publish(failure)
             return {'message': str(failure)}
         if action.args.get('decision') not in {'accept', 'reject'}:
             failure = RemoteFailure('approval_unavailable', 'Invalid approval decision from the originating channel')
-            pending.future.set_result(failure)
+            pending.reply.publish(failure)
             return {'message': str(failure)}
-        pending.future.set_result(action.args['decision'])
+        pending.reply.publish(action.args['decision'])
         return {'message': 'Decision recorded for this operation only.'}

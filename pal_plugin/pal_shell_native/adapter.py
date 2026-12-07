@@ -12,6 +12,7 @@ import threading
 
 from pal_shell_contracts import RemoteFailure
 from .local_engine import LocalEngine
+from pal_shell_native.async_reply import Reply
 
 TERMINAL = frozenset({"exited", "cancelled", "timed_out", "failed"})
 READ_EFFECTS = frozenset({"none", "local_read", "external_read"})
@@ -35,7 +36,7 @@ class ShellRuntime:
         self.engine = engine or LocalEngine(capacity=completed_capacity)
         self.epoch = self.engine.epoch
         self._sequence = itertools.count(1)
-        self._pending: dict[int, tuple[asyncio.Future, str, str]] = {}
+        self._pending: dict[int, tuple[Reply, str, str]] = {}
         self._owners: dict[int, str] = {}
         self.completion_budgets = {}
         self._foreground: dict[asyncio.Task, str] = {}
@@ -49,10 +50,9 @@ class ShellRuntime:
         self.engine.connect(self._deliver, self._transport_failed)
 
     def _transport_failed(self, error):
-        for future, _, _ in self._pending.values():
-            if not future.done():
-                future.set_exception(RemoteFailure("local_engine_lost",
-                    f"Local engine disconnected: {error}", effect="unknown"))
+        for reply, _, _ in tuple(self._pending.values()):
+            reply.publish(RemoteFailure("local_engine_lost",
+                f"Local engine disconnected: {error}", effect="unknown"), True)
         if self._on_ready:
             self._on_ready()
 
@@ -66,11 +66,10 @@ class ShellRuntime:
             pending = self._pending.get(request)
             if pending is None:
                 return
-            future, operation, turn = pending
+            reply, operation, turn = pending
             if operation == "run" and session:
                 self._owners[session] = turn
-            if not future.done():
-                future.set_result(event)
+            reply.publish(event)
             return
         identity = (session, event.get("event_sequence", 0))
         if identity in self._seen or self._closed:
@@ -90,19 +89,19 @@ class ShellRuntime:
         if (self._closed or self._closing is not None) and not cleanup:
             raise ShellRejected("shell runtime is closed")
         request = next(self._sequence)
-        future = self.loop.create_future()
-        self._pending[request] = future, operation, turn
+        reply = Reply(getattr(self.engine, 'reply_module', None))
+        self._pending[request] = reply, operation, turn
         try:
             try:
                 self.engine.submit(operation, request, args, approval=approval)
             except (ValueError, RuntimeError, asyncio.QueueFull) as exc:
                 raise ShellRejected(str(exc)) from exc
             try:
-                result = await asyncio.shield(future)
+                result = await reply
             except asyncio.CancelledError:
                 # Cancel the subscription/foreground operation, not an acknowledged background session.
                 await self._request("cancel_request", request, cleanup=True)
-                result = await asyncio.shield(future)
+                result = await reply.join()
                 if operation == "acquire_write" and result["status"] == "write_acquired":
                     await self._request("release_write", result["session_id"], cleanup=True)
                 if operation == "run" and result["session_id"]:
@@ -332,6 +331,7 @@ class ShellRuntime:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._closed = True
+        self.engine._disconnect()
         await asyncio.to_thread(self.engine.close)
 
     async def reset(self) -> ShellRuntime:

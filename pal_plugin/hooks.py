@@ -39,6 +39,7 @@ def verify(context):
         return {"ok": False, "detail": "remote package is missing its bundled engine and Hub dependencies"}
     program = """
 from pathlib import Path
+import os
 import sys
 from pal_shell_contracts.package_layout import hub_dependency_root
 from pal_shell_native.local_engine import LocalEngine
@@ -50,10 +51,23 @@ try:
         sys.path.insert(0, str(dependency))
     import _pal_shell_rpc
     import _pal_shell_host
+    import _pal_shell_service
+    import _pal_shell_local
+    if (getattr(_pal_shell_service, 'SERVICE_VERSION', 0) != 2
+            or (dependency is not None and not Path(_pal_shell_service.__file__).resolve().is_relative_to(dependency))):
+        raise RuntimeError('matching bundled Portal service required')
+    if (getattr(_pal_shell_local, 'LOCAL_HOST_TRANSPORT_VERSION', 0) != 1
+            or getattr(_pal_shell_local, 'RETAINED_REPLY_VERSION', 0) != 1
+            or (dependency is not None and not Path(_pal_shell_local.__file__).resolve().is_relative_to(dependency))):
+        raise RuntimeError('matching bundled local transport required')
     if (getattr(_pal_shell_host, "REMOTE_GATE_VERSION", 0) != 1
             or getattr(_pal_shell_host, "ROUTE_REGISTRY_VERSION", 0) != 3
             or getattr(_pal_shell_host, "SLOT_REQUEST_VERSION", 0) != 1
             or getattr(_pal_shell_host, "SLOT_TRANSPORT_VERSION", 0) != 1
+            or getattr(_pal_shell_host, "HOST_FILE_RETENTION_VERSION", 0) != 1
+            or getattr(_pal_shell_host, "SNAPSHOT_STREAMER_VERSION", 0) != 1
+            or getattr(_pal_shell_host, "HUB_REGISTRY_VERSION", 0) != 1
+            or (os.name != "nt" and getattr(_pal_shell_host, "LOCAL_HOST_TRANSPORT_VERSION", 0) != 1)
             or (dependency is not None and not Path(_pal_shell_host.__file__).resolve().is_relative_to(dependency))):
         raise RuntimeError("wrong bundled native host owners")
     gate = _pal_shell_host.RemoteGate(1)
@@ -68,7 +82,8 @@ try:
         raise RuntimeError('wrong bundled observation ordering')
     from pal_shell_worker import PROTOCOL_VERSION
     from pal_shell_worker.files import FILE_PROTOCOL_VERSION
-    if (PROTOCOL_VERSION != 3 or FILE_PROTOCOL_VERSION != 1 or not callable(_pal_shell_rpc.channel_request)
+    if (PROTOCOL_VERSION != 4 or FILE_PROTOCOL_VERSION != 1 or not callable(_pal_shell_rpc.channel_request)
+            or getattr(_pal_shell_rpc, 'RETAINED_REPLY_VERSION', 0) != 1
             or getattr(_pal_shell_rpc, "CLIENT_REQUEST_VERSION", 0) != 1
             or (dependency is not None and not Path(_pal_shell_rpc.__file__).resolve().is_relative_to(dependency))):
         raise RuntimeError('wrong bundled Hub dependencies')
@@ -86,4 +101,4 @@ finally:
         return {"ok": False, "detail": f"Could not check bundled shell dependencies: {exc}"}
     if result.returncode:
         return {"ok": False, "detail": result.stderr[-1600:]}
-    return {"ok": True, "local_protocol": 1, "remote_protocol": 3}
+    return {"ok": True, "local_protocol": 1, "remote_protocol": 4}

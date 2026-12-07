@@ -272,9 +272,9 @@ class RemoteSlot:
             return result
         finally:
             await self.transport.release(capability, reuse=not connection.closed)
-            if connection.closed:
+            if connection.closed and not self.closed:
                 async with self.transport.guard():
-                    if self.transport.generation == generation:
+                    if self.transport.generation == generation and not self.closed:
                         await self._disconnect()
 
     async def describe(self, refresh=False, *, wait_ready_ms=0):

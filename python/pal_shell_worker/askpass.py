@@ -18,7 +18,7 @@ import tomllib
 def authorize(config):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from .protocol import canonical, digest, encode, decode
-    import _pal_shell_rpc as wire
+    from .grant import consume_grant
     raw = os.environ.get('PAL_SHELL_APPROVAL', '')
     if len(raw) > 65536:
         return False
@@ -43,11 +43,7 @@ def authorize(config):
                          *([str(identity[0]), identity[1]] if identity is not None else [])])
     if len(fields) != 2 or fields[0] != '0' or fields[1] != expected or os.getppid() != parent:
         return False
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(2)
-        connection.connect(config['worker_socket'])
-        frame = wire.pack(encode({'method': 'consume_privileged', 'params': {'approval': grant, 'signature': signature}}))
-        response = decode(wire.exchange(connection.fileno(), frame, 5000))
+    response = consume_grant(config['worker_socket'], grant, signature)
     return bool(response.get('ok') and response.get('result', {}).get('authorized'))
 
 

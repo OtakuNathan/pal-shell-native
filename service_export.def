@@ -1,0 +1,88 @@
+BEGIN_CLASS(pal_shell, PortalPeer)
+    DECL_CONSTRUCTOR(int, std::string)
+    BEGIN_MEMBER_CALLABLE_GROUP(status)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(backend_fd)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(drive)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(timeout)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(close_endpoint)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(cancel_request)
+        DECL_MEMBER_FUNCTION(bool, pal_shell::EndpointId)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(connected)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(authenticate)
+        DECL_MEMBER_FUNCTION(pal_shell::EndpointId, std::string, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(submit)
+        DECL_MEMBER_FUNCTION(pal_shell::EndpointId, pal_shell::EndpointBytes)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(lookup_owners)
+        DECL_MEMBER_FUNCTION(pal_shell::EndpointId, pal_shell::EndpointBytes, pal_shell::EndpointBytes)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(drain)
+        DECL_MEMBER_FUNCTION(pal_shell::EndpointCompletions)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS
+BEGIN_CLASS(pal_shell, PortalServer)
+    DECL_CONSTRUCTOR(std::string, std::string, std::string, std::string, std::string, std::string, unsigned, unsigned, unsigned)
+    BEGIN_MEMBER_CALLABLE_GROUP(status)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(backend_fd)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(drive)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(timeout)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(close_endpoint)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(ready)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(accept)
+        DECL_MEMBER_FUNCTION(bool, int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(set_draining)
+        DECL_MEMBER_FUNCTION(bool, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(set_stdin_supported)
+        DECL_MEMBER_FUNCTION(void, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(set_shell)
+        DECL_MEMBER_FUNCTION(void, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(counts)
+        DECL_MEMBER_FUNCTION(pal_shell::EndpointCounts)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(inspect_output)
+        DECL_MEMBER_FUNCTION(pal_shell::EndpointInspection, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(index)
+        DECL_MEMBER_FUNCTION(pal_shell::EndpointIndexReply, unsigned, std::string, pal_shell::EndpointId, std::string, std::string, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(helper_quota)
+        DECL_MEMBER_FUNCTION(pal_shell::EndpointIndexReply, unsigned, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(feedback)
+        DECL_MEMBER_FUNCTION(bool, pal_shell::EndpointId, pal_shell::BoundaryBytes)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(drain)
+        DECL_MEMBER_FUNCTION(pal_shell::BoundaryRequests)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS
+

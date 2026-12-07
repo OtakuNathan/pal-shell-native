@@ -27,4 +27,7 @@ def hub_dependency_root(package_root):
         raise RuntimeError("remote package has no Hub RPC build for this interpreter")
     if not (root / ("_pal_shell_host" + suffix)).is_file():
         raise RuntimeError("remote package has no native host owner build for this interpreter")
+    for name in ("_pal_shell_local", "_pal_shell_service"):
+        if not (root / (name + suffix)).is_file():
+            raise RuntimeError(f"remote package has no matching {name} build for this interpreter")
     return root

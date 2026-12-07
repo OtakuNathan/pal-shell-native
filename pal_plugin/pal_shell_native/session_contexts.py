@@ -98,8 +98,7 @@ class SessionContext(MutableMapping):
 class SessionContexts(MutableMapping):
     def __init__(self, ledger):
         self.native = ledger.native
-        from .host_owners import load_host
-        self.fields = frozenset(load_host().SESSION_POLICY_FIELDS)
+        self.fields = ledger.session_fields
         self.contexts = {}
 
     def __getitem__(self, sid):

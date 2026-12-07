@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 import hashlib
 import hmac
-import itertools
 import json
 import os
 from pathlib import Path
@@ -17,13 +16,12 @@ import time
 from uuid import uuid4
 
 import _pal_shell_runtime as native
-import _pal_shell_rpc as wire
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from . import PROTOCOL_VERSION
 from .metadata import probe, shell_info
 from .protocol import (RemoteError, TERMINAL, OUTPUT_BYTES, RETAINED_BYTES, CHUNK_BYTES,
-                       auth_message, canonical, decode, encode, digest, integer, text)
+                       canonical, digest, integer, text)
 
 
 @dataclass(frozen=True)
@@ -244,15 +242,15 @@ class Worker:
         self.config = config
         self.epoch = uuid4().hex
         self.loop = asyncio.get_running_loop()
-        self.runtime = native.Runtime(32)
-        if (native.API_VERSION != 2 or not hasattr(self.runtime, "watch")
+        self._helper_runtime = None
+        if (native.API_VERSION != 2 or not hasattr(native.Runtime, "watch")
                 or not hasattr(native, "OutputReservations") or not hasattr(native, "OperationIndex")
                 or getattr(native, "WORKER_JOURNAL_VERSION", 0) != 4
                 or getattr(native, 'OUTPUT_CHUNK_VERSION', 0) != 1
-                or getattr(native, 'PRIVILEGE_GATE_VERSION', 0) != 1):
-            self.runtime.close()
+                or getattr(native, 'PRIVILEGE_GATE_VERSION', 0) != 1
+                or getattr(native, 'COMMON_WORKER_VERSION', 0) != 1):
             raise RemoteError("native_incompatible", "Worker requires the matching native extension with privilege admission")
-        self.sequence = itertools.count(1)
+        self._close_task = None
         self.pending = {}
         self.operation_index = native.OperationIndex(config.operation_limit)
         self.operations: dict[str, Operation] = {}
@@ -260,17 +258,19 @@ class Worker:
         try:
             self.files = WorkerFiles(self)
         except BaseException:
-            self.runtime.close()
             raise
         self.outputs = WorkerOutputs()
         self.events = WorkerEvents()
         self.changed = asyncio.Event()
         self.tasks = set()
         self.connections = set()
-        self.draining = False
         self.closed = False
+        self._portal = None
         self.reservations = OutputReservations(config.output_limit, config.retained_limit)
         self.snapshot_key = secrets.token_bytes(32)
+        self._common = native.CommonWorker(
+            self.epoch, self.snapshot_key, config.output_limit, config.retained_limit, config.operation_limit,
+        )
         self.info = None
         self.management_probe = None
         self.privilege_stdin_probe = None
@@ -278,12 +278,38 @@ class Worker:
         self.rpc_executor = Executor()
         self.server = None
         self.socket_identity = None
-        native.connect(self.runtime, lambda event: self.loop.call_soon_threadsafe(self._deliver, dict(event)))
+
+    @property
+    def runtime(self):
+        # Protected helper execution is an independent authority. Ordinary
+        # commands never construct this compatibility ABI/second Engine.
+        if self._helper_runtime is None:
+            self._helper_runtime = native.Runtime(32)
+            native.connect(self._helper_runtime, lambda event: self.loop.call_soon_threadsafe(self._deliver, dict(event)))
+        return self._helper_runtime
+
+    @property
+    def draining(self):
+        return self._common.draining()
+
+    @draining.setter
+    def draining(self, value):
+        self._common.set_draining(bool(value))
+        if self._portal is not None:
+            self._portal.native.set_draining(bool(value))
 
     @property
     def native_outputs(self):
         # Compatibility view for existing inspection; no second identity map.
         return self.outputs
+
+    @property
+    def output_count(self):
+        return len(self.outputs) + (self._portal.native.counts()[1] if self._portal else 0)
+
+    @property
+    def reserved_output_bytes(self):
+        return self._portal.native.counts()[2] if self._portal else self.reservations.reserved_bytes()
 
     async def start(self):
         shell = await asyncio.to_thread(shell_info, self.config.shell)
@@ -297,6 +323,10 @@ class Worker:
         # Never unlink an endpoint that may still belong to a live worker.
         if path.exists() or path.is_symlink():
             raise RemoteError('endpoint_exists', 'Worker endpoint already exists; inspect its owner before removal')
+        from .portal_service import Server, OperationIndex, HelperReservations
+        self._portal = Server(self)
+        self.operation_index = OperationIndex(self._portal.native)
+        self.reservations = HelperReservations(self._portal.native)
         if os.name == 'nt':
             import json
             if self.config.tcp_port is None:
@@ -311,25 +341,38 @@ class Worker:
         return self
 
     async def close(self):
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._finish_close())
+        await asyncio.shield(self._close_task)
+
+    async def _finish_close(self):
         self.closed = True
+        self._common.begin_close()
+        if self._portal is not None:
+            self._portal.native.set_draining(True)
         self.changed.set()
         if self.server:
             self.server.close()
         await asyncio.gather(*(c.close() for c in list(self.connections)), return_exceptions=True)
         if self.server:
             await self.server.wait_closed()
-        await asyncio.to_thread(self.runtime.close)
+        if self._helper_runtime is not None:
+            await asyncio.to_thread(self._helper_runtime.close)
         await asyncio.sleep(0)
         for task in list(self.tasks):
             if not task.done():
                 task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
-        for future in self.pending.values():
-            if not future.done():
-                future.set_exception(RemoteError('worker_closed', 'Worker stopped', effect='unknown'))
+        for reply in tuple(self.pending.values()):
+            reply.publish(RemoteError('worker_closed', 'Worker stopped', effect='unknown'), True)
+        if self._portal is not None:
+            await self._portal.quiesce()
         try:
             await self.files.close()
         finally:
+            self._common.finish_close()
+            if self._portal is not None:
+                await self._portal.close()
             await self.rpc_executor.close()
             path = self.config.socket_path
             try:
@@ -351,100 +394,24 @@ class Worker:
         sock.setblocking(False)
         sock.bind(address)
         sock.listen(32)
-        self.server = Listener(self.rpc_executor, sock, lambda client: self._task(self._connection(client)))
-
-    async def _connection(self, sock):
-        from .transport import Channel
-        channel = Channel(self.rpc_executor, sock)
-        self.connections.add(channel)
-        nonce, deadline, authenticated = secrets.token_hex(32), time.monotonic() + 30, False
-        handlers = set()
-        last_id = 0
-
-        async def dispatch(identifier, frame, request):
-            try:
-                args = request.get('params', {})
-                if not isinstance(args, dict):
-                    raise RemoteError('invalid_request', 'params must be an object')
-                if args.get('runtime_epoch') != self.epoch:
-                    raise RemoteError('runtime_changed', 'Runtime identity changed', effect='unknown', operation_id=str(args.get('operation_id', '')))
-                result = await self.handle(request.get('method'), {k:v for k,v in args.items() if k != 'runtime_epoch'})
-                reply = {'ok': True, 'result': result}
-            except RemoteError as exc:
-                reply = {'ok': False, 'error': exc.payload()}
-            except (ValueError, TypeError, KeyError):
-                reply = {'ok': False, 'error': RemoteError('invalid_request', 'Malformed shell request').payload()}
-            except Exception:
-                reply = {'ok': False, 'error': RemoteError('execution_unknown',
-                    'Worker could not confirm the request outcome', effect='unknown').payload()}
-            if not channel.closed:
-                try:
-                    channel.send(identifier, wire.respond(frame, encode(reply)))
-                except (RemoteError, RuntimeError):
-                    await channel.close()
-
-        try:
-            while not self.closed:
-                if authenticated:
-                    identifier, frame = await channel.receive()
-                else:
-                    identifier, frame = await asyncio.wait_for(channel.receive(), max(0, deadline-time.monotonic()))
-                request = decode(wire.unpack(frame))
-                if not isinstance(request, dict) or not isinstance(request.get('params', {}), dict):
-                    raise RemoteError('invalid_request', 'Request and params must be objects')
-                if authenticated:
-                    if identifier <= last_id:
-                        raise RemoteError('invalid_request_id', 'Request IDs must be unique and increasing')
-                    last_id = identifier
-                    if len(handlers) >= 32:
-                        channel.send(identifier, wire.respond(frame, encode({'ok':False,'error':RemoteError('transport_capacity','Worker request limit reached').payload()})))
-                    else:
-                        task = asyncio.create_task(dispatch(identifier, frame, request))
-                        handlers.add(task)
-                        task.add_done_callback(handlers.discard)
-                    continue
-                if identifier:
-                    raise RemoteError('unauthorized', 'Authenticate before multiplexed requests')
-                try:
-                    method, args = request.get('method'), request.get('params', {})
-                    if method in ('consume_privileged', 'consume_management'):
-                        from .privilege import consume_authentication
-                        result = consume_authentication(self, args, management=method == 'consume_management')
-                    elif method == 'hello':
-                        result = {'nonce':nonce, 'worker_id':self.config.worker_id,
-                                  'runtime_epoch':self.epoch, 'protocol_version':PROTOCOL_VERSION}
-                    elif method == 'authenticate' and time.monotonic() <= deadline:
-                        if args.get('client_id') != self.config.client_id:
-                            raise RemoteError('unauthorized', 'Client identity is not enrolled')
-                        try:
-                            key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(self.config.client_public_key))
-                            key.verify(bytes.fromhex(args['signature']), auth_message(nonce,self.config.worker_id,self.epoch,self.config.client_id))
-                        except Exception as exc:
-                            raise RemoteError('unauthorized', 'Client signature rejected') from exc
-                        authenticated = True
-                        result = {'authenticated':True,'runtime_epoch':self.epoch}
-                    else:
-                        raise RemoteError('unauthorized', 'Authenticated client connection required')
-                    reply = {'ok':True,'result':result}
-                except RemoteError as exc:
-                    reply = {'ok':False,'error':exc.payload()}
-                channel.send(0, wire.respond(frame, encode(reply)))
-        except (OSError, TimeoutError, RemoteError, RuntimeError, ValueError):
-            pass
-        finally:
-            for task in handlers:
-                task.cancel()  # Execution tasks belong to Worker._task, not the connection.
-            await asyncio.gather(*handlers, return_exceptions=True)
-            await channel.close()
-            self.connections.discard(channel)
+        self.server = Listener(self.rpc_executor, sock, self._portal.accept)
 
     async def _native(self, method, *args):
-        request = next(self.sequence)
-        future = self.loop.create_future()
-        self.pending[request] = future
+        request = self._common.next_request_id()
+        if not request:
+            raise RemoteError('execution_unknown', 'Worker request identities exhausted', effect='unknown')
+        from .async_reply import Reply
+        reply = Reply()
+        self.pending[request] = reply
         try:
             getattr(self.runtime, method)(request, *args)
-            event = await asyncio.shield(future)
+            try:
+                event = await reply
+            except asyncio.CancelledError:
+                # The execution owner must produce its terminal receipt before
+                # this callback association can be retired.
+                await reply.join()
+                raise
             if event['status'] == 'rejected':
                 raise RemoteError(event['error'].partition(':')[0], event['error'])
             return event
@@ -454,9 +421,9 @@ class Worker:
     def _deliver(self, event):
         request = event['request_id']
         if request:
-            future = self.pending.get(request)
-            if future is not None and not future.done():
-                future.set_result(event)
+            reply = self.pending.get(request)
+            if reply is not None:
+                reply.publish(event)
         elif event['output_id']:
             result = self._snapshot(event)
             self.events.publish(event['output_id'], result, event.get('watching', True))
@@ -475,10 +442,14 @@ class Worker:
             owner = self.operations.get(self.outputs.execution(output))
             if owner and self.outputs.terminal(output):
                 owner.auth_available = False
-            lengths = [token, event['stdout_total'], event['stderr_total'], self.epoch]
-            raw = canonical(lengths)
-            signature = hmac.new(self.snapshot_key, raw, hashlib.sha256).digest()
-            result.update(output_id=token, snapshot=base64.urlsafe_b64encode(signature + raw).decode(),
+            common = getattr(self, '_common', None)
+            if common is None:
+                common = native.CommonWorker(self.epoch, self.snapshot_key, OUTPUT_BYTES, RETAINED_BYTES, 4096)
+                self._common = common
+            snapshot = common.sign_snapshot(token, event['stdout_total'], event['stderr_total'])
+            if not snapshot:
+                raise RemoteError('output_metadata_unavailable', 'Output snapshot proof could not be signed', effect='unknown')
+            result.update(output_id=token, snapshot=snapshot,
                           output_complete=not event.get('truncated', False))
         result['runtime_epoch'] = self.epoch
         result['shell'] = self.info['shell'] if self.info else {'executable': self.config.shell}
@@ -558,6 +529,8 @@ class Worker:
             self._finish(op, error=exc)
         except Exception:
             self._finish(op, error=RemoteError('execution_unknown', 'Worker could not confirm operation outcome', effect='unknown', operation_id=op.operation_id))
+        finally:
+            self._common.settle_active_op()
 
     async def handle(self, method, args):
         if method.startswith('file_'):
@@ -626,44 +599,53 @@ class Worker:
                     raise RemoteError('invalid_request', 'tty must be boolean')
                 from .input import stdin_bytes
                 try:
-                    stdin_bytes(params.get('stdin'))
+                    stdin = params.get('stdin')
+                    raw_stdin = stdin_bytes(stdin)
                 except ValueError as exc:
                     raise RemoteError('invalid_stdin', str(exc)) from exc
-                if params.get('stdin') is None:
+                if stdin is None:
                     params.pop('stdin', None)
-                else:
-                    if params.get('tty'):
-                        raise RemoteError('stdin_pty_conflict', 'stdin requires tty=false')
-                    if getattr(native, 'STDIN_VERSION', 0) != 1:
-                        raise RemoteError('stdin_unsupported', 'Update the worker native extension to support stdin')
-                if os.name == 'nt' and params.get('tty'):
-                    raise RemoteError('pty_unsupported', 'Windows prototype does not provide interactive ConPTY')
-                params['wait_ms'] = integer(params.get('wait_ms', 1000 if params.get('tty') else 300000), 'wait_ms', 0, 300000)
-                integer(params.get('timeout_ms') or 0, 'timeout_ms')
+                has_wait = 'wait_ms' in params
+                wait_val = integer(params.get('wait_ms', 1000 if params.get('tty') else 300000), 'wait_ms', 0, 300000)
+                has_timeout = params.get('timeout_ms') is not None
+                timeout_val = integer(params.get('timeout_ms') or 0, 'timeout_ms')
+                ok, err_code, err_msg = self._common.check_submit((
+                    params['cmd'], params.get('cwd', ''), bool(params.get('tty', False)),
+                    stdin is not None, len(raw_stdin) if raw_stdin is not None else 0,
+                    has_wait, wait_val, has_timeout, timeout_val,
+                    getattr(native, 'STDIN_VERSION', 0) == 1, os.name == 'nt',
+                ))
+                if not ok:
+                    raise RemoteError(err_code, err_msg)
+                params['wait_ms'] = wait_val
             else:
                 sid = integer(params.get('session_id'), 'session_id', 1, 2**63-1)
-                if sid not in self.outputs:
-                    raise RemoteError('invalid_session', 'Session is unknown or released')
                 action = params.get('action', 'read')
                 allowed = {'read': {'wait_ms'}, 'write': {'text'}, 'resize': {'rows', 'columns'}, 'terminate': set(),
                            'watch': {'wait_ms', 'extend_by_ms'}, 'extend': {'extend_by_ms'}, 'unwatch': set()}
-                if action not in allowed or set(params) - {'session_id', 'action'} - allowed[action]:
+                if not isinstance(action, str) or action not in allowed or set(params) - {'session_id', 'action'} - allowed[action]:
+                    if sid not in self.outputs:
+                        raise RemoteError('invalid_session', 'Session is unknown or released')
                     raise RemoteError('invalid_request', 'Unsupported session action or arguments')
                 params['action'] = action
-                if action in {'watch', 'extend'}:
-                    delta = integer(params.get('extend_by_ms', 0), 'extend_by_ms', 1 if action == 'extend' else 0)
-                    if action == 'watch':
-                        integer(params.get('wait_ms'), 'wait_ms', 1, 300000)
-                    owner = self.operations.get(self.outputs.execution(sid))
-                    if delta and owner and owner.method == 'privileged':
-                        raise RemoteError('deadline_not_extendable', 'Signed management budgets cannot be extended')
-                if action == 'read':
-                    integer(params.get('wait_ms', 0), 'wait_ms', 0, 300000)
+                has_wait = 'wait_ms' in params
+                wait_val = integer(params.get('wait_ms', 0), 'wait_ms', 0, 300000) if has_wait else 0
+                has_extend = 'extend_by_ms' in params
+                extend_val = integer(params.get('extend_by_ms', 0), 'extend_by_ms', 0) if has_extend else 0
+                has_rows = 'rows' in params
+                rows_val = integer(params.get('rows', 0), 'rows', 0, 65535) if has_rows else 0
+                has_cols = 'columns' in params
+                cols_val = integer(params.get('columns', 0), 'columns', 0, 65535) if has_cols else 0
                 if action == 'write':
                     text(params.get('text'), 'text', empty=True)
-                if action == 'resize':
-                    integer(params.get('rows'), 'rows', 1, 65535)
-                    integer(params.get('columns'), 'columns', 1, 65535)
+                owner = self.operations.get(self.outputs.execution(sid)) if sid in self.outputs else None
+                ok, err_code, err_msg = self._common.check_session((
+                    sid, action, has_wait, wait_val, has_extend, extend_val,
+                    has_rows, rows_val, has_cols, cols_val,
+                    bool(owner and owner.method == 'privileged'), sid in self.outputs,
+                ))
+                if not ok:
+                    raise RemoteError(err_code, err_msg)
             op, fresh = self._record(args.get('operation_id'), method, params)
             if fresh:
                 if self.draining:
@@ -673,7 +655,12 @@ class Worker:
                 else:
                     if method == 'submit':
                         self.reservations.add(op.operation_id)
-                    self._task(self._execute(op))
+                    if not self._common.admit_active_op():
+                        if method == 'submit':
+                            self.reservations.discard(op.operation_id)
+                        self._finish(op, error=RemoteError('worker_draining', 'Worker is not accepting new operations'))
+                    else:
+                        self._task(self._execute(op))
             return op.snapshot()
         if method == 'events':
             after = integer(args.get('after', 0), 'after', 0, 2**63-1)
@@ -686,16 +673,13 @@ class Worker:
                     pass
             return {'events': self.events.page(after), 'runtime_epoch': self.epoch}
         if method == 'output':
-            try:
-                raw = base64.urlsafe_b64decode(args['snapshot'].encode())
-                if not hmac.compare_digest(raw[:32], hmac.new(self.snapshot_key, raw[32:], hashlib.sha256).digest()):
-                    raise ValueError()
-                import json
-                token, out, err, epoch = json.loads(raw[32:])
-                if epoch != self.epoch:
-                    raise ValueError()
-            except (KeyError, ValueError, TypeError):
+            snapshot_arg = args.get('snapshot')
+            if not isinstance(snapshot_arg, str) or not snapshot_arg:
                 raise RemoteError('invalid_output', 'Invalid output snapshot')
+            proof = self._common.verify_snapshot(snapshot_arg)
+            if proof is None:
+                raise RemoteError('invalid_output', 'Invalid output snapshot')
+            token, out, err = proof
             item = self.outputs.get(token)
             if not item:
                 raise RemoteError('output_released', 'Output was already released')

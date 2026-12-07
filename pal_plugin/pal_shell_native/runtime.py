@@ -35,6 +35,7 @@ class NativeShellOwner:
 
     def __init__(self, *, resident=True):
         from .lifecycle_owner import LifecycleOwner
+        self.resident = bool(resident)
         self.lifecycle = LifecycleOwner()
         self._shell = None
         self.local_engine = None
@@ -366,6 +367,7 @@ class NativeShellOwner:
     def close_idle(self):
         self.check_idle()
         self.files.detach_histories()
+        self.files.close_idle()
         if not self.files.handed_off:
             self.files.retire_scope()
         if self._shell:
@@ -398,6 +400,7 @@ class NativeShellOwner:
         if self._shell is not None:
             await self._shell.close()
         elif self.local_engine is not None:
+            self.local_engine._disconnect()
             await asyncio.to_thread(self.local_engine.close)
         self.local_engine = None
         self._shell = None
@@ -469,7 +472,7 @@ class NativeShellOwner:
     async def reset(self):
         if self._shell is not None and self._shell.remote_work:
             raise ShellRejected("remote_busy: reconcile and release remote operations before reset")
-        resident = self.observations.ledger is not None
+        resident = self.resident
         await self.close()
         self._create_observations(resident=resident)
         if self.events is not None:

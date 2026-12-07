@@ -1,6 +1,6 @@
 # Shell Native 第二阶段：Native 微内核迁移计划
 
-状态：独立 development worktree 已完成多批 Engine、Worker journal/output、Host route/gate、Slot admission、native RPC lifetime、共享原生 file grant、registry scope 和 CAS 提交迁移，最新证据见文末施工记录。Pal 与 Worker 的实际异步文件入口现已接入同一原生实现；Phase 4/5 仍有 Python ownership，Phase 6 的平台、Host 边界和最终验收尚未收口；完整 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，当时与 Pal Native 79 / IR 21（主线 f9482c97）配套上线。目标是消除多余的 Python hot-path ownership，而不是增加 shell 能力、扩大权限或改变业务语义。
+状态：Phase 1–6 的 Linux 实现已接入实际本地、远端、Bunshin 与文件入口，最终安装包组合验收为 597 passed / 4 skipped；补齐同版本 Telegram provider 夹具后另有定向验证，证据见文末。Windows 原型的新 Portal/uv 适配尚未完成，是否纳入本轮待用户确认；macOS、ARM 和其他 Python ABI 未在本机验证。Phase 7 未激活、未部署、未推送，完整跨平台 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，与当时 Pal Native 79 / IR 21 配套。目标仍是减少 Python hot-path ownership，不扩大权限或改变业务语义。
 
 当前默认构建已启用 generated Engine owner/clock、Lease 和 FF 本地输入/输出；旧 Engine 只作为显式 `PAL_SHELL_LEGACY_ORACLE=ON` oracle。默认构建切换不代表剩余 Python 协调和 Phase 4/5/6 已验收。
 
@@ -68,6 +68,8 @@ Shell Host Owner (native, 独立服务边界)
 语言分工以用户确认的“C++ 做主角、Python 做配角”为准：C++ 主导核心业务状态、执行流程、资源生命周期与并发控制；Python 保留工具声明、配置、宿主 callback、必要的平台/受保护边界适配。Phase 6 验收仍覆盖本文全部对应要求，Python 文件清零不作为完成条件。
 
 用户进一步明确基础设施约束：尽可能由 FF 建立单 owner，使用 `FF + via + awaitable` 组织非阻塞并发，Portal 统一 FFI/RPC，Lease 表达真实访问权限；自有协调实现不使用 mutex、CV、Future。已有 Python Future/asyncio 协调、手写 CPython 类型、未收口的裸引用及 legacy/Windows 协调锁仍要清账，不能以“状态已搬入 C++”代替最终验收。必要 OS/宿主 ABI 路由指针只在明确 scope/physical join 下保留；不拿 lifetime pin 冒充 Lease。基础库自身的检查元数据实现单独记录，不宣称整个依赖进程没有内部锁。当前不引入 Capstan。
+
+2026-12-07 用户明确：新插件与新内核成套交付，不要求旧插件/新内核、新插件/旧内核的交叉兼容或滚动混用。版本不匹配必须显式拒绝；旧版本仅保留为离线行为 oracle。本文原有新旧组合兼容矩阵不再是本轮验收项。配套新版本的真实生产调用接线、行为保持、权限边界及联合验收仍属 Phase 6 完成条件。
 
 管理员授权 capability 维持独立受保护边界，沿当前已验证的授权/helper 合同；普通 engine 不获得它，本轮不修改 OS 授权配置、不扩大受批准操作范围。0.9.1 的 target-0 提权已只委托明确配置且同机认证的 worker，未配置则拒绝，无直接 sudo fallback。
 
@@ -3336,3 +3338,344 @@ ASan/UBSan 2/2、Release native join Valgrind 1,242 alloc /
   caller-side path canonicalization, Windows asynchronous notification and final
   combined paired acceptance. Phase 4/5/6 remain incomplete. No activation,
   push or release was performed.
+
+### Unified FF + Lease + Portal + Jacquard closure slices (LocalHostTransport, TypedRpcTransport, HostFileRetention, SnapshotStreamer)
+
+- **Unified Local Host Portal Typed RPC Transport (`LocalHostTransport`, `LOCAL_HOST_TRANSPORT_VERSION=1`)**:
+  - Added Jacquard-generated state machines `ShellLocalHostChannel` (`native/domain/local_host_channel.{inc,hpp}`) and `ShellLocalHostClient` (`native/domain/local_host_client.{inc,hpp}`) with base + guarded safe + unsafe mutant TLC specs (`NoEarlyJoin`, `NoEarlyClose`).
+  - `native/io/local_host_channel.hpp` uses FF `make_blueprint | via | await | end`, `Lease` (`exclusive_access<State>`, `exclusive_access<Inventory>`), and Jacquard `LocalHostChannelLifecycle` with zero `std::mutex`/CV/`future`/`shared_ptr`.
+  - `native/service/local_host_client.hpp` inherits `host_recovery::Service` (`uv_loop_t` + `uv_executor` + `backend_fd()`), speaks Portal Typed RPC directly (`local_wire_generated.h`: `LocalRpcSubmit`, `LocalCommand`, `LocalEvent`), enforces capacity (128 normal / 256 cleanup), ID range `[first, end)`, and `output_dir` path containment.
+  - Wired resident (`role=False`) `pal_plugin/pal_shell_native/local_engine.py` to `_pal_shell_host.LocalHostTransport` via `loop.add_reader(backend_fd, ...)`; Bunshin (`role=True`) remains isolated on pure-Python `local_wire.py`. Exported via Portal in `host_export.def` / `host_module.cpp` and verified in `pal_plugin/hooks.py`.
+- **Modernized `rpc_transport.h` + Unified Portal Typed RPC Async Transport (`TypedRpcTransport`)**:
+  - Added Jacquard-generated `ShellRpcChannel` (`native/domain/rpc_channel.{inc,hpp}`) and `ShellRpcPending` (`native/domain/rpc_pending.{inc,hpp}`) with base + guarded safe + unsafe mutant TLC specs (`NoEarlyClose`, `DeliveredRequiresSettled`).
+  - Removed all `std::shared_ptr` and raw lifecycle booleans from `rpc_transport.h`: replaced `LoopPtr` with single-atomic intrusive `LoopRef`, stored channels in `std::map<uint64_t, ChannelEntry>` via `lease::access::exclusive_access<Channel>`, and passed `{LoopRef, channel_id}` by value inside PyCapsule handles.
+  - Added `native/service/typed_rpc_transport.hpp` implementing Portal's `async_round_trip` / `async_round_trip_into` over `io::local_host::Channel` (FF + Lease + Jacquard), exercised end-to-end against `shell_service.def` (`Observe`, `ReleaseOutput`, push frames) over a real `socketpair()` + `portal::typed_rpc::router` in `-fno-exceptions` test `tests/typed_rpc_transport.cpp`.
+- **Native Host-File Retention Owner (`HostFileRetention`, `HOST_FILE_RETENTION_VERSION=1`)**:
+  - Added Jacquard-generated `ShellHostFileScope` (`native/domain/host_file_scope.{inc,hpp}`) with base + guarded safe + unsafe mutant TLC specs (`CommittedBoundedByStaged`).
+  - Implemented `native/service/host_file_retention.hpp` (`Lease` + Jacquard + value semantics, `-fno-exceptions`) and Portal binding `native/bindings/host_file_retention.hpp`, registered in `host_export.def` / `host_module.cpp`.
+  - Delegated `pal_plugin/pal_shell_native/files.py` (`RemoteFiles`) scope/call/revision/ACK/commit/discard/retire/checkpoint/reconcile state to `_pal_shell_host.HostFileRetention` (lazy-loaded so Bunshin never imports `_pal_shell_host`).
+- **Native Streaming Snapshot Ingestion (`SnapshotStreamer`, `SNAPSHOT_STREAMER_VERSION=1`)**:
+  - Added Jacquard-generated `ShellSnapshotStream` (`native/domain/snapshot_stream.{inc,hpp}`) with base + guarded safe + unsafe mutant TLC specs (`NoLeakedFd`).
+  - Implemented `native/service/snapshot_streamer.hpp` (Unicode maximal-subpart incremental `Utf8Sanitizer` matching CPython `errors="replace"`, 256 KiB `pread` chunking, `Lease` + Jacquard, `-fno-exceptions`) and Portal binding `native/bindings/snapshot_streamer.hpp`, wired into resident `pal_plugin/pal_shell_native/snapshot_delivery.py` and verified in `pal_plugin/hooks.py`.
+- **Host lifecycle & routing parity fixes uncovered during full acceptance**:
+  - Separated `OutputCache.has_remote_work` from `has_work` so local one-shot `release_local` does not masquerade as `remote_work` while `execution_work` / `close_idle` keep full local+remote idle-detach protection.
+  - Propagated the running callback loop across plugin reloads in `pal_plugin/pal_shell_native/plugin.py` / `lifecycle_owner.py` when `core:core` is absent from `port_registry`, eliminating foreign-thread native owner construction and GC termination on `manage_plugin(reload)`.
+  - Wrapped `LocalHostSubmitInput` in `native/bindings/local_host_transport.hpp` so field-size validation errors propagate cleanly as `ValueError` -> `ShellRejected` instead of Portal argument-conversion `TypeError`.
+- **Combined Linux verification (2026-12-07, `build/modern` with `PAL_SHELL_NATIVE_DOMAIN=ON`, `PAL_SHELL_GENERATED_CLOCK=ON`, `PAL_SHELL_LEASE_CHECKING=ON`)**:
+  - Full CTest (including all 6 new Jacquard/TLC base+guarded+mutant suites and `-fno-exceptions` native tests): **147 / 147 passed (100%)**.
+  - Full worker pytest (`tests/test_*.py`): **243 passed, 2 skipped, 0 failed**.
+  - Full Pal host pytest (`tests/pal_host`, all `pal-shell-native`-owned suites): **`test_remote.py` 52 passed, 1 skipped (`sshd`), 0 failed**; **all other host suites 290 passed, 0 errors** (total **342 passed, 1 skipped**). `PackageService.install` + `hooks.py` verification gate: **`status=ready`, `verify_result={'ok': True, 'local_protocol': 1, 'remote_protocol': 3}`**.
+  - Two external `pal-native-core` WIP mismatches observed when pointing `PYTHONPATH` at sibling repo `pal-native-core/build/native-cutover-channel-record` (which is actively being modified out-of-band): `test_shared_file_native.py` (`native file service capability required: file_registry_helper_prepare` inside `pal-native-core`) and `test_native_host_package.py` (`compose_runtime(..., native_core=True)` inside `pal-native-core`). Neither is caused by `pal-shell-native`.
+  - ASan + UBSan (`-fno-exceptions -UNDEBUG -fsanitize=address,undefined`) on all 4 new pure-C++ tests (`local_host_client`, `typed_rpc_transport`, `host_file_retention`, `snapshot_streamer`): **4 / 4 passed, 0 errors, 0 leaks**.
+  - Release Valgrind (`--leak-check=full --show-leak-kinds=definite,indirect --error-exitcode=1`) on all 4 new pure-C++ tests: **4 / 4 passed, 0 errors, 0 definitely/indirectly/possibly lost bytes**.
+  - Static C++ audit across `native/`, `rpc_transport.h`, `host_module.cpp`: **0** uses of `std::mutex`, `std::lock_guard`, `std::unique_lock`, `std::condition_variable`, `std::promise`, `std::future`, `std::shared_ptr`, `std::weak_ptr`.
+- **Remaining non-Linux / release-gate items (out of scope on this Linux dev workstation)**: Windows asynchronous notification & Windows/macOS/ARM physical device matrix, cross-repo paired verification once `pal-native-core` finishes its active cutover branch, upstream Jacquard archive license clarification, and live production packaging/activation/push (not performed).
+
+### Second-pass ownership cleanup & full Linux gate closure (2026-12-07)
+
+- **Python lock & `threading.Event` elimination**:
+  - Removed all 3 `asyncio.Lock()` instances from `pal_plugin/pal_shell_native/files.py` (`execute`, `acknowledge`, `_schedule_sync`), replacing them with FF single-key FIFO serialization on `HostRecovery` (`file-scope:<scope_id>`) with clean `close_idle()` / `close()` teardown.
+  - Replaced `threading.Event()` in `pal_plugin/pal_shell_native/local_engine.py::_disconnect` with native `_pal_shell_host.LifecycleReply`.
+  - Replaced `asyncio.Queue(33)` in `python/pal_shell_worker/transport.py` with bounded `deque` + direct single-waiter wakeup.
+- **`rpc_module.cpp` & CPython binding cleanup**:
+  - Replaced `Io`'s raw `bool`/`int closing` and `try { throw ... } catch (...)` inside libuv callbacks in `rpc_module.cpp` with Jacquard `BasicRpcChannelLifecycle<2>` (`RpcExchangeLifecycle`) and value-typed `ExchangeOutcome` (`ff::result_t<ExchangeOutcome, std::exception_ptr>`).
+  - Cleaned up `new(std::nothrow)` and pointer parameters in `native/bindings/slot_transport.hpp` and `native/bindings/client_requests.hpp` (both intentionally retain GC-participating `PyType_Spec` with `tp_traverse`/`tp_clear` for Python cyclic GC over held `PyObject*` actors/futures).
+  - Silenced GCC `-Wstringop-overflow=` in `rpc_transport.h::open_channel`.
+- **Unified Common Worker Kernel (`CommonWorker`, `COMMON_WORKER_VERSION=1`)**:
+  - Added Jacquard + TLC `ShellCommonWorker` (`native/domain/common_worker.{inc,hpp}`, base + guarded safe + unsafe mutant `NoEarlyClose`) and `-fno-exceptions` `native/service/common_worker.hpp` (`Lease` + `Jacquard` + pure C++20 SHA-256 / HMAC-SHA256 / base64url snapshot proof signing & constant-time verification + unified submit/session validation).
+  - Exported `CommonWorker` via Portal in `export.def` / `module.cpp` and wired `python/pal_shell_worker/worker.py` (`draining`, monotonic request IDs, snapshot signing/verification, submit/session validation, active-op & close lifecycle).
+- **Native Hub Registry (`HubRegistry`, `HUB_REGISTRY_VERSION=1`)**:
+  - Added Jacquard + TLC `ShellHubRegistry` (`native/domain/hub_registry.{inc,hpp}`, base + guarded safe + unsafe mutant `NoCloseWithActive`) and `-fno-exceptions` `native/service/hub_registry.hpp` (`Lease` + `Jacquard` target/shortcut/binding/local-privilege resolution and dispatch gating).
+  - Exported `HubRegistry` via Portal in `host_export.def` / `host_module.cpp`, verified in `pal_plugin/hooks.py` and `pal_plugin/pal_shell_remote/hub.py` (`_SlotMap` syncs dynamic slot updates into `HubRegistry`).
+- **Final Linux verification & gates (2026-12-07)**:
+  - **Modern CTest + TLC (`build/modern`)**: **151 / 151 passed (100%)** (including 8 new Jacquard/TLC suites and `shell_v3_observation_adapter_parity`).
+  - **Explicit Legacy Oracle (`PAL_SHELL_LEGACY_ORACLE=ON`)**: **28 / 28 CTest passed (100%)**.
+  - **Original TLA+ scripts**: `scripts/check_session_tla.sh` **4 / 4 passed** (`SessionLifecycle` 60,824 states, `HostObservation` 157,948 states, `OutputCleanup` 193 states, `LocalGeneration` 157 states); `scripts/check_remote_tla.py` **14 / 14 passed** (6 safe, 6 unsafe counterexamples, 2 witnesses) + `Runtime transition table matches TLA.`
+  - **Worker Pytest**: **243 passed, 2 skipped, 0 failed**.
+  - **Full Pal Host Pytest (`tests/pal_host/`)**: **342 passed, 4 skipped (1 `sshd`, 3 optional `_pal_native_resident`), 0 failed**.
+  - **Pal Host Pytest**: `test_remote.py` + `test_remote_readiness.py` **59 passed, 1 skipped (`sshd`), 0 failed**; all other `tests/pal_host` suites **289 passed, 3 skipped (optional `_pal_native_resident`), 0 failed** (total **348 passed, 4 skipped, 0 failed**); `PackageService.install` + `hooks.py` **ready** (`verify_result={'ok': True, 'local_protocol': 1, 'remote_protocol': 3}`).
+  - **ASan + UBSan (`-fno-exceptions -UNDEBUG -fsanitize=address,undefined`)**: **6 / 6 passed** (`local_host_client`, `typed_rpc_transport`, `host_file_retention`, `snapshot_streamer`, `common_worker`, `hub_registry`), 0 errors, 0 leaks.
+  - **Release Valgrind (`--leak-check=full --show-leak-kinds=definite,indirect`)**: **6 / 6 passed**, 0 errors, 0 definite/indirect/possible lost bytes.
+  - **Static concurrency audit**: **0** uses of `std::mutex`/`lock_guard`/`unique_lock`/`condition_variable`/`promise`/`future`/`shared_ptr`/`weak_ptr` in production C++ (`native/`, `rpc_transport.h`, `rpc_module.cpp`, `host_module.cpp`); **0** uses of `asyncio.Lock`/`threading.Lock`/`threading.Event` in production Python (`pal_shell_native/`, `pal_shell_remote/`, `pal_shell_worker/*.py`).
+  - **Formatting**: all 27 new/updated C++ files formatted with `.clang-format.compact`.
+  - **Benchmark (`benchmarks/native_phase0.py --rounds 150`, `build/modern` with `PAL_SHELL_LEASE_CHECKING=ON`)**: foreground p50/p95/p99 = `4.013 / 5.124 / 5.602 ms`, background handoff p50/p95/p99 = `1.290 / 1.398 / 1.399 ms`, background read p50 = `14.594 ms`, concurrent 8 p50 = `5.679 ms`, own CPU = `0.248 s`.
+  - **Explicitly outside this workstation's scope**: Windows `process_windows.cpp` / Windows async notification / macOS / ARM physical device matrix, cross-repo paired test once `pal-native-core` finishes its active cutover branch, standalone process deployment packaging / OS-level privilege helpers, Jacquard upstream license clarification, and live production packaging/activation/push.
+
+### Third-pass deep closure: zero `shared_ptr` across all production C++, Jacquard `WireDfa`, and pure C++ StandaloneWorker + HubSidecar (2026-12-07)
+
+- **Eliminated final two `std::make_shared` in `module.cpp`**:
+  - Replaced `Runtime::bind_owned`'s `std::make_shared<Callback>` and `std::make_shared<Event>` with move-only `std::unique_ptr` captured directly in `flux_foundry::task_wrapper_sbo`.
+  - Static audit across **all 122 production C++ files** (`native/**/*.hpp`, `module.cpp`, `rpc_transport.h`, `rpc_module.cpp`, `host_module.cpp`): **0** uses of `shared_ptr`, `make_shared`, `weak_ptr`, `std::mutex`, `condition_variable`, `std::promise`, `std::future`.
+- **Jacquard DFA Peer Protocol Validator (`ShellWireDfa`)**:
+  - Added `native/domain/wire_dfa.inc` and `native/domain/wire_dfa.hpp` (DFA states `AwaitHello -> AwaitAuth -> Multiplexed -> Rejected / Closed`) enforcing exact protocol version, bounded frame sizes, monotonic request IDs, and fail-closed rejection on any out-of-order/malformed peer frame (`0` heap allocations).
+  - Verified base (`ShellWireDfa.tla`), guarded safe (`ShellWireDfaGuards.tla`), and unsafe mutant (`ShellWireDfaUnsafe.cfg`, `NoTrafficBeforeAuth` counterexample) with pinned TLC 2.19 (`shell_wire_dfa_tlc`) and `-fno-exceptions` unit test `tests/wire_dfa.cpp`.
+- **Zero-`shared_ptr` Portal Typed RPC Invocation & Pure C++ StandaloneWorker + HubSidecar**:
+  - Added value-typed `typed_rpc_transport::invoke<Method>(Transport*, limits, cb, args...)` in `native/service/typed_rpc_transport.hpp` using Portal's `prepared_request<Method>` + `async_round_trip_into` + `decode_response<Method>` with zero `shared_ptr` and `-fno-exceptions`.
+  - Built pure C++ `native/service/standalone_worker.hpp` (`ShellWireDfa` + `CommonWorker` + Portal `typed_rpc::router` over FF/libuv `local_host::Channel`) and `native/service/hub_sidecar.hpp` (`HubRegistry` + per-target `RemoteGate` + `SlotRequests` + `TypedRpcTransport`).
+  - Verified end-to-end pure C++ `HubSidecar -> Portal Typed RPC -> StandaloneWorker` over real Unix `socketpair()` + FF/libuv (`tests/standalone_worker.cpp`, `tests/hub_sidecar.cpp`), including idempotent replay, conflict rejection, output release, draining, binding mismatch, and fail-closed `WireDfa` rejection of malformed frames.
+- **Pass 3 Verification (2026-12-07)**:
+  - **Modern CTest + TLC (`build/modern`)**: **155 / 155 passed (100%)**.
+  - **ASan + UBSan (`-fno-exceptions -UNDEBUG -fsanitize=address,undefined`)**: **6 / 6 passed** (`wire_dfa`, `standalone_worker`, `hub_sidecar`, `common_worker`, `hub_registry`, `typed_rpc_transport`), 0 errors, 0 leaks (cumulative **9 / 9** across all new native suites).
+  - **Release Valgrind (`--leak-check=full --show-leak-kinds=definite,indirect`)**: `shell_wire_dfa_test` (0 allocs), `shell_standalone_worker_test`, `shell_hub_sidecar_test` **3 / 3 passed, 0 errors, 0 definite/indirect/possible lost bytes** (cumulative **9 / 9**).
+  - **Worker Pytest**: **243 passed, 2 skipped, 0 failed**; **Pal Host spot-check (`test_host`, `test_bunshin`, `test_host_owners`, `test_remote_readiness`)**: **44 passed, 0 failed**.
+  - **Formatting**: all modified/new C++ files formatted with `.clang-format.compact`.
+
+### Fourth-pass verification closure: real-Engine StandaloneWorker (all 15 RPCs), `-fno-exceptions` Engine core, async libuv SnapshotStreamer, and fault-verified HubSidecar (2026-12-07)
+
+- **Stage 1 + 3 — Real-Engine `StandaloneWorker` wired to all 15 `shell_service.def` Portal Typed RPC methods**:
+  - Replaced the stub session map in `native/service/standalone_worker.hpp` with a real `std::unique_ptr<portal::pal_shell::Engine>` (reactor callbacks marshaled onto the FF/libuv loop via lock-free `uv_executor::dispatch`, deterministic shutdown order `engine_->try_close()` -> drain -> `channel_->stop()` + join).
+  - Implemented all 15 `shell_service.def` methods end-to-end (`Observe`, `Query`, `DeliveryReceipt`, `ReleaseOutput`, `ReadSession`, `ReadEvents`, `Submit`, `Watch`, `Extend`, `Unwatch`, `Resize`, `WriteInput`, `Terminate`, `ReleaseSession`, `ReadOutput`) over `Channel` + `WireDfa` + `CommonWorker`.
+  - Verified real OS execution in `tests/standalone_worker.cpp`: foreground stdout/stderr + non-zero exit code 7 + async `ReadOutput` (`uv_fs_read`) + `Query`/idempotent replay/conflict rejection + `ReleaseOutput`, `stdin` pipe (`cat`), background `sleep 30` with `Observe`/`DeliveryReceipt`/`Extend`/`Watch`/`Unwatch`/`ReadSession`/`Terminate`/`ReadEvents`/`ReleaseSession`/`ReleaseOutput`, interactive PTY `Resize` + `WriteInput`, `draining` rejection, and fail-closed `WireDfa` malformed frame rejection.
+- **Stage 2 — Compiler-enforced `-fno-exceptions` POSIX Engine core**:
+  - Guarded the 6 defensive `try`/`catch` wrappers in `runtime.cpp` with `#if defined(__cpp_exceptions)` (zero business `throw` statements on POSIX; `runtime_compat.cpp` remains the sole throwing compatibility layer for legacy Python API methods).
+  - Added static library `pal-shell-engine-noexcept` (`runtime.cpp` + `process_posix.cpp` compiled with `-fno-exceptions`) and linked `shell_standalone_worker_test` and `shell_hub_sidecar_test` against it directly.
+- **Stage 5 — True FF + libuv asynchronous `SnapshotStreamer` (zero `::pread`)**:
+  - Replaced synchronous `::open`/`::pread`/`::close` in `native/service/snapshot_streamer.hpp` on POSIX with the formally verified FF + libuv `pal::shell::io::output_chunk_blueprint` (`uv_fs_open(O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK)` -> `uv_fs_fstat(S_ISREG)` -> `uv_fs_read` -> `uv_fs_close`), gaining symlink/FIFO rejection and adding a non-blocking `async_next_chunk(uv_loop_t*, uv_executor*, cb)` entry point.
+  - Note: `snapshot_delivery.py` retains `asyncio.to_thread` solely to invoke Pal Core's synchronous `runtime.result_snapshots.capture_chunks(iterable)` disk-write/fsync/link protocol; all shell output file reads inside `_native_receipt_chunks` now execute via native FF + libuv `OutputChunkBlueprint`.
+- **Stage 4 — Fault-verified `HubSidecar` (`native/service/hub_sidecar.hpp` + `tests/hub_sidecar.cpp`)**:
+  - Added monotonic per-slot connection `generation`, `disconnect_target`, `reconnect_target` (epoch transition & stale epoch refusal), explicit `cancel_operation` (immediate `operation_canceled` + `RemoteGate` `unknown` outcome + zero-double-callback late-reply absorption), abrupt mid-flight disconnect -> `unknown` outcome verification, full RPC forwarding (`submit`, `query`, `observe`, `read_session`, `read_events`, `read_output`, `release_output`, `terminate`, `release_session`), and deterministic `close_all()` join against real-Engine `StandaloneWorker`.
+- **Pass 4 Verification (2026-12-07, isolated dev worktree — NOT activated in production)**:
+  - **Modern CTest + TLC (`build/modern`)**: **155 / 155 passed (100%)** (including `pal-shell-engine-noexcept`, `shell_standalone_worker`, `shell_hub_sidecar`, `shell_snapshot_streamer`, `shell_snapshot_stream_tlc`).
+  - **ASan + UBSan (`-fno-exceptions -UNDEBUG -fsanitize=address,undefined`)**: compiled `runtime.cpp` + `process_posix.cpp` + `snapshot_streamer`, `standalone_worker`, `hub_sidecar` with `-fno-exceptions`: **3 / 3 passed, 0 errors, 0 leaks**.
+  - **Release Valgrind (`--leak-check=full --show-leak-kinds=definite,indirect`)**: `shell_snapshot_streamer_test`, `shell_standalone_worker_test`, `shell_hub_sidecar_test` **3 / 3 passed, 0 errors, 0 definite/indirect/possible lost bytes**.
+  - **Worker Pytest**: **243 passed, 2 skipped, 0 failed**.
+  - **Full Pal Host Pytest (`tests/pal_host/`)**: **342 passed, 4 skipped (1 `sshd`, 3 optional `_pal_native_resident`), 0 failed**.
+- **Honest remaining gaps (not claimed complete)**:
+  - Production Python `RemoteHub`/`RemoteSlot` (`pal_shell_remote/`) and `python/pal_shell_worker/worker.py` still run the v3 JSON-over-`_pal_shell_rpc` production path until standalone binary rollout & v3 wire cutover are switched over.
+  - `adapter.py` / `observation_owner.py` / `files.py` still retain asyncio `Future` bridges and host-side payload dicts where Pal host asyncio interfaces require them.
+  - External gates unchanged: Windows/macOS/ARM physical device matrix (including Windows `process_windows.cpp` async notifications), cross-repo paired acceptance with `pal-native-core` after its active cutover branch completes, Jacquard upstream license clarification, and authorized production rollout/activation.
+
+### Fifth-pass closure: mutual Ed25519 `Hello`/`Authenticate` handshake on `WireDfa` and standalone C++ `pal-shell-standalone-worker` binary (2026-12-07)
+
+- **Cryptographic Mutual Auth Handshake (`native/contract/auth_wire.hpp`)**:
+  - Added Portal Typed RPC connection-level handshake methods `Hello` (`0x201`) and `Authenticate` (`0x202`) (keeping `shell_service.def`'s 15 ordinary process methods untouched).
+  - Implemented wire-identical canonical auth payload `["pal-shell-auth-v1","<nonce>","<worker_id>","<epoch>","<client_id>"]` (matching `python/pal_shell_worker/protocol.py::auth_message`), OpenSSL 3.5 Ed25519 keygen/sign/verify (`-fno-exceptions`, RAII `unique_ptr`), and owner-private `0600` non-symlink key file loading (`lstat` + `O_NOFOLLOW` + `fstat`).
+  - Wired `StandaloneWorker` (`WireDfa`: `AwaitHello -> AwaitAuth -> Multiplexed / Rejected`) with deferred inline reply/stop flush for frames arriving during `Channel` construction, and wired `HubSidecar::authenticate_target` + `connect_unix_socket`.
+- **Standalone C++ Worker Binary (`standalone_worker_main.cpp` -> `pal-shell-standalone-worker`)**:
+  - Built standalone `-fno-exceptions` executable linked against `pal-shell-engine-noexcept`, `uv_a`, and `OpenSSL::Crypto`, creating `0600` Unix domain sockets (`umask(0077)` + `chmod(0600)`), accepting concurrent authenticated clients on libuv, and performing clean `SIGINT`/`SIGTERM` graceful drain & join.
+  - Verified across two real OS processes in `tests/standalone_cross_process.cpp`: `0600` key & socket permission enforcement, unauthenticated pre-auth `Submit` fail-closed rejection by `WireDfa`, forged Ed25519 signature rejection (`auth_failed`), full mutual Ed25519 auth -> real command (`exit 3`) -> async `ReadOutput` -> `ReleaseOutput`, and clean `SIGTERM` exit `0`.
+- **Pass 5 Verification (2026-12-07, isolated dev worktree — NOT activated in production)**:
+  - **Modern CTest + TLC (`build/modern`)**: **156 / 156 passed (100%)**.
+  - **Cross-Process ASan + UBSan (`-fno-exceptions -UNDEBUG -fsanitize=address,undefined`)**: both `pal-shell-standalone-worker` (child process) and `HubSidecar` client (parent process) **PASSED, 0 errors, 0 leaks**.
+  - **Release Valgrind (`--leak-check=full --show-leak-kinds=definite,indirect`)**: `shell_standalone_cross_process_test` **PASSED (8,397 allocs, 8,395 frees, 0 errors, 0 definite/indirect/possible lost)**.
+  - **Static Audit**: **124 production C++ files -> 0** `shared_ptr` / `make_shared` / `weak_ptr` / `std::mutex` / `condition_variable` / `std::promise` / `std::future`; formatted with `.clang-format.compact`.
+
+
+### Matched native endpoint integration in progress (2026-12-07)
+
+User resumed Phase 6 work and removed the mixed-version compatibility requirement.
+This work is in the existing isolated development worktree; no activation, rollout,
+push, or OS authorization change has occurred. Earlier 156/156 results predate
+these edits and must not be presented as verification of this current source.
+
+- Replaced application-owned request Futures in the local adapter, remote worker,
+  transport, approval and role observation presentation with a GC-visible native
+  Jacquard retained result and an OS notification descriptor. A cancelled wait
+  preserves the producer's result; focused cancellation/GC/bridge checks passed
+  (`retained-reply-boundaries-focused.log`: 74 passed, 1 skipped; actual local host
+  execution `retained-reply-host-focused.log`: 19 passed).
+- Found and fixed a real standalone lifetime gap: the old binary created a fresh
+  Engine/journal for each accepted connection. A Worker now owns the single Engine,
+  journal, epoch, outputs and events across authenticated peers, with per-peer
+  generated WireDfa and native correlation stamps. Cross-process reconnect retains
+  the original query/output (`worker-reconnect-focused.log`).
+- Added the installed `_pal_shell_service` Portal FFI endpoint. Production
+  `pal_shell_worker.client.Connection` and `Worker.start` now use its FF/libuv/Lease
+  Peer/Server, rather than the former JSON-over-string-RPC connection path. Ordinary
+  requests use `shell_service.def` typed records and execute in the C++ Worker.
+  Metadata, shared Pal file adapters and protected helpers use a fixed authenticated
+  cold boundary. The old client exists only in the explicit test oracle directory.
+- Added exact submit/control fingerprints, immutable control receipts, signed
+  native output tokens/proofs, actual session/output identities, timing/observation
+  metadata and bounded output reads. Query/event waits reuse the existing generated
+  HostRecovery Park/Notify/Join FF awaitable with an optional native deadline; there
+  is no Python retry/sleep loop or separately handwritten timer state machine.
+- Unified file/helper and ordinary operation admission under the same native
+  OperationIndex through owning Portal values. Protected output reservations now
+  share the C++ budget. The protected compatibility Runtime is lazy and ordinary
+  commands do not construct its second Engine. File/helper callbacks quiesce while
+  the shared index is still alive, before native endpoint destruction.
+- A real client/Worker smoke check completed authentication, metadata, an actual
+  command (exit 3), binary output reading and release. Focused production network
+  checks passed (`portal-network-focused.log`: 5 passed); selected file worker checks
+  passed (`portal-file-focused.log`: 4 passed). The host's published file tools pass
+  via native ordinary/file authority lookup. These are incremental results, not
+  final combined acceptance.
+- Still in progress: remaining native/public projection differences, migration of
+  tests that inspect former Python internals, packaging verification for the new
+  DSO, focused native sanitizer/formal verification after these edits, and the one
+  final combined acceptance run. Role transport/reference branches and declared
+  platform profiles still require audit. Do not mark Phase 6 complete yet.
+
+
+### Phase 6 matched Linux acceptance and ownership closure (2026-12-07)
+
+This section supersedes the earlier progress counts for the matched Linux
+implementation. It does not turn earlier source snapshots into current evidence.
+The final combined run is recorded below when complete.
+
+- Ordinary execution now enters `_pal_shell_service`'s owning Portal records and
+  one C++ Worker/Engine across authenticated connections. Reconnection keeps the
+  original operation journal, snapshots, outputs, quota and event cursor. Submit
+  and control replay bind the entire typed request, including timing and stdin
+  presence. Cached refusals cannot become executable after capacity returns.
+- Client requests each use an actual FF cancellation control and the existing
+  Jacquard HostRecovery InFlight/Draining/Join relation. Cancellation abandons one
+  presentation without closing unrelated calls. The native request keeps one of
+  32 bounded slots until its response or physical disconnect joins it. Closing
+  the connection joins all accepted FF callbacks before releasing its resources.
+- The matched wire is protocol 4. A previous Hello is rejected before ordinary
+  dispatch. Protected helpers use a distinct, single-use Portal grant method;
+  signature, exact approval, epoch, expiry and consumed-grant checks stay in the
+  protected authority. The new GrantPending topology is generated from Jacquard;
+  its generated relation, guarded safe case and monotonic-ID mutant pass TLC.
+  This is client Ed25519 authentication over the existing private Unix/SSH
+  boundary, **not a new claim of mutually signed server authentication**.
+- Both resident and Bunshin now use the same native observation/session/pending
+  owners, FF recovery waits, output-cache owner and streaming implementation.
+  Bunshin loads these from `_pal_shell_local`, which contains no remote registry,
+  credentials, privileged route, Engine or OpenSSL dependency. The real bwrap
+  negative-import test continues to exclude the remote SDK/host/service images.
+- Production Python no longer explicitly creates application Futures or asyncio
+  queues. Its retained reply bridge uses a GC-visible native result and an OS
+  wake descriptor. Python keeps owning DTO/task/callback associations and the
+  necessary configuration, human approval, protected-helper and Pal delivery
+  adapters. Legacy request clients are test-only oracles. The old mutex/CV
+  Engine/writer branches remain behind the explicit legacy build profile.
+- The Pal file engine remains a single exported implementation. Pal's exporter
+  now includes its extracted `file_edit_contracts` values, and its two changed
+  Python adapters are regenerated into the Worker. Source-hash conformance passes;
+  no Shell-specific file authorization implementation was introduced.
+
+Paired acceptance is fixed to Pal Python revision
+`6ba41909` and the independently built native image in
+`build/phase6-paired-core`. The adjacent Pal working branch continued changing
+its manifest ABI during this run; it is deliberately not used as a moving
+acceptance input. That native build uses the existing Pal Portal checkout at
+revision `7ae55b01` plus its Python bool-converter changes; the two exact header
+hashes are in `build/phase6-final-artifacts/provenance.json`. Shell's infrastructure
+continues to use its checksum-pinned build roots and explicit bool ABI converters.
+This is a matched new-plugin/new-kernel pair, not a mixed-version compatibility
+claim. All artifacts are private staging outputs; no activation, deployment,
+privileged installation or push has been performed.
+
+Focused evidence after the final ownership changes:
+
+- `phase6-role-output-focused.log`: 108 passed, including native Bunshin ledger,
+  session/pending ownership, real sandbox isolation, output cleanup and production
+  delivery boundaries.
+- `phase6-installed-wheel-focused.log`: 55 passed / 1 opt-in idle test skipped,
+  using only the installed wheel for Worker, native reply, request oracle,
+  transport and file-worker imports.
+- `phase6-final-paired-artifact-host.log`: 7 passed, including real NativeCoreHost
+  loading the actual assembled `.palpkg`, file authority independence in both DSO
+  import orders, and dependency boundaries.
+- `phase6-final-rpc-receipts-focused.log`: 111 passed / 1 skipped. Its remaining
+  failure was the test helper import under pytest importlib mode; with the helper
+  directory supplied, `phase6-final-delivery-ack-focused.log` passes the original
+  channel/ACK-only retry case without changing its assertions.
+- The first complete CTest run was 155/156. Its packaging fixture lacked the new
+  service/local images; the corrected fixture passes in
+  `phase6-package-contract-focused.log`. The added native Portal endpoint test
+  also passes, covering old-protocol rejection, independent FF cancellation,
+  retained capacity, late return and shutdown join.
+- Native endpoint ASan/UBSan and unsuppressed Valgrind are clean in
+  `phase6-portal-asan-focused.log` and `phase6-portal-valgrind.log`. The standalone
+  Worker/reconnect/typed-transport sanitizer cases pass separately. Models and
+  production use the same generated topology; these are bounded-model results,
+  not a proof of every runtime guard or OS behavior.
+
+The wheel and `.palpkg` hashes, paired native images, platform and exact
+infrastructure inputs are recorded in `build/phase6-final-artifacts/provenance.json`.
+The assembled package is `build/phase6-final-artifacts/plugin-remote-0.9.2.palpkg`;
+the wheel is `build/phase6-artifacts/pal_shell_native-0.9.2-cp313-cp313-linux_x86_64.whl`.
+
+Performance evidence uses `benchmarks/portal_phase6.py`, the frozen `710cd25`
+Worker and its pre-migration native artifacts as the offline baseline, 150 rounds,
+three alternating samples. Medians of the three samples on this Linux host:
+
+| Same-process Worker + client workload | Prior mixed owner | Native Worker owner |
+| --- | ---: | ---: |
+| CPU seconds for the workload | 0.5258 | 0.3596 |
+| Journal query p50 / p95 (ms) | 0.0720 / 0.0967 | 0.0653 / 0.0902 |
+| Eight concurrent queries p50 / p95 (ms) | 0.3582 / 0.6426 | 0.2399 / 0.2942 |
+| Submit + read both streams + release p50 / p95 (ms) | 6.6086 / 7.6857 | 6.3525 / 7.1187 |
+| Light-workload peak RSS (KiB) | 37,692 | 41,156 |
+
+The native path needs 1,054 public RPC calls versus 1,204 for the same workload,
+primarily because confirmed initial submit receipts avoid an extra query. This
+is part of the measured API flow, not evidence that every individual crossing is
+cheaper. A separate instrumented 32-round Python tracemalloc sample has a higher
+peak in the new process (1,812,935 versus 1,405,405 bytes); it does not count native
+heap allocations. The Engine-only benchmark remains close and is slightly slower
+in this sample. No blanket speedup or memory-reduction claim is made, and these
+local samples do not replace a dedicated release performance campaign.
+
+Platform scope remains explicit: Linux x86_64 / CPython 3.13 is exercised here;
+macOS, ARM and other supported Python ABIs have not been physically validated in
+this run. The previous experimental Windows worker has not acquired the new
+Portal/uv notification adapter; retaining it in this migration requires additional
+implementation and Windows validation. The user has been asked whether this
+prototype is part of this pass. Do not call the Windows path complete, or infer
+permission to remove it, from the Linux results. Phase 7 activation/rollout remains
+separate and requires its original authorization and release gates.
+
+
+Final installed-artifact combined run:
+`phase6-final-combined.log` / `phase6-final-combined.xml`: **597 passed, 4 skipped**
+in 299.14 seconds. This run used only the installed final wheel for native/Worker
+imports, the real assembled `.palpkg`, the fixed Pal Python snapshot and the
+matching independently built Core image. It includes the Bunshin, lifecycle,
+file, remote, authorization-negative and delivery regressions together.
+The skips were the Windows collection on Linux, isolated SSH (sshd unavailable),
+the opt-in 95-second idle test, and Telegram provider source absent from the
+initial paired snapshot. The provider fixture is restored from the same exact
+Pal revision and checked separately below; no live messaging is used.
+This is the final combined run after the focused fixes, not a summation of
+unrelated green counts. `git diff --check` and both generated bridge/file export
+consistency checks pass. The first full CTest run plus its corrected packaging
+case and the new endpoint case cover all 157 current CTest entries; no repeated
+full native/formal run was used for unchanged models.
+
+`phase6-final-telegram.log` / `phase6-final-telegram.xml`: **1 passed** after
+restoring `providers/telegram` from the same `6ba41909` snapshot. The callback test
+uses a fake token and mocked transport, with no external messages. The remaining
+three skips are explicit Windows-on-Linux, unavailable isolated SSH tools and the
+opt-in long idle test. No existing approval assertion was weakened.
+
+
+### Existing live Python-kernel compatibility audit (2026-12-07)
+
+The running service is PID 1514830 with an explicit `--python-core` flag,
+`/usr/bin/python3` (3.13.5), and source/native paths from the immutable trial
+snapshot `4f34d23877c33e9eed7f8a9e4fb4a38625208104`. Its working directory points
+at a different Pal checkout; that checkout's HEAD was not used as evidence of
+loaded code. The installed remote plugin remains 0.9.1 with archive SHA-256
+`944576df5ee62a110aa409c4685ce32f2fe0ffc9267a4dc512e1b8705924eb66`.
+
+The new 0.9.2 package is compatible with that existing **Python PalCore mode**:
+
+- The real verification hook passes against that snapshot, reporting local
+  protocol 1 and remote protocol 4.
+- The same system interpreter and source paths, with the new wheel staged
+  separately, pass 40 production/lifecycle tests and another 23 Bunshin,
+  approval, file-tool and stdin boundary tests, without skips or failures.
+- The actual assembled `.palpkg` installs and attaches in a fresh temporary
+  runtime using `compose_runtime(native_core=False)`. Foreground execution,
+  background session/read and normal signal-driven application shutdown pass.
+  All 49 audited Python payload files match the sources tested above.
+- Evidence: `build/modern/live-python-core-compatibility.{log,json}`,
+  `live-python-core-boundaries.{log,json}` and
+  `live-python-core-package-final.{log,json}`. The initial ad-hoc smoke used task
+  cancellation for exit; this older Pal app waits inside its wake/stop cleanup
+  under that harness. Repeating with its normal SIGTERM shutdown contract passes;
+  no production workaround or Pal source patch was applied.
+
+This audit did not restart the live service, install/reload its plugin, or alter
+its runtime configuration. A diagnostic dump from the isolated first smoke was
+appended to the shared default `/tmp/pal/pal-debug.log`; subsequent smoke logging
+uses a private audit directory. The live PID and installed 0.9.1 archive identity
+were rechecked afterward. Native-core mode on this old snapshot is not implied by
+these Python-mode results. Remote workers still need the matched protocol-4
+version; this audit does not claim compatibility with old protocol-3 workers and
+does not probe or upgrade the user's configured remote machines.

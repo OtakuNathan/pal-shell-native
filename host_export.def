@@ -10,6 +10,173 @@ BEGIN_CLASS(pal_shell, LifecycleReply)
         DECL_MEMBER_FUNCTION(pal_shell::LifecycleResult)
     END_MEMBER_CALLABLE_GROUP
 END_CLASS
+#ifndef _WIN32
+BEGIN_CLASS(pal_shell, LocalHostTransport)
+    DECL_CONSTRUCTOR(int, pal_shell::id_t, pal_shell::id_t, std::string)
+    BEGIN_MEMBER_CALLABLE_GROUP(transport_status)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(backend_fd)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(drive)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(timeout)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(submit)
+        DECL_MEMBER_FUNCTION(pal_shell::LocalHostSubmitReply, pal_shell::LocalHostSubmitInput, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(drain)
+        DECL_MEMBER_FUNCTION(pal_shell::LocalHostDrainReply)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(inflight_size)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(awaiting_size)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(is_open)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(close_transport)
+        DECL_MEMBER_FUNCTION(int)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS
+#endif
+BEGIN_CLASS(pal_shell, HostFileRetention)
+    DECL_CONSTRUCTOR(bool)
+    BEGIN_MEMBER_CALLABLE_GROUP(has_work)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(dirty_keys)
+        DECL_MEMBER_FUNCTION(pal_shell::FileRetentionStrings)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(open_scope)
+        DECL_MEMBER_FUNCTION(std::string, std::string, std::string, std::int64_t, std::string, std::string, std::string, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(set_visible_for_lifetime)
+        DECL_MEMBER_FUNCTION(pal_shell::FileRetentionStrings, std::string, bool, pal_shell::FileRetentionStrings)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(set_visible_for_scope)
+        DECL_MEMBER_FUNCTION(bool, std::string, bool, pal_shell::FileRetentionStrings)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(first_unresolved)
+        DECL_MEMBER_FUNCTION(std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(mark_unresolved)
+        DECL_MEMBER_FUNCTION(bool, std::string, std::string, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(clear_unresolved)
+        DECL_MEMBER_FUNCTION(bool, std::string, std::string, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(begin_call)
+        DECL_MEMBER_FUNCTION(std::int64_t, std::string, std::string, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(scope_revision)
+        DECL_MEMBER_FUNCTION(std::int64_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(commit)
+        DECL_MEMBER_FUNCTION(int, std::string, std::string, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(discard_call)
+        DECL_MEMBER_FUNCTION(std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(call_info)
+        DECL_MEMBER_FUNCTION(pal_shell::FileRetentionCallRecord, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(retire_results_for_lifetime)
+        DECL_MEMBER_FUNCTION(pal_shell::FileRetentionStrings, std::string, pal_shell::FileRetentionStrings)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(retire_result_globally)
+        DECL_MEMBER_FUNCTION(pal_shell::FileRetentionStrings, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(retire_scopes)
+        DECL_MEMBER_FUNCTION(pal_shell::FileRetentionStrings, bool, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(add_garbage)
+        DECL_MEMBER_FUNCTION(void, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(remove_garbage)
+        DECL_MEMBER_FUNCTION(void, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(add_receipt_release)
+        DECL_MEMBER_FUNCTION(void, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(remove_receipt_release)
+        DECL_MEMBER_FUNCTION(void, std::string, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(pending_releases)
+        DECL_MEMBER_FUNCTION(pal_shell::FileRetentionReleases, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(scope_view)
+        DECL_MEMBER_FUNCTION(pal_shell::FileRetentionScopeView, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(confirm_sync)
+        DECL_MEMBER_FUNCTION(bool, std::string, std::int64_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(reconcile_history)
+        DECL_MEMBER_FUNCTION(pal_shell::FileRetentionStrings, pal_shell::FileRetentionStrings)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(snapshot_all)
+        DECL_MEMBER_FUNCTION(pal_shell::FileRetentionSnapshot)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(restore_all)
+        DECL_MEMBER_FUNCTION(void, pal_shell::FileRetentionSnapshot)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS
+BEGIN_CLASS(pal_shell, SnapshotStreamer)
+    DECL_CONSTRUCTOR(pal_shell::SnapshotBytes, pal_shell::SnapshotStreamSpec, pal_shell::SnapshotStreamSpec)
+    BEGIN_MEMBER_CALLABLE_GROUP(next_chunk)
+        DECL_MEMBER_FUNCTION(pal_shell::SnapshotChunkReply)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(spans)
+        DECL_MEMBER_FUNCTION(pal_shell::SnapshotSpans)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(close)
+        DECL_MEMBER_FUNCTION(void)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS
+BEGIN_CLASS(pal_shell, HubRegistry)
+    DECL_CONSTRUCTOR(bool)
+    BEGIN_MEMBER_CALLABLE_GROUP(add_target)
+        DECL_MEMBER_FUNCTION(int, std::int64_t, std::string, std::string, std::string, std::string, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(upsert_target)
+        DECL_MEMBER_FUNCTION(int, std::int64_t, std::string, std::string, std::string, std::string, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(set_local_privilege_target)
+        DECL_MEMBER_FUNCTION(int, std::int64_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(freeze)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(begin_dispatch)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(end_dispatch)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(begin_close)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(finish_close)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(resolve_id)
+        DECL_MEMBER_FUNCTION(pal_shell::HubResolveReply, std::int64_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(resolve_alias)
+        DECL_MEMBER_FUNCTION(pal_shell::HubResolveReply, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(resolve_local_privilege)
+        DECL_MEMBER_FUNCTION(pal_shell::HubResolveReply)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(verify_binding)
+        DECL_MEMBER_FUNCTION(bool, std::int64_t, std::string)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS
 BEGIN_CLASS(pal_shell, HostRecovery)
     BEGIN_MEMBER_CALLABLE_GROUP(start_poll)
         DECL_MEMBER_FUNCTION(pal_shell::RecoveryReply, std::string)

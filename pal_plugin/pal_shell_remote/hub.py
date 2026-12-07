@@ -15,33 +15,74 @@ from pal_shell_contracts import Target, RemoteFailure, resolve_target
 from .slot import RemoteSlot
 
 
+def _target_fields(config):
+    from dataclasses import asdict
+    import hashlib
+    import json
+    binding = hashlib.sha256(json.dumps(asdict(config), sort_keys=True).encode()).hexdigest()
+    direct_local_unix = (not config.ssh_host and not config.worker_port
+                         and Path(config.socket_path).is_absolute())
+    return (config.target, config.name, config.shortcut, config.worker_id, binding, direct_local_unix)
+
+
+class _SlotMap(dict):
+    def __init__(self, registry):
+        super().__init__()
+        self._registry = registry
+
+    def __setitem__(self, key, slot):
+        config = getattr(slot, 'config', None)
+        if config is not None:
+            self._registry.upsert_target(*_target_fields(config))
+        super().__setitem__(key, slot)
+
+
 class RemoteHub:
     def __init__(self, targets, *, cache_directory=None, local_privilege_target=None):
+        import _pal_shell_host as native_host
         from pal_shell_worker.transport import Executor
+        if getattr(native_host, 'HUB_REGISTRY_VERSION', 0) != 1:
+            raise ImportError('matching native hub registry required')
         targets = list(targets)
-        self.slots = {}
-        if len({t.target for t in targets}) != len(targets):
-            raise ValueError('Duplicate remote target')
-        shortcuts = [t.shortcut for t in targets if t.shortcut]
-        if len(shortcuts) != len(set(shortcuts)):
-            raise ValueError('Target shortcuts must be unique')
+        self.registry = native_host.HubRegistry(True)
+        self.slots = _SlotMap(self.registry)
+        for config in targets:
+            code = self.registry.add_target(*_target_fields(config))
+            if code == 3:
+                raise ValueError('Duplicate remote target')
+            if code == 4:
+                raise ValueError('Target shortcuts must be unique')
+            if code != 0:
+                raise ValueError('Invalid remote target configuration')
         self.local_privilege_target = None
         if local_privilege_target is not None:
             if type(local_privilege_target) is not int or local_privilege_target <= 0:
                 raise ValueError('local_privilege_target must be a positive configured target ID')
-            selected = next((t for t in targets if t.target == local_privilege_target), None)
-            if selected is None or selected.ssh_host or selected.worker_port or not Path(selected.socket_path).is_absolute():
+            rc = self.registry.set_local_privilege_target(local_privilege_target)
+            if rc != 0:
                 raise ValueError('local_privilege_target requires an explicit direct local Unix socket worker')
-            self.local_privilege_target = selected.target
+            self.local_privilege_target = local_privilege_target
+        self.registry.freeze()
         self.executor = Executor() if targets else None
         from .capability_cache import CapabilityCache
         cache = CapabilityCache(Path(cache_directory)) if cache_directory is not None else None
         for config in targets:
-            if config.target in self.slots:
-                raise ValueError('Duplicate remote target')
-            self.slots[config.target] = RemoteSlot(config, self.executor, capability_cache=cache)
+            dict.__setitem__(self.slots, config.target, RemoteSlot(config, self.executor, capability_cache=cache))
+
+    def _resolve(self, value):
+        if type(value) is int:
+            reply = self.registry.resolve_id(value)
+        elif isinstance(value, str):
+            reply = self.registry.resolve_alias(value)
+        else:
+            reply = (False, 'invalid_target', 'Target is not configured. Use an exact name, shortcut or JSON integer ID from list_targets.', '')
+        if not reply[0]:
+            raise RemoteFailure(reply[1], reply[2])
+        return reply[1]
 
     async def call(self, method, params):
+        if not self.registry.begin_dispatch():
+            return {'error': {'code': 'backend_unavailable', 'message': 'Remote hub is closed', 'effect': 'not_started'}}
         try:
             if method == 'health':
                 result = {'pid': os.getpid(), 'protocol': 1}
@@ -49,24 +90,25 @@ class RemoteHub:
                 from pal_shell_worker.metadata import machine_identity
                 result = {'machine_identity': machine_identity()}
             elif method == 'resolve_local_privilege':
-                if self.local_privilege_target is None:
-                    raise RemoteError('privilege_unconfigured', 'Local privilege requires a configured same-machine worker')
-                result = resolve_target([slot.config for slot in self.slots.values()], self.local_privilege_target)
+                reply = self.registry.resolve_local_privilege()
+                if not reply[0]:
+                    raise RemoteError(reply[1], reply[2])
+                result = reply[1]
             elif method == 'resolve':
-                result = resolve_target([slot.config for slot in self.slots.values()], params.get('target'))
+                result = self._resolve(params.get('target'))
             elif method == 'list':
                 wait_ready_ms = params.get('wait_ready_ms', 0)
                 if type(wait_ready_ms) is not int or not 0 <= wait_ready_ms <= 300000:
                     raise RemoteError('invalid_request', 'wait_ready_ms must be between 0 and 300000')
                 target = params.get('target')
                 if target is not None:
-                    target = resolve_target([slot.config for slot in self.slots.values()], target)['target']
+                    target = self._resolve(target)['target']
                 selected = self.slots.values() if target is None else (self.slots[target],)
                 result = {'targets': await asyncio.gather(*(s.describe(params.get('refresh', False),
                     wait_ready_ms=wait_ready_ms) for s in selected))}
             else:
-                resolved = resolve_target([slot.config for slot in self.slots.values()], params.get('target'))
-                if params.get('binding') and params['binding'] != resolved['binding']:
+                resolved = self._resolve(params.get('target'))
+                if params.get('binding') and not self.registry.verify_binding(resolved['target'], params['binding']):
                     raise RemoteError('target_changed', 'Target configuration changed; resolve it again')
                 slot = self.slots[resolved['target']]
                 if method == 'restore_execution':
@@ -108,11 +150,15 @@ class RemoteHub:
             return {'error': exc.payload()}
         except RemoteFailure as exc:
             return {'error': {'code': exc.code, 'message': str(exc), 'effect': exc.effect}}
+        finally:
+            self.registry.end_dispatch()
 
     async def close(self):
+        self.registry.begin_close()
         await asyncio.gather(*(slot.close() for slot in self.slots.values()))
         if self.executor:
             await self.executor.close()
+        self.registry.finish_close()
 
 
 async def serve(config, directory):
@@ -121,6 +167,7 @@ async def serve(config, directory):
         if (getattr(_pal_shell_host, 'REMOTE_GATE_VERSION', 0) != 1
                 or getattr(_pal_shell_host, 'SLOT_REQUEST_VERSION', 0) != 1
                 or getattr(_pal_shell_host, 'SLOT_TRANSPORT_VERSION', 0) != 1
+                or getattr(_pal_shell_host, 'HUB_REGISTRY_VERSION', 0) != 1
                 or not Path(_pal_shell_host.__file__).resolve().is_relative_to(Path(dependency).resolve())):
             raise RuntimeError("Hub loaded native owners from outside its plugin generation")
         import _pal_shell_rpc

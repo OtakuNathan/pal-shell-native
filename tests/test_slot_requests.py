@@ -41,7 +41,8 @@ class SlotRequestTests(unittest.IsolatedAsyncioTestCase):
                 owner.timeout = value
             elif action == 'close':
                 owner.close()
-            for _ in range(3):
+            # Settle OS descriptor wakeups as well as direct oracle callbacks.
+            for _ in range(8):
                 await asyncio.sleep(0)
             snapshots.append((owner.active, len(owner.waiters), owner.closed, tuple(log)))
         owner.close()

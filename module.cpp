@@ -7,15 +7,19 @@
 #include "native/service/worker_events.hpp"
 #include "native/service/worker_outputs.hpp"
 #include "native/service/file_transfers.hpp"
+#include "native/bindings/common_worker.hpp"
 #include "portal/extensions/flux_foundry/python_interpreter_executor.h"
 #include <atomic>
 
 namespace portal::pal_shell {
 // Python ABI adapters over transport-independent native resource owners.
-struct TransferBytes { std::string value; };
+struct TransferBytes {
+  std::string value;
+};
 using TransferRead = std::optional<std::string>;
 class FileTransfers {
   ::pal::shell::service::FileTransfers owner_;
+
 public:
   explicit FileTransfers(id_t limit) : owner_(limit) {}
   int status(std::string token) const { return owner_.status(token); }
@@ -24,7 +28,9 @@ public:
   id_t reserved() const { return owner_.reserved(); }
   int begin(std::string token, id_t size, std::string digest) { return static_cast<int>(owner_.begin(std::move(token), size, std::move(digest))); }
   int store(std::string token, TransferBytes data) { return static_cast<int>(owner_.store(std::move(token), std::move(data.value))); }
-  int replace(std::string old_token, std::string token, TransferBytes data) { return static_cast<int>(owner_.replace(old_token, std::move(token), std::move(data.value))); }
+  int replace(std::string old_token, std::string token, TransferBytes data) {
+    return static_cast<int>(owner_.replace(old_token, std::move(token), std::move(data.value)));
+  }
   int append(std::string token, id_t offset, TransferBytes data) { return static_cast<int>(owner_.append(token, offset, data.value)); }
   id_t received(std::string token) const { return owner_.received(token); }
   bool ready(std::string token) const { return owner_.ready(token); }
@@ -36,6 +42,7 @@ public:
 using OutputRecord = std::optional<::pal::shell::service::WorkerOutputs::Record>;
 class WorkerOutputs {
   ::pal::shell::service::WorkerOutputs owner_;
+
 public:
   // Portal's constructor declaration requires an explicit argument.
   explicit WorkerOutputs(bool) {}
@@ -55,10 +62,14 @@ public:
     using Result = ::pal::shell::service::WorkerOutputs::Observation;
     switch(owner_.observe(output, receipt, std::move(payload), std::move(token))) {
     case Result::updated:
-    case Result::preserved_terminal: return std::string(owner_.token(output));
-    case Result::invalid_output: throw std::invalid_argument("invalid output identity");
-    case Result::invalid_token: throw std::invalid_argument("invalid output token");
-    case Result::token_conflict: throw std::runtime_error("output token already bound to another output");
+    case Result::preserved_terminal:
+      return std::string(owner_.token(output));
+    case Result::invalid_output:
+      throw std::invalid_argument("invalid output identity");
+    case Result::invalid_token:
+      throw std::invalid_argument("invalid output token");
+    case Result::token_conflict:
+      throw std::runtime_error("output token already bound to another output");
     }
     std::terminate();
   }
@@ -68,6 +79,7 @@ public:
 using EventPage = std::vector<::pal::shell::service::WorkerEvents::Record>;
 class WorkerEvents {
   ::pal::shell::service::WorkerEvents owner_;
+
 public:
   explicit WorkerEvents(id_t initial) : owner_(initial) {
     if(initial > ::pal::shell::service::WorkerEvents::maximum_cursor) throw std::invalid_argument("invalid initial event cursor");
@@ -80,9 +92,12 @@ public:
     using Result = ::pal::shell::service::WorkerEvents::Publication;
     switch(owner_.publish(::pal::shell::contract::LocalOutputId{output}, *process, watching, std::move(payload), std::move(execution))) {
     case Result::retained:
-    case Result::removed: return;
-    case Result::invalid_output: throw std::invalid_argument("invalid event output identity");
-    case Result::exhausted: throw std::runtime_error("worker event cursor exhausted");
+    case Result::removed:
+      return;
+    case Result::invalid_output:
+      throw std::invalid_argument("invalid event output identity");
+    case Result::exhausted:
+      throw std::runtime_error("worker event cursor exhausted");
     }
     std::terminate();
   }
@@ -93,15 +108,14 @@ public:
 };
 class OperationIndex {
   ::pal::shell::service::OperationIndex owner_;
+
 public:
   explicit OperationIndex(id_t limit) : owner_(limit) {
     if(!owner_.valid()) throw std::invalid_argument("invalid operation journal capacity");
   }
   bool set_limit(id_t limit) { return owner_.set_limit(limit); }
   id_t count() const { return owner_.count(); }
-  int admit(std::string operation, std::string fingerprint) {
-    return static_cast<int>(owner_.admit(std::move(operation), std::move(fingerprint)));
-  }
+  int admit(std::string operation, std::string fingerprint) { return static_cast<int>(owner_.admit(std::move(operation), std::move(fingerprint))); }
   id_t generation(std::string operation) const { return owner_.generation(operation); }
   std::string fingerprint(std::string operation, id_t generation) const {
     auto value = owner_.fingerprint(operation, generation);
@@ -123,13 +137,12 @@ public:
   bool settle(std::string operation, id_t generation, std::string result, std::string error, bool failed) {
     return owner_.settle(operation, generation, std::move(result), std::move(error), failed);
   }
-  bool replace_result(std::string operation, id_t generation, std::string result) {
-    return owner_.replace_result(operation, generation, std::move(result));
-  }
+  bool replace_result(std::string operation, id_t generation, std::string result) { return owner_.replace_result(operation, generation, std::move(result)); }
   bool forget_unsubmitted(std::string operation, id_t generation) { return owner_.forget_unsubmitted(operation, generation); }
 };
 class OutputReservations {
   ::pal::shell::service::OutputReservations owner_;
+
 public:
   OutputReservations(id_t output, id_t retained) : owner_(output, retained) {
     if(!owner_.valid()) throw std::invalid_argument("invalid output reservation budget");
@@ -141,9 +154,12 @@ public:
     using Admission = ::pal::shell::service::OutputReservations::Admission;
     switch(owner_.reserve(std::move(operation))) {
     case Admission::reserved:
-    case Admission::existing: return true;
-    case Admission::capacity: return false;
-    case Admission::invalid_identity: throw std::invalid_argument("invalid reservation operation identity");
+    case Admission::existing:
+      return true;
+    case Admission::capacity:
+      return false;
+    case Admission::invalid_identity:
+      throw std::invalid_argument("invalid reservation operation identity");
     }
     std::terminate();
   }
@@ -151,16 +167,21 @@ public:
 };
 class Runtime : public Engine {
 public:
+  struct Callback {
+    virtual ~Callback() = default;
+    virtual void invoke(const Event&) = 0;
+  };
   explicit Runtime(unsigned capacity) : Engine(capacity) {}
   ~Runtime() { close(); }
 
-  void bind(std::function<void(const Event&)> callback) {
+  void bind_owned(std::unique_ptr<Callback> callback) {
+    callback_ = std::move(callback);
     Engine::bind([this](const Event& event) {
-      auto snapshot = std::make_shared<Event>(event);
-      gil_.dispatch(flux_foundry::task_wrapper_sbo([this, snapshot]() noexcept {
+      auto snapshot = std::make_unique<Event>(event);
+      gil_.dispatch(flux_foundry::task_wrapper_sbo([this, snapshot = std::move(snapshot)]() noexcept {
         delivering_ = this;
         try {
-          callback_(*snapshot);
+          if(callback_) callback_->invoke(*snapshot);
         } catch(...) {
           ++errors_;
           PyErr_Clear();
@@ -168,7 +189,6 @@ public:
         delivering_ = nullptr;
       }));
     });
-    callback_ = std::move(callback);
   }
 
   void close() {
@@ -184,7 +204,7 @@ public:
     }
     if(released) PyEval_RestoreThread(released);
     gil_.shutdown();
-    callback_ = {};
+    callback_.reset();
   }
 
   int callback_errors() const { return errors_.load() + Engine::callback_errors(); }
@@ -193,7 +213,7 @@ private:
   inline static thread_local Runtime* delivering_ = nullptr;
   std::atomic<int> errors_{0};
   std::atomic<bool> closing_{false};
-  std::function<void(const Event&)> callback_;
+  std::unique_ptr<Callback> callback_;
   flux_foundry_extensions::python_interpreter_executor gil_;
 };
 }
@@ -241,8 +261,8 @@ template <> struct py_backend::converter<bool> {
 template <> struct py_backend::converter<pal_shell::TransferBytes> {
   static optional<pal_shell::TransferBytes> from(context_t&, PyObject* value) {
     if(!PyBytes_Check(value)) return {};
-    return optional<pal_shell::TransferBytes>(pal_shell::TransferBytes{
-      std::string(PyBytes_AS_STRING(value), static_cast<std::size_t>(PyBytes_GET_SIZE(value)))});
+    return optional<pal_shell::TransferBytes>(
+        pal_shell::TransferBytes{std::string(PyBytes_AS_STRING(value), static_cast<std::size_t>(PyBytes_GET_SIZE(value)))});
   }
 };
 template <> struct py_backend::converter<pal_shell::TransferRead> {
@@ -389,6 +409,10 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     Py_DECREF(result);
     return nullptr;
   }
+  if(PyModule_AddIntConstant(result, "COMMON_WORKER_VERSION", 1) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
   try {
     // Generated callables borrow their export context. Keep registration
     // metadata for the process lifetime, like a static extension type; do
@@ -406,12 +430,17 @@ PyMODINIT_FUNC PyInit__pal_shell_runtime() {
     portal::exports::WorkerEvents::register_all(ctx, module);
     portal::exports::WorkerOutputs::register_all(ctx, module);
     portal::exports::FileTransfers::register_all(ctx, module);
+    portal::exports::CommonWorker::register_all(ctx, module);
     using Signature =
         void(portal::object_param<portal::export_classes::Runtime, portal::export_t>, portal::callable_param<portal::import_symbols::notify, portal::import_t>);
     portal::export_connect<Signature>(ctx, module, [](portal::pal_shell::Runtime& runtime, auto& callback) {
       using Context = std::decay_t<decltype(callback)>;
-      auto context = std::make_shared<Context>(std::move(callback));
-      runtime.bind([context](const portal::pal_shell::Event& event) { portal::call_notify(*context, event); });
+      struct OwnedCallback final : portal::pal_shell::Runtime::Callback {
+        Context ctx;
+        explicit OwnedCallback(Context c) : ctx(std::move(c)) {}
+        void invoke(const portal::pal_shell::Event& event) override { portal::call_notify(ctx, event); }
+      };
+      runtime.bind_owned(std::make_unique<OwnedCallback>(std::move(callback)));
     });
     return result;
   } catch(const std::exception& error) {

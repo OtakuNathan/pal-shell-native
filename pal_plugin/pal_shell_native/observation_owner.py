@@ -52,7 +52,11 @@ class ObservationOwner:
         self.owner = owner
         self.semantic_state, self.snapshot_is_older = select_metadata(resident=resident)
         from .observation_ledger import NativeObservationLedger
-        self.ledger = NativeObservationLedger(check_state=self.semantic_state, check_order=self.snapshot_is_older) if resident else None
+        binding = None
+        if not resident:
+            from .native_local import load_local
+            binding = load_local()
+        self.ledger = NativeObservationLedger(check_state=self.semantic_state, check_order=self.snapshot_is_older, binding=binding)
         self.latest = {}
         self.pending = {}
         self.claims = {}  # Host claimant / payload associations; native claim tokens own admission.
@@ -63,12 +67,11 @@ class ObservationOwner:
         self.acking = {}
         self.ack_events = {}
         self.ack_wakeups = {}
-        self.recovery = None
-        if resident:
-            from .host_recovery import HostRecovery
-            self.recovery = HostRecovery()
+        from .host_recovery import HostRecovery
+        self.recovery = HostRecovery(binding=binding)
         self.covered = self.ledger.covered if self.ledger is not None else {}
         self.waiters = set()
+        self._role_waiters = {}
         self.closed = False
 
     def record(self, raw):
@@ -381,13 +384,19 @@ class ObservationOwner:
                 waiter.cancel()
                 raise
             return waiter
-        loop = asyncio.get_running_loop()
-        waiter = loop.create_future()
+        from pal_shell_native.async_reply import Reply
+        reply = Reply()
+        waiter = asyncio.create_task(reply.wait())
         if any(self.eligible(sid, ready=True) for sid in self.pending):
-            waiter.set_result(None)
+            reply.publish(None)
         else:
             self.waiters.add(waiter)
-            waiter.add_done_callback(self.waiters.discard)
+            self._role_waiters[waiter] = reply
+            def finished(task):
+                self.waiters.discard(task)
+                self._role_waiters.pop(task, None)
+                reply.retire()
+            waiter.add_done_callback(finished)
         return waiter
 
     def _signal(self):
@@ -396,8 +405,9 @@ class ObservationOwner:
             return
         if any(self.eligible(sid, ready=True) for sid in self.pending):
             for waiter in tuple(self.waiters):
-                if not waiter.done():
-                    waiter.set_result(None)
+                reply = self._role_waiters.get(waiter)
+                if reply is not None:
+                    reply.publish(None)
             self.waiters.clear()
 
     def note_tool_delivery(self, call_id, raw, *, turn_id=""):

@@ -21,7 +21,7 @@ Repository = "https://github.com/OtakuNathan/pal-shell-native"
 Issues = "https://github.com/OtakuNathan/pal-shell-native/issues"
 
 [tool.scikit-build]
-wheel.packages = ["python/pal_shell_worker"]
+wheel.packages = ["python/pal_shell_worker", "python/pal_shell_bridge"]
 install.components = ["native"]
 sdist.exclude = [".venv/**", "build/**", "dist/**", "**/__pycache__/**"]
 

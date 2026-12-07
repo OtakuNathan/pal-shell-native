@@ -34,10 +34,11 @@ class CoverageView:
 
 
 class NativeObservationLedger:
-    def __init__(self, *, check_state, check_order):
-        module = load_host()
+    def __init__(self, *, check_state, check_order, binding=None):
+        module = binding if binding is not None else load_host()
         if getattr(module, 'OBSERVATION_LEDGER_VERSION', 0) != 5:
             raise ImportError('matching native observation ledger required')
+        self.session_fields = frozenset(module.SESSION_POLICY_FIELDS)
         self.native = module.ObservationLedger(True)
         self.check_state, self.check_order = check_state, check_order
         # Opaque native IDs and owning host DTO associations; no coverage or

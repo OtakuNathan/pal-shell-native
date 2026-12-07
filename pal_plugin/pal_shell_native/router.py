@@ -60,7 +60,7 @@ class ShellRouter(ShellRuntime):
 
     @property
     def remote_work(self):
-        return self.execution_work
+        return (self.output_cache is not None and self.output_cache.has_remote_work) or self.routes.native.work(list(self.owner.retiring_transient_turns))
 
     @property
     def execution_work(self):
@@ -507,7 +507,11 @@ class ShellRouter(ShellRuntime):
     def _output_service(self):
         if self.output_cache is None:
             from .output_cache import OutputCache
-            self.output_cache = OutputCache(self.cache.name)
+            binding = None
+            if not self.owner.resident:
+                from .native_local import load_local
+                binding = load_local()
+            self.output_cache = OutputCache(self.cache.name, binding=binding)
         return self.output_cache
 
     async def consume_output(self, event, consumer, *, load_output=False):
@@ -642,7 +646,7 @@ class ShellRouter(ShellRuntime):
         return await super()._discard_cancelled_session(session_id)
 
     def close_idle(self):
-        if self.remote_work or self.remote_foreground:
+        if self.execution_work or self.remote_foreground:
             raise ShellRejected("execution_busy: remote operations are still active")
         super().close_idle()
         # No retained tickets remain; this task can only be finishing a read-only poll.

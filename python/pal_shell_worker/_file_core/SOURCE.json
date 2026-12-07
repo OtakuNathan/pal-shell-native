@@ -1,5 +1,5 @@
 {
-  "pal_revision": "fff03dbc273f6ba8ba920d01e4c2b565b983c1bd",
+  "pal_revision": "94933937dd017484e38651c9bc01ae6ce4fe1c57",
   "source_sha256": {
     "experiments/native_core/detail/blocking_replies.hpp": "5dbbd4ee6976e22cab8a144534b4f1597f7b75b9a7a11a9a5510a7041c35f07d",
     "experiments/native_core/edge/sha256_core.hpp": "b10258f9830d116d5a90972f00d321629c465edf888bcfb3d12d38e8e4532fe3",
@@ -127,7 +127,8 @@
     "experiments/native_core/spec/LogicalRestoreSafety.cfg": "aa5b4a35ea5599c213611e23b5b011c00074b0b0dd921e1dac21c77489f08feb",
     "experiments/native_core/spec/LogicalRestoreSafety.tla": "e56d0faa316c14a35c9e7f092ccba554152a9e6027c2a1b68b3115a575d5e590",
     "src/pal/execution/file_core_contracts.py": "1aeabd0239e28cb6b7ee0d1b61d182e720f6d895da9856f547642263b0c45bf7",
-    "src/pal/execution/file_edit.py": "5d101b72f7c1f8bd7d3ee37bd29faeac14c46a2e13666f91ca0ea71d693dd891",
+    "src/pal/execution/file_edit.py": "d93d956281b4c72c7e93f20c1800f85d26d80a2fd1aaab5592a1f3fcc2387dc4",
+    "src/pal/execution/file_edit_contracts.py": "7f190be20e652f33aad8d576a988478b0ed0a3a6c3a3264e62f6f3de937c8374",
     "src/pal/execution/file_read.py": "12fe9adba3738146648fbf4365cf1058fb97729ad301388fb28f75610f4bf18c",
     "src/pal/execution/file_reference_locks.py": "40a3bd4fb1f65e48b8e6533d00f43e1cf86e70e11609da951329b0fd729bf520",
     "src/pal/execution/file_registry.py": "f0da6b2dd4fe63c3e1a1a6633ccf8c38866528e18a85560bb33e95a172f6a1ac",
@@ -141,7 +142,7 @@
     "src/pal/execution/native_file_operations.py": "c3901f8a0fb6d9cf74bbd7a3d302826ab032f08f423912363496ad2840742db9",
     "src/pal/execution/native_file_read.py": "6a3150b8cdaea4b1841e95274681f26422d2b9e9fd5b7fd9510872b23b3dc8c3",
     "src/pal/execution/native_file_registry.py": "709388fe27e2888ab22b357604b8db5f2f3f2c2022d2b187502f7ca6029d9de7",
-    "src/pal/execution/native_file_text.py": "d17d5510b5d5fb952e629eaae5e473903100c04f577a830eb6cd610f53a75957",
+    "src/pal/execution/native_file_text.py": "a2d51430dffddde29f99ae4667f195ede87c26006dcbaab383e62a4ea8b33bdd",
     "src/pal/execution/native_logical_state.py": "d390166d82367178f9b9384f0f5887082a3e042a0706850b707f946a9cfddc8c",
     "src/pal/execution/session_state.py": "693682f5500125239b9b73cdc900dcf9da8c275b97052ac8e6a85af11546980e",
     "src/pal/foundation/diagnostics.py": "6b79e53b8b761a1a6246c52806c0fc9d0a273f11e671ee99de445058a77e4a05",

@@ -43,12 +43,12 @@ inline Core* checked(Owner* self) {
   return self->core;
 }
 inline PyObject* failure(const char* message) { PyErr_SetString(PyExc_RuntimeError, message); return nullptr; }
-inline bool identity(PyObject* args, Core::Identity& result, int* reuse = nullptr) {
+inline bool identity(PyObject* args, Core::Identity* result, int* reuse = nullptr) {
   PyObject *id, *generation;
   const bool parsed = reuse ? PyArg_ParseTuple(args, "OO|p", &id, &generation, reuse) : PyArg_ParseTuple(args, "OO", &id, &generation);
   if(!parsed) return false;
-  result.id = PyLong_AsUnsignedLongLong(id); if(PyErr_Occurred()) return false;
-  result.generation = PyLong_AsUnsignedLongLong(generation); return !PyErr_Occurred();
+  result->id = PyLong_AsUnsignedLongLong(id); if(PyErr_Occurred()) return false;
+  result->generation = PyLong_AsUnsignedLongLong(generation); return !PyErr_Occurred();
 }
 inline PyObject* create(PyTypeObject* type, PyObject* args, PyObject* keywords) {
   static const char* names[] = {nullptr};
@@ -62,8 +62,8 @@ inline PyObject* create(PyTypeObject* type, PyObject* args, PyObject* keywords) 
   if(!module) { Py_DECREF(self); return nullptr; }
   self->registry = PyObject_GetAttrString(module, "_slot_transports");
   if(!self->registry) { Py_DECREF(self); return nullptr; }
-  try { self->core = new Core; }
-  catch(const std::exception& error) { Py_DECREF(self); return failure(error.what()); }
+  self->core = new(std::nothrow) Core;
+  if(!self->core) { Py_DECREF(self); return PyErr_NoMemory(); }
   return reinterpret_cast<PyObject*>(self);
 }
 inline int traverse(Owner* self, visitproc visit, void* arg) {
@@ -107,18 +107,18 @@ inline PyObject* acquire(Owner* self, PyObject* actor) {
 }
 inline PyObject* begin(Owner* self, PyObject* args) {
   auto* core = checked(self); if(!core) return nullptr;
-  Core::Identity id{}; if(!identity(args, id)) return nullptr;
+  Core::Identity id{}; if(!identity(args, &id)) return nullptr;
   const auto* resource = core->begin(id);
   return resource ? Py_NewRef(resource->get()) : failure("Transport capability is stale or revoked");
 }
 inline PyObject* end(Owner* self, PyObject* args) {
   auto* core = checked(self); if(!core) return nullptr;
-  Core::Identity id{}; if(!identity(args, id)) return nullptr;
+  Core::Identity id{}; if(!identity(args, &id)) return nullptr;
   return PyBool_FromLong(core->end(id));
 }
 inline PyObject* release(Owner* self, PyObject* args) {
   auto* core = checked(self); if(!core) return nullptr;
-  Core::Identity id{}; int reuse = 1; if(!identity(args, id, &reuse)) return nullptr;
+  Core::Identity id{}; int reuse = 1; if(!identity(args, &id, &reuse)) return nullptr;
   const auto result = core->release(id, reuse != 0);
   return PyLong_FromLong(result.close_claimed ? 2 : result.removed ? 1 : 0);
 }

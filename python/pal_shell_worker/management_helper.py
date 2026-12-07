@@ -63,14 +63,8 @@ def verify(config, envelope, now=None):
 
 
 def consume(config, envelope):
-    import _pal_shell_rpc as wire
-    grant = envelope['approval']
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(5)
-        sock.connect(config['worker_socket'])
-        frame = wire.pack(encode({'method':'consume_management','params':{
-            'approval':grant,'signature':envelope['signature']}}))
-        response = decode(wire.exchange(sock.fileno(),frame,5000))
+    from .grant import consume_grant
+    response = consume_grant(config['worker_socket'], envelope['approval'], envelope['signature'], management=True)
     if not response.get('ok') or not response.get('result',{}).get('authorized'):
         raise ValueError('Worker grant is unavailable or Runtime changed')
 

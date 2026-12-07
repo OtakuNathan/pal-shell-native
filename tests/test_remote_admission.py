@@ -61,12 +61,21 @@ class SlotQueueTests(unittest.IsolatedAsyncioTestCase):
         self.releases = [asyncio.Event() for _ in range(32)]
         original = self.worker.handle
         async def handle(method, args):
-            if method == 'hold':
+            if method == 'metadata' and 'number' in args:
                 self.started.append(args['number'])
                 await self.releases[args['number']].wait()
                 return {'number':args['number']}
             return await original(method, args)
         self.worker.handle = handle
+        # Exercise uncertain first receipts independently of the matched
+        # kernel's faster completion. Queries still hit the real native owner.
+        request = self.slot._request
+        async def pending_receipt(method, params, epoch=None):
+            result = await request(method, params, epoch)
+            if method in {'submit', 'session'} and result.get('state') == 'complete':
+                return {'operation_id': params.get('operation_id', ''), 'state': 'pending', 'result': None, 'error': None}
+            return result
+        self.slot._request = pending_receipt
 
     async def asyncTearDown(self):
         for task in self.tasks:
@@ -77,7 +86,7 @@ class SlotQueueTests(unittest.IsolatedAsyncioTestCase):
         self.directory.cleanup()
 
     def task(self, method, args):
-        task = asyncio.create_task(self.slot.request(method, args))
+        task = asyncio.create_task(self.slot.request('metadata' if method == 'hold' else method, args))
         self.tasks.append(task)
         return task
 
@@ -131,14 +140,13 @@ class SlotQueueTests(unittest.IsolatedAsyncioTestCase):
                 await proceed.wait()
             return result
         self.slot._request = hold_receipt
-        submit = self.task('submit', {'operation_id': 'first', 'cmd': 'printf done',
+        event_gate = Path(self.directory.name) / 'event-ready'
+        submit = self.task('submit', {'operation_id': 'first', 'cmd': f'while [ ! -e {event_gate} ]; do sleep .001; done; printf done',
                                      'wait_ms': 0, '_hold_output': True})
         try:
             await asyncio.wait_for(entered.wait(), 3)
-            async with asyncio.timeout(5):
-                while not self.worker.events:
-                    await asyncio.sleep(.001)
-            events = await self.slot.request('events', {'after': 0, 'wait_ms': 0})
+            event_gate.touch()
+            events = await self.slot.request('events', {'after': 0, 'wait_ms': 5000})
             self.assertEqual(len(events['events']), 1)
             self.assertEqual(self.slot.execution.operations['first']['state'], 'delivery')
             output_id = self.slot.execution.operations['first']['output_id']
@@ -263,7 +271,7 @@ class SlotQueueTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RemoteError):
             await self.slot.request('query', {'operation_id': 'pending', 'wait_ms': 5000})
         self.assertEqual(self.slot.execution.operations['pending']['state'], 'unknown')
-        self.assertIn('pending', self.worker.operations)
+        self.assertGreater(self.worker.operation_index.generation('pending'), 0)
         self.slot._request = original
         result = await self.slot.request('query', {'operation_id': 'pending', 'wait_ms': 5000})
         self.assertEqual(self.slot.execution.operations['pending']['state'], 'running')
@@ -285,7 +293,7 @@ class SlotQueueTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await query
         self.assertEqual(self.slot.execution.operations['pending']['state'], 'unknown')
-        self.assertIn('pending', self.worker.operations)
+        self.assertGreater(self.worker.operation_index.generation('pending'), 0)
 
     async def test_completion_event_binds_lost_submit_and_output_release_retires_it(self):
         counter = Path(self.directory.name) / 'executions'
@@ -414,7 +422,7 @@ class SlotQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(queued.done())
         self.releases[0].set()
         await asyncio.wait_for(queued, 3)
-        self.assertIn('queued', self.worker.operations)
+        self.assertGreater(self.worker.operation_index.generation('queued'), 0)
         self.assertEqual(len(self.started), 32)
 
     async def test_cancelled_waiter_is_never_sent(self):

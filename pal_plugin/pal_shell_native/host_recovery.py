@@ -24,8 +24,8 @@ class _Call:
 
 
 class HostRecovery:
-    def __init__(self, *, delay_unit=1000, native=None):
-        module = load_host()
+    def __init__(self, *, delay_unit=1000, native=None, binding=None):
+        module = binding if binding is not None else load_host()
         if getattr(module, 'HOST_RECOVERY_VERSION', 0) != 3:
             raise ImportError('matching native host recovery required')
         self.native = module.HostRecovery(delay_unit) if native is None else native

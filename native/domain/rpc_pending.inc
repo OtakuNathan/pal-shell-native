@@ -1,0 +1,11 @@
+BEGIN_MACHINE(ShellRpcPending)
+ STATE(Active)
+ STATE(Settled)
+ STATE(Delivered)
+ EVENT(Settle)
+ EVENT(Deliver)
+ INIT(Active)
+ TERMINAL(Delivered)
+ ON(Active, Settle, Settled)
+ ON(Settled, Deliver, Delivered)
+END_MACHINE

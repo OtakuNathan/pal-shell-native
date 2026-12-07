@@ -1,9 +1,11 @@
 """Bounded RPC envelopes over a caller-owned native libuv loop."""
 import asyncio
+from collections import deque
 import struct
 import socket
 import _pal_shell_rpc as wire
 from .protocol import RemoteError, MAX_FRAME
+from .async_reply import Reply
 
 
 class Executor:
@@ -25,7 +27,9 @@ class Channel:
         self.executor, self.socket = executor, sock
         if hasattr(socket, "SO_NOSIGPIPE"):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_NOSIGPIPE, 1)
-        self.frames = asyncio.Queue(33)
+        self._inbox = deque()
+        self._waiter = None
+        self._inbox_limit = 33
         self.closed = False
         self.error = ''
         self._close_task = None
@@ -33,7 +37,7 @@ class Channel:
         self.on_frame = None
         self.on_closed = None
         self.accepted = accepted
-        self.stopped = self.loop.create_future()
+        self.stopped = Reply()
         self.native = wire.channel_open(executor.native, sock.fileno(), self._event, accepted is not None)
 
     def _event(self, kind, data, error):
@@ -50,10 +54,11 @@ class Channel:
         elif kind == 'closed':
             self.closed = True
             self.error = error
-            if not self.stopped.done():
-                self.stopped.set_result(None)
-            if not self.frames.full():
-                self.frames.put_nowait(None)
+            self.stopped.publish(None)
+            waiter = self._waiter
+            self._waiter = None
+            if waiter is not None:
+                waiter.publish(None)
             if self.on_closed:
                 self.on_closed(error)
         elif kind == 'response':
@@ -62,10 +67,14 @@ class Channel:
         elif not self.closed:
             if self.on_frame:
                 self.on_frame(data)
-            elif self.frames.full():
+            elif self._waiter is not None and self._waiter.pending:
+                waiter = self._waiter
+                self._waiter = None
+                waiter.publish(data)
+            elif len(self._inbox) >= self._inbox_limit:
                 wire.channel_close(self.native)
             else:
-                self.frames.put_nowait(data)
+                self._inbox.append(data)
 
     def request(self, identifier, payload, timeout):
         if self.closed or self.executor.closed:
@@ -91,9 +100,21 @@ class Channel:
             raise RemoteError('transport_capacity', str(exc)) from exc
 
     async def receive(self):
-        if self.closed and self.frames.empty():
+        if self._inbox:
+            return self.parse_frame(self._inbox.popleft())
+        if self.closed:
             raise RemoteError('transport_lost', self.error, effect='unknown')
-        frame = await self.frames.get()
+        if self._waiter is not None:
+            raise RuntimeError('RPC channel permits one receive consumer')
+        waiter = Reply()
+        self._waiter = waiter
+        try:
+            frame = await waiter
+        finally:
+            if self._waiter is waiter:
+                self._waiter = None
+            if waiter.pending:
+                waiter.retire()
         if frame is None:
             raise RemoteError('transport_lost', self.error, effect='unknown')
         return self.parse_frame(frame)

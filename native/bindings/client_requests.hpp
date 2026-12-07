@@ -31,9 +31,11 @@ inline PyObject* admission_error(Requests::Admission admission) {
     admission == Requests::Admission::exhausted ? "RPC request identities exhausted" : "RPC in-flight request limit reached");
   return nullptr;
 }
-inline int done(PyObject* future) {
-  Owned value(PyObject_CallMethod(future, "done", nullptr));
-  return value ? PyObject_IsTrue(value.get()) : -1;
+inline int done(PyObject* reply) {
+  Owned value(PyObject_GetAttrString(reply, "pending"));
+  if(!value) return -1;
+  auto pending = PyObject_IsTrue(value.get());
+  return pending < 0 ? -1 : !pending;
 }
 inline PyObject* create(PyTypeObject* type, PyObject* args, PyObject* keywords) {
   unsigned long long limit = Requests::maximum_pending, sequence = 0;
@@ -44,8 +46,8 @@ inline PyObject* create(PyTypeObject* type, PyObject* args, PyObject* keywords) 
   if(!self) return nullptr;
   self->requests = nullptr;
   self->owner_thread = PyThreadState_GetID(PyThreadState_Get());
-  try { self->requests = new Requests(limit, sequence); }
-  catch(const std::exception& exception) { Py_DECREF(self); return error(exception); }
+  self->requests = new(std::nothrow) Requests(limit, sequence);
+  if(!self->requests) { Py_DECREF(self); return PyErr_NoMemory(); }
   return reinterpret_cast<PyObject*>(self);
 }
 inline int traverse(Client* self, visitproc visit, void* arg) {
@@ -71,15 +73,17 @@ inline PyObject* begin(Client* self, PyObject* args) {
   auto* owner = checked(self); if(!owner) return nullptr;
   auto available = owner->available(legacy != 0);
   if(available != Requests::Admission::accepted) return admission_error(available);
-  Owned future(PyObject_CallMethod(loop, "create_future", nullptr));
-  if(!future) return nullptr;
+  Owned bridge(PyImport_ImportModule("pal_shell_worker.async_reply"));
+  if(!bridge) return nullptr;
+  Owned reply(PyObject_CallMethod(bridge.get(), "new_reply", nullptr));
+  if(!reply) return nullptr;
   try {
-    const auto result = owner->begin(legacy != 0, Owned(Py_NewRef(future.get())));
+    const auto result = owner->begin(legacy != 0, Owned(Py_NewRef(reply.get())));
     if(result.result != Requests::Admission::accepted) return admission_error(result.result);
-    auto* reply = Py_BuildValue("(KKO)", static_cast<unsigned long long>(result.identity.id),
-                                static_cast<unsigned long long>(result.identity.generation), future.get());
-    if(!reply) (void)owner->finish(result.identity);
-    return reply;
+    auto* result_tuple = Py_BuildValue("(KKO)", static_cast<unsigned long long>(result.identity.id),
+                                static_cast<unsigned long long>(result.identity.generation), reply.get());
+    if(!result_tuple) (void)owner->finish(result.identity);
+    return result_tuple;
   } catch(const std::exception& exception) { return error(exception); }
 }
 inline PyObject* classify(Client* self, PyObject* arg) {
@@ -89,8 +93,8 @@ inline PyObject* classify(Client* self, PyObject* arg) {
   if(classification == Requests::Classification::waiting) {
     auto* entry = owner->get(id);
     const auto identity = Requests::Identity{id, entry->generation};
-    Owned future(Py_NewRef(entry->value.get()));
-    auto is_done = done(future.get());
+    Owned reply(Py_NewRef(entry->value.get()));
+    auto is_done = done(reply.get());
     if(is_done < 0) return nullptr;
     if(is_done) { (void)owner->complete(identity); classification = Requests::Classification::completed; }
   }
@@ -103,11 +107,11 @@ inline PyObject* settle(Client* self, PyObject* args) {
   auto* entry = owner->get(id);
   if(!entry) Py_RETURN_FALSE;
   const auto identity = Requests::Identity{id, entry->generation};
-  Owned future(Py_NewRef(entry->value.get()));
-  auto is_done = done(future.get());
+  Owned reply(Py_NewRef(entry->value.get()));
+  auto is_done = done(reply.get());
   if(is_done < 0) return nullptr;
   if(!owner->complete(identity) || is_done) Py_RETURN_FALSE;
-  Owned result(PyObject_CallMethod(future.get(), exception ? "set_exception" : "set_result", "O", value));
+  Owned result(PyObject_CallMethod(reply.get(), "publish", "Oi", value, exception));
   if(!result) return nullptr;
   Py_RETURN_TRUE;
 }
@@ -120,7 +124,7 @@ inline PyObject* finish(Client* self, PyObject* args) {
   auto is_done = done(value->get());
   if(is_done < 0) return nullptr;
   if(!is_done) {
-    Owned cancelled(PyObject_CallMethod(value->get(), "cancel", nullptr));
+    Owned cancelled(PyObject_CallMethod(value->get(), "retire", nullptr));
     if(!cancelled) return nullptr;
   }
   Py_RETURN_TRUE;
@@ -133,11 +137,11 @@ inline PyObject* fail_all(Client* self, PyObject* exception) {
     const auto identity = snapshot.ids[i];
     auto* entry = owner->get(identity.id);
     if(!entry || entry->generation != identity.generation) continue;
-    Owned future(Py_NewRef(entry->value.get()));
-    auto is_done = done(future.get());
+    Owned reply(Py_NewRef(entry->value.get()));
+    auto is_done = done(reply.get());
     if(is_done < 0) return nullptr;
     if(!owner->complete(identity) || is_done) continue;
-    Owned result(PyObject_CallMethod(future.get(), "set_exception", "O", exception));
+    Owned result(PyObject_CallMethod(reply.get(), "publish", "Oi", exception, 1));
     if(!result) return nullptr;
   }
   Py_RETURN_NONE;
@@ -158,8 +162,8 @@ inline PyObject* pending(Client* self, PyObject*) {
       const auto identity = snapshot.ids[i];
       auto* entry = self->requests->get(identity.id);
       if(!entry || entry->generation != identity.generation) continue;
-      Owned future(Py_NewRef(entry->value.get())), key(PyLong_FromUnsignedLongLong(identity.id));
-      if(!key || PyDict_SetItem(result.get(), key.get(), future.get())) return nullptr;
+      Owned reply(Py_NewRef(entry->value.get())), key(PyLong_FromUnsignedLongLong(identity.id));
+      if(!key || PyDict_SetItem(result.get(), key.get(), reply.get())) return nullptr;
     }
   }
   return result.release();

@@ -43,23 +43,39 @@ def _stream_chunks(stream, paths, start, end):
     yield decoder.decode(b"", final=True).encode("utf-8")
 
 
-def _receipt_chunks(header, paths, offsets, spans):
-    yield header
-    position = len(header)
-    for stream in _STREAMS:
+def _native_receipt_chunks(header, paths, offsets, spans, *, resident=True):
+    if resident:
+        from .host_owners import load_host
+        module = load_host()
+    else:
+        from .native_local import load_local
+        module = load_local()
+    if getattr(module, "SNAPSHOT_STREAMER_VERSION", 0) != 1:
+        raise ImportError("matching native snapshot streamer required")
+
+    def spec(stream):
         start = int(offsets.get(stream, 0))
         end = int(paths.get(stream + "_total", 0))
-        label = f"{stream} (from byte {start})" if start else stream
-        heading = f"{label}:\n".encode()
-        yield heading
-        position += len(heading)
-        begin = position
-        for chunk in _stream_chunks(stream, paths, start, end):
-            yield chunk
-            position += len(chunk)
-        spans.append((label, begin, position))
-        yield b"\n"
-        position += 1
+        path = paths.get(stream + "_path")
+        raw = None if path else paths.get(stream + "_bytes", b"")
+        return (str(path) if path else None, raw, start, end)
+
+    streamer = module.SnapshotStreamer(header, spec("stdout"), spec("stderr"))
+    try:
+        while True:
+            code, data, error = streamer.next_chunk()
+            if code == 2:
+                raise OSError(error or "native snapshot stream failed")
+            if code == 1:
+                break
+            yield data
+        spans.extend(streamer.spans())
+    finally:
+        streamer.close()
+
+
+def _receipt_chunks(header, paths, offsets, spans, *, resident=True):
+    yield from _native_receipt_chunks(header, paths, offsets, spans, resident=resident)
 
 
 async def _joined(worker):
@@ -142,7 +158,7 @@ async def materialize_delivery(owner, event, *, runtime, turn_id, call_id, budge
         # joined before returning native use evidence, including repeated cancel.
         worker = asyncio.create_task(asyncio.to_thread(
             runtime.result_snapshots.capture_chunks,
-            _receipt_chunks(header, paths, offsets, spans),
+            _receipt_chunks(header, paths, offsets, spans, resident=getattr(owner, 'resident', True)),
             call_id=call_id, lifetime=lifetime, coverage=SHELL_SNAPSHOT_COVERAGE,
         ))
         ref, cancelled = await _joined(worker)

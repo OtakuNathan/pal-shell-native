@@ -1,4 +1,4 @@
-"""Request/Future ownership, stale handshake cleanup and GC at the RPC ABI."""
+"""Native retained reply ownership, stale handshake cleanup and GC at the RPC ABI."""
 import asyncio
 import gc
 from pathlib import Path
@@ -7,9 +7,10 @@ import sys
 import unittest
 import weakref
 import _pal_shell_rpc as wire
-from pal_shell_worker.client import Connection
 from pal_shell_worker.protocol import RemoteError, encode
 
+Connection = runpy.run_path(str(Path(__file__).parent / 'oracles/client_requests.py'),
+                           run_name='pal_shell_worker._client_requests_oracle')['Connection']
 Oracle = runpy.run_path(str(Path(__file__).parent / 'oracles/client.py'),
                        run_name='pal_shell_worker._client_oracle')['Connection']
 
@@ -20,24 +21,24 @@ class ClientRequestTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_legacy_generation_and_detached_pending_view(self):
         owner = wire.ClientRequests()
-        identifier, generation, future = self.begin(owner, True)
+        identifier, generation, reply = self.begin(owner, True)
         self.assertEqual((identifier, generation), (0, 1))
         with self.assertRaisesRegex(RuntimeError, 'legacy handshake'):
             self.begin(owner, True)
         self.assertTrue(owner.settle(identifier, 'first'))
         self.assertFalse(owner.settle(identifier, 'duplicate'))
-        self.assertEqual(await future, 'first')
+        self.assertEqual(await reply, 'first')
         self.assertTrue(owner.finish(identifier, generation))
-        second, replacement, future = self.begin(owner, True)
+        second, replacement, reply = self.begin(owner, True)
         self.assertEqual((second, replacement), (0, 2))
         self.assertFalse(owner.finish(identifier, generation))
-        self.assertFalse(future.done())
+        self.assertTrue(reply.pending)
         view = owner.pending()
-        self.assertIs(view.pop(0), future)
+        self.assertIs(view.pop(0), reply)
         self.assertEqual(owner.count(), 1)
         self.assertTrue(owner.finish(second, replacement))
-        self.assertTrue(future.cancelled())
-        identifier, generation, future = self.begin(owner)
+        self.assertEqual(reply.read()[0], 2)
+        identifier, generation, reply = self.begin(owner)
         self.assertEqual(identifier, 3)
         owner.finish(identifier, generation)
 
@@ -58,9 +59,9 @@ class ClientRequestTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelled_and_unexpected_classification(self):
         owner = wire.ClientRequests()
-        identifier, generation, future = self.begin(owner)
+        identifier, generation, reply = self.begin(owner)
         self.assertEqual(owner.classify(identifier), 0)
-        future.cancel()
+        reply.retire()
         self.assertEqual(owner.classify(identifier), 1)
         self.assertFalse(owner.settle(identifier, 'late'))
         self.assertTrue(owner.finish(identifier, generation))
@@ -71,27 +72,28 @@ class ClientRequestTests(unittest.IsolatedAsyncioTestCase):
         owner = wire.ClientRequests()
         requests = [self.begin(owner) for _ in range(4)]
         owner.settle(requests[0][0], 'confirmed')
-        requests[1][2].cancel()
+        requests[1][2].retire()
         failure = RuntimeError('lost')
         owner.fail_all(failure)
         owner.fail_all(RuntimeError('duplicate close'))
         self.assertTrue(owner.closed)
-        self.assertEqual(requests[0][2].result(), 'confirmed')
-        self.assertTrue(requests[1][2].cancelled())
-        for identifier, generation, future in requests[2:]:
-            self.assertIs(future.exception(), failure)
+        self.assertEqual(requests[0][2].read(), (1, 'confirmed'))
+        self.assertEqual(requests[1][2].read()[0], 2)
+        for identifier, generation, reply in requests[2:]:
+            self.assertEqual(reply.read()[0], 3)
+            self.assertIs(reply.read()[1], failure)
         with self.assertRaisesRegex(RuntimeError, 'closed'):
             self.begin(owner)
         for identifier, generation, _ in requests:
             owner.finish(identifier, generation)
         self.assertEqual(owner.count(), 0)
 
-    async def test_future_owner_cycle_is_visible_to_gc(self):
+    async def test_reply_owner_cycle_is_visible_to_gc(self):
         owner = wire.ClientRequests()
-        _, _, future = self.begin(owner)
-        future.add_done_callback(lambda _, owner=owner: None)
-        reference = weakref.ref(future)
-        del owner, future
+        _, _, reply = self.begin(owner)
+        owner.settle(1, owner)
+        reference = weakref.ref(reply)
+        del owner, reply
         gc.collect()
         self.assertIsNone(reference())
 
@@ -107,13 +109,13 @@ class ClientRequestTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cross_thread_cannot_settle_retire_or_remove_waiters(self):
         owner = wire.ClientRequests()
-        identifier, generation, future = self.begin(owner)
+        identifier, generation, reply = self.begin(owner)
         for method, args in ((owner.retire, ()), (owner.settle, (identifier, 'foreign')),
                              (owner.finish, (identifier, generation)), (owner.fail_all, (RuntimeError('foreign'),))):
             with self.assertRaisesRegex(RuntimeError, 'owner thread'):
                 await asyncio.to_thread(method, *args)
         self.assertFalse(owner.closed)
-        self.assertFalse(future.done())
+        self.assertTrue(reply.pending)
         self.assertEqual(owner.count(), 1)
         owner.finish(identifier, generation)
 
@@ -141,11 +143,11 @@ class ClientDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unsolicited_id_fails_waiters_before_channel_close(self):
         client = self.connection()
-        identifier, generation, future = self.begin(client)
+        identifier, generation, reply = self.begin(client)
         client._frame(self.reply(identifier + 1, {'ok': True}))
         self.assertTrue(client.closed)
-        self.assertEqual(future.exception().code, 'invalid_response')
-        self.assertIn('Unexpected', str(future.exception()))
+        self.assertEqual(reply.read()[1].code, 'invalid_response')
+        self.assertIn('Unexpected', str(reply.read()[1]))
         client._requests.finish(identifier, generation)
         await client.close()
 
@@ -156,9 +158,9 @@ class ClientDeliveryTests(unittest.IsolatedAsyncioTestCase):
         frame = self.reply(first[0], {'ok': True})
         client._frame(frame)
         client._frame(frame)
-        self.assertEqual(first[2].result(), {'ok': True})
-        self.assertEqual(second[2].exception().code, 'invalid_response')
-        self.assertIn('Duplicate', str(second[2].exception()))
+        self.assertEqual(first[2].read()[1], {'ok': True})
+        self.assertEqual(second[2].read()[1].code, 'invalid_response')
+        self.assertIn('Duplicate', str(second[2].read()[1]))
         for identifier, generation, _ in (first, second):
             client._requests.finish(identifier, generation)
         await client.close()
@@ -170,21 +172,21 @@ class ClientDeliveryTests(unittest.IsolatedAsyncioTestCase):
         second = self.begin(client)
         client._frame(self.reply(first[0], {'old': True}))
         self.assertFalse(client.closed)
-        self.assertFalse(second[2].done())
+        self.assertTrue(second[2].pending)
         payload = wire.respond(wire.pack(b'request'), encode({'confirmed': True}))
         client._response(second[0], payload, '')
         client._response(second[0], b'invalid', 'late duplicate failure')
-        self.assertEqual(second[2].result(), {'confirmed': True})
+        self.assertEqual(second[2].read()[1], {'confirmed': True})
         client._requests.finish(*second[:2])
         await client.close()
 
     async def test_malformed_raw_frame_fails_all_with_original_error(self):
         client = self.connection()
-        identifier, generation, future = self.begin(client)
+        identifier, generation, reply = self.begin(client)
         client._frame(b'invalid')
         self.assertTrue(client.closed)
-        self.assertIsInstance(future.exception(), RemoteError)
-        self.assertEqual(future.exception().code, 'invalid_frame')
+        self.assertIsInstance(reply.read()[1], RemoteError)
+        self.assertEqual(reply.read()[1].code, 'invalid_frame')
         client._requests.finish(identifier, generation)
         await client.close()
 
@@ -215,7 +217,7 @@ class ClientOracleTests(unittest.IsolatedAsyncioTestCase):
             client.reader = asyncio.create_task(client._receive())
         tasks, snapshots = [], []
         async def tick():
-            for _ in range(4):
+            for _ in range(8):
                 await asyncio.sleep(0)
             results = []
             for task in tasks:

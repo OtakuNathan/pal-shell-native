@@ -103,6 +103,9 @@ class PassivePackaging(unittest.TestCase):
             def write(include_observation, include_host=True):
                 with ZipFile(wheel, 'w') as archive:
                     archive.writestr('_pal_shell_rpc.fixture.so', b'rpc-fixture')
+                    archive.writestr('_pal_shell_service.fixture.so', b'service-fixture')
+                    archive.writestr('_pal_shell_local.fixture.so', b'local-fixture')
+                    archive.writestr('pal_shell_bridge/__init__.py', b'')
                     if include_host:
                         archive.writestr('_pal_shell_host.fixture.so', b'host-fixture')
                     archive.writestr('pal_shell_worker/__init__.py', b'')
@@ -122,6 +125,8 @@ class PassivePackaging(unittest.TestCase):
             native_path = dest / 'backend/linux-x86_64/cpython-313/_pal_shell_observation.fixture.so'
             self.assertEqual(native_path.read_bytes(), b'observation-fixture')
             self.assertEqual((native_path.parent / '_pal_shell_host.fixture.so').read_bytes(), b'host-fixture')
+            self.assertEqual((native_path.parent / '_pal_shell_service.fixture.so').read_bytes(), b'service-fixture')
+            self.assertEqual((native_path.parent / '_pal_shell_local.fixture.so').read_bytes(), b'local-fixture')
 
 
 if __name__ == '__main__':

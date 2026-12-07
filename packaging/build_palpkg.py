@@ -39,8 +39,10 @@ def stage_wheel(wheel, destination, version):
         names = archive.namelist()
         rpc = [name for name in names if "/" not in name and name.startswith("_pal_shell_rpc.") and name.endswith(".so")]
         host = [name for name in names if "/" not in name and name.startswith("_pal_shell_host.") and name.endswith(".so")]
+        service = [name for name in names if "/" not in name and name.startswith("_pal_shell_service.") and name.endswith(".so")]
+        local = [name for name in names if "/" not in name and name.startswith("_pal_shell_local.") and name.endswith(".so")]
         observation = [name for name in names if "/" not in name and name.startswith("_pal_shell_observation.") and name.endswith(".so")]
-        if len(rpc) != 1 or len(observation) != 1 or len(host) != 1 or not any(name.startswith("pal_shell_worker/") for name in names):
+        if len(rpc) != 1 or len(observation) != 1 or len(host) != 1 or len(service) != 1 or len(local) != 1 or not any(name.startswith("pal_shell_worker/") for name in names) or "pal_shell_bridge/__init__.py" not in names:
             raise ValueError(f"wheel lacks its native host dependencies: {wheel.name}")
         executable = platform_root / "pal-shell-local-worker"
         engine_bytes = archive.read("libexec/pal-shell-local-worker")
@@ -55,7 +57,7 @@ def stage_wheel(wheel, destination, version):
                 continue
             if relative.parts[0] == "pal_shell_native_licenses":
                 path = destination / "backend" / name
-            elif (name in rpc or name in observation or name in host or relative.parts[0] == "pal_shell_worker"
+            elif (name in rpc or name in observation or name in host or name in service or name in local or relative.parts[0] in {"pal_shell_worker", "pal_shell_bridge"}
                   or relative.parts[0].endswith((".libs", ".dylibs"))):
                 path = hub / name
             else:

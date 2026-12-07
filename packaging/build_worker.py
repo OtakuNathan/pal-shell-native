@@ -10,7 +10,7 @@ import sys
 root = Path(__file__).resolve().parent
 subprocess.run([sys.executable, '-m', 'PyInstaller', '--clean', '--noconfirm', '--onedir',
     '--name', 'pal-shell-worker', '--hidden-import', '_pal_shell_runtime',
-    '--hidden-import', '_pal_shell_rpc', '--collect-all', 'pal_shell_worker',
+    '--hidden-import', '_pal_shell_rpc', '--hidden-import', '_pal_shell_service', '--collect-all', 'pal_shell_worker', '--collect-all', 'pal_shell_bridge',
     str(root / 'worker_entry.py')], check=True)
 
 # Keep the root monitor separate from the user service; installation never elevates it.

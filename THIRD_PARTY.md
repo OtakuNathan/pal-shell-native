@@ -12,6 +12,7 @@ the wheel in `pal_shell_native_licenses`.
 | [Jacquard](https://github.com/OtakuNathan/Jacquard) | `d5296bb0dff255f929968d741efe7b69e44f3f0c` | No license declaration found in the pinned archive; upstream clarification required before release |
 | [Lease](https://github.com/OtakuNathan/lease) | `f99738a73fdfef0fcd3684b6e63e746273283345` | MIT; bundled `lease-LICENSE` in the native profile |
 | [libuv](https://github.com/libuv/libuv) | `v1.50.0` | See bundled libuv LICENSE (MIT and component notices) |
+| OpenSSL crypto provider | Build-platform OpenSSL (reported by CMake); dynamically linked | Apache-2.0 for OpenSSL 3; preserve provider notices when repairing/bundling release wheels |
 | [Pal file engine](https://github.com/OtakuNathan/Pal) | Exact revision and source hashes in `pal_shell_worker/_file_core/SOURCE.json` | MIT; bundled `_file_core/LICENSE` |
 
 Jacquard is now a checksum-pinned build dependency for the common Worker journal

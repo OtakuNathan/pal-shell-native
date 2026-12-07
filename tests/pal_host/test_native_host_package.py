@@ -39,14 +39,22 @@ def exercise(tmp_path, artifact):
         PackageService(root).install(artifact)
         handle = compose_runtime(wizard=wizard, registration=provisioned.registration,
                                  database=provisioned.database, native_core=True)
-        assert isinstance(handle.core, NativeCoreHost)
-        assert handle.native_profile.execution and handle.native_profile.model_required
-        runtime = handle.core.context.execution_runtime
-        assert runtime.shell_owner.local_engine.process.poll() is None
-        assert runtime.shell_owner.core is handle.core
-        assert not hasattr(handle.core, 'main_loop')
-        app = PalRuntimeApp(handle)
-        task = asyncio.create_task(app.run(), name='private.shell-native-host')
+        try:
+            assert isinstance(handle.core, NativeCoreHost)
+            assert handle.native_profile.execution and handle.native_profile.model_required
+            runtime = handle.core.context.execution_runtime
+            if not hasattr(runtime, 'shell_owner'):
+                diagnostic = handle.plugin_host.inspect_plugin('remote')
+                raise AssertionError(f'Native shell plugin did not attach: {diagnostic}')
+            assert runtime.shell_owner.local_engine.process.poll() is None
+            assert runtime.shell_owner.core is handle.core
+            assert not hasattr(handle.core, 'main_loop')
+            app = PalRuntimeApp(handle)
+            task = asyncio.create_task(app.run(), name='private.shell-native-host')
+        except BaseException:
+            await handle.stop_async()
+            await handle.core.close_async()
+            raise
         try:
             async with asyncio.timeout(20):
                 while not handle.core.bridge.snapshot()['serving'] or not handle.core._started:

@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from pal_shell_worker.protocol import RemoteError
+from pal_shell_worker.async_reply import Reply
 
 
 class _Scope:
@@ -17,7 +18,7 @@ class RequestAdmission:
             raise RemoteError('native_incompatible', 'Hub requires matching native Slot request owners')
         self.native = native.SlotRequests(capacity, queue_limit)
         self.timeout = timeout
-        self._waiters = {}  # ABI Future references only; native owns order/state.
+        self._waiters = {}  # Presentation associations only; native owns order/state.
 
     @property
     def capacity(self):
@@ -70,9 +71,9 @@ class RequestAdmission:
 
     def _wake(self, token):
         while token:
-            future = self._waiters.get(token)
-            if future is not None and not future.done():
-                future.set_result(True)
+            reply = self._waiters.get(token)
+            if reply is not None and reply.pending:
+                reply.publish(True)
                 return
             token = self.native.cancel_permit(token)
 
@@ -91,9 +92,9 @@ class RequestAdmission:
             if decision not in (0, 1):
                 raise RuntimeError('invalid native request admission state')
             if decision == 1:
-                future = asyncio.get_running_loop().create_future()
-                self._waiters[token] = future
-                if not await asyncio.wait_for(future, self.timeout):
+                reply = Reply()
+                self._waiters[token] = reply
+                if not await asyncio.wait_for(reply.wait(), self.timeout):
                     raise RemoteError('backend_unavailable', 'Target detached while queued; no request was sent')
             if not self.native.acknowledge(token):
                 raise RuntimeError('native request grant is no longer current')
@@ -114,9 +115,9 @@ class RequestAdmission:
 
     def close(self):
         for token in self.native.close():
-            future = self._waiters.get(token)
-            if future is not None and not future.done():
-                future.set_result(False)
+            reply = self._waiters.get(token)
+            if reply is not None and reply.pending:
+                reply.publish(False)
 
     @asynccontextmanager
     async def permit(self, scope=None):

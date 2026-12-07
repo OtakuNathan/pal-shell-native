@@ -305,7 +305,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(any(c.get('origin_turn') == turn_id for c in self.owner.shell.operation_context.values()))
                     self.assertIn(main_sid, self.owner.sessions)
                     self.assertEqual((await self.owner.shell.observe(main_sid))['status'], 'running')
-                    self.assertEqual(len(self.worker.outputs), 1)  # Only main-owned output remains.
+                    self.assertEqual(self.worker.output_count, 1)  # Only main-owned output remains.
                     self.assertFalse(self.core.state.active_turns)
                 finally:
                     offline = False
@@ -322,7 +322,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(sid, self.owner.shell.tickets)
         self.assertNotIn('temporary-release', self.owner.retiring_transient_turns)
         self.assertFalse(self.owner.transient_retirement_tasks)
-        self.assertFalse(self.worker.outputs)
+        self.assertEqual(self.worker.output_count, 0)
 
     async def test_transient_termination_confirmation_loss_is_reconciled_after_reconnect(self):
         from unittest.mock import patch
@@ -360,7 +360,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(controls[0], self.owner.shell.operations)
             self.assertFalse(self.owner.shell.operation_context)
             self.assertFalse(self.owner.has_work)
-            self.assertFalse(self.worker.outputs)
+            self.assertEqual(self.worker.output_count, 0)
         finally:
             offline = False
             self.port.request = original
@@ -578,7 +578,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(.01)
             self.assertFalse(release.done())
             self.assertTrue(paths[0].exists())
-            self.assertTrue(self.worker.outputs)
+            self.assertGreater(self.worker.output_count, 0)
         finally:
             gate.set()
             result = await task
@@ -588,7 +588,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.snapshot_refs)
         self.assertIn(b'retained', Path(result.snapshot_refs[0].path).read_bytes())
         self.assertFalse(paths[0].exists())
-        self.assertFalse(self.worker.outputs)
+        self.assertEqual(self.worker.output_count, 0)
 
     async def test_output_download_resumes_validated_prefix_after_failure(self):
         shell = self.owner.shell
@@ -703,7 +703,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.structured['target'], 1)
         self.assertIn('remote', result.text)
         await asyncio.gather(*tuple(self.runtime.shell_owner.observations.acking.values()))
-        self.assertFalse(self.worker.outputs)
+        self.assertEqual(self.worker.output_count, 0)
         self.assertFalse(self.owner.shell.remote_work)
         self.owner.detach_remote(self.port)
         local = await self.tool('run_shell', cmd='printf local')
@@ -979,12 +979,9 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         shell = self.owner.shell
         raw = await shell.run('sleep .05; printf final', target=1, wait_ms=0, load_output=False)
         ticket = shell.tickets[raw['session_id']]
-        old = self.worker.operations[ticket.operation_id].result
-        async with asyncio.timeout(3):
-            while not self.worker.events:
-                await asyncio.sleep(.001)
-        terminal = next(e['result'] for e in self.worker.events.values()
-                        if e['result']['execution_id'] == ticket.operation_id)
+        old = (await self.port.request(1, 'query', {'operation_id': ticket.operation_id}, ticket.epoch))['result']
+        page = await self.port.request(1, 'events', {'after': 0, 'wait_ms': 5000}, ticket.epoch)
+        terminal = next(e['result'] for e in page['events'] if e['result']['execution_id'] == ticket.operation_id)
         shell._adopt(ticket, terminal)
         result = shell._adopt(ticket, old)
         self.assertEqual(result['status'], 'exited')
@@ -996,14 +993,12 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         shell = self.owner.shell
         raw = await shell.run('sleep .05; printf final', target=1, wait_ms=0, load_output=False)
         sid = raw['session_id']
-        async with asyncio.timeout(3):
-            while not self.worker.events:
-                await asyncio.sleep(.001)
+        await self.port.request(1, 'events', {'after': 0, 'wait_ms': 5000}, raw['runtime_epoch'])
         original = self.port.request
         entered, proceed = asyncio.Event(), asyncio.Event()
         async def hold_query(target, method, params, epoch=None, *, binding=''):
             result = await original(target, method, params, epoch, binding=binding)
-            if method == 'query':
+            if method == 'query' or (method == 'session' and params.get('action') == 'read'):
                 entered.set()
                 await proceed.wait()
             return result
@@ -1036,7 +1031,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         entered, proceed = asyncio.Event(), asyncio.Event()
         async def hold_query(target, method, params, epoch=None, *, binding=''):
             result = await original(target, method, params, epoch, binding=binding)
-            if method == 'query' and epoch == raw['runtime_epoch']:
+            if (method == 'query' or (method == 'session' and params.get('action') == 'read')) and epoch == raw['runtime_epoch']:
                 entered.set()
                 await proceed.wait()
             return result
@@ -1073,7 +1068,11 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
             if method == 'query' and not failed:
                 failed = True
                 raise RemoteFailure('connection_unavailable', 'Read was not sent', effect='not_started')
-            return await original(target, method, params, epoch, binding=binding)
+            result = await original(target, method, params, epoch, binding=binding)
+            if method == 'submit':
+                # A lost first receipt forces the real read-only reconciliation.
+                return {'operation_id': params['operation_id'], 'state': 'pending', 'result': None, 'error': None}
+            return result
         self.port.request = fail_query
         count = self.path / 'query-count'
         with self.assertRaises(RemoteFailure) as caught:
@@ -1081,7 +1080,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.effect, 'unknown')
         oid = caught.exception.operation_id
         self.assertIn(oid, self.owner.shell.operations)
-        await asyncio.wait_for(self.worker.operations[oid].done.wait(), 3)
+        self.assertGreater(self.worker.operation_index.generation(oid), 0)
         recovered = await self.owner.shell.reconcile(oid)
         loaded = await self.owner.shell.materialize(recovered)
         self.assertEqual(loaded['stdout'], 'retained')
@@ -1124,7 +1123,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('recovered', result.text)
         self.assertEqual(count.read_text(), 'once\n')
         await asyncio.gather(*tuple(self.owner.observations.acking.values()))
-        self.assertFalse(self.worker.outputs)
+        self.assertEqual(self.worker.output_count, 0)
         self.assertFalse(self.hub.slots[1].execution.operations)
 
     async def test_local_output_capacity_failure_is_honest_and_never_reexecutes(self):
@@ -1142,13 +1141,13 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('shell_recover_output', result.text)
         await asyncio.sleep(0)
         self.assertTrue(self.owner.pending)
-        self.assertTrue(self.worker.outputs)
+        self.assertGreater(self.worker.output_count, 0)
         recovered = await self.runtime.execute_tool_async(new_tool_call(name='call_tool', args={'name': 'read_shell_session', 'args': {'output_ref': call.call_id}}), turn_id='origin')
         self.assertIn('retained', recovered.text)
         self.assertEqual(count.read_text(), 'one\n')
         await asyncio.gather(*tuple(self.owner.observations.acking.values()))
         self.assertFalse(self.owner.pending)
-        self.assertFalse(self.worker.outputs)
+        self.assertEqual(self.worker.output_count, 0)
 
     async def test_detach_preserves_pty_and_reconnect(self):
         result = await self.tool('run_shell', cmd='read -r x; printf "got:%s" "$x"', target=1, tty=True, wait_ms=0)
@@ -1168,7 +1167,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(read.ok, read.text)
         self.assertIn('got:hello', read.text)
         await asyncio.gather(*tuple(self.runtime.shell_owner.observations.acking.values()))
-        self.assertFalse(self.worker.outputs)
+        self.assertEqual(self.worker.output_count, 0)
 
     async def test_targeted_list_refreshes_only_selected_target_and_summary_is_compact(self):
         from types import SimpleNamespace
@@ -1254,7 +1253,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
             plugin.close()
 
             self.assertEqual(process.returncode, 0)
-            self.assertTrue(self.worker.outputs)
+            self.assertGreater(self.worker.output_count, 0)
             self.assertIn(sid, self.owner.shell.tickets)
             plugin.start()
             result = await self.tool('call_tool', name='write_shell_session', args={'session_id': sid, 'text': 'yes\n'})
@@ -1451,4 +1450,4 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(released.structured['status'], 'released')
         self.assertNotIn(sid, self.owner.sessions)
         await asyncio.gather(*tuple(self.runtime.shell_owner.observations.acking.values()))
-        self.assertFalse(self.worker.outputs)
+        self.assertEqual(self.worker.output_count, 0)

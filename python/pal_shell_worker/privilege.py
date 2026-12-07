@@ -65,7 +65,9 @@ async def execute_privileged(worker, op):
         if args['action'] == 'shutdown':
             # Admission and the busy check have no intervening await.
             worker.draining = True
-            if worker.reservations or worker.outputs or any(x.state == 'pending' and x is not op for x in worker.operations.values()):
+            portal = getattr(worker, '_portal', None)
+            native_busy = bool(portal and any(portal.native.counts()[:3]))
+            if native_busy or worker.reservations or worker.outputs or any(x.state == 'pending' and x is not op for x in worker.operations.values()):
                 worker.draining = False
                 raise RemoteError('target_busy', 'Active tasks, unresolved operations or undelivered outputs prevent shutdown')
             if sys.platform.startswith('linux'):

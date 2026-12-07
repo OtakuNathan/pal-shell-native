@@ -21,6 +21,8 @@
 
 #include "rpc_transport.h"
 #include "native/bindings/client_requests.hpp"
+#include "native/bindings/retained_reply.hpp"
+#include "native/domain/flow_failure.hpp"
 
 namespace {
 namespace ff = flux_foundry;
@@ -32,30 +34,32 @@ struct Input { int fd; Bytes request; int timeout; uv_loop_t* loop; };
 struct Io {
     uv_poll_t poll{};
     uv_timer_t timer{};
-    int fd = -1, closing = 0;
-    bool finished = false, poll_ready = false, timer_ready = false;
+    int fd = -1;
+    pal::shell::domain::RpcExchangeLifecycle lifecycle{};
     Bytes write, read;
     std::size_t sent = 0, expected = 4;
-    std::exception_ptr error;
+    std::string error;
     ff::extension::external_async_callback_fp_t callback = nullptr;
     void* user = nullptr;
     ~Io() { if (fd >= 0) ::close(fd); }
-    static void closed(uv_handle_t* h) {
+    static void closed(uv_handle_t* h) noexcept {
         auto* s = static_cast<Io*>(h->data);
-        if (--s->closing == 0) s->callback(s->user);
+        (void)s->lifecycle.handle_closed();
+        if (s->lifecycle.closed()) s->callback(s->user);
     }
     void finish(const char* message = nullptr) noexcept {
-        if (finished) return;
-        finished = true;
-        if (message) {
-            try { throw std::runtime_error(message); } catch (...) { error = std::current_exception(); }
+        if (lifecycle.closing_or_closed()) return;
+        const auto handles = lifecycle.open_handles();
+        if (message && error.empty()) {
+            try { error.assign(message); } catch (...) {}
         }
-        closing = static_cast<int>(poll_ready) + static_cast<int>(timer_ready);
-        if (poll_ready) { uv_poll_stop(&poll); uv_close(reinterpret_cast<uv_handle_t*>(&poll), closed); }
-        if (timer_ready) { uv_timer_stop(&timer); uv_close(reinterpret_cast<uv_handle_t*>(&timer), closed); }
-        if (!closing) callback(user);
+        (void)lifecycle.begin_close();
+        if (handles >= 1) { uv_poll_stop(&poll); uv_close(reinterpret_cast<uv_handle_t*>(&poll), closed); }
+        if (handles >= 2) { uv_timer_stop(&timer); uv_close(reinterpret_cast<uv_handle_t*>(&timer), closed); }
+        if (lifecycle.closed()) callback(user);
     }
     void progress(int status, int events) noexcept {
+        if (lifecycle.closing_or_closed()) return;
         if (status < 0) { finish(uv_strerror(status)); return; }
         if ((events & UV_WRITABLE) && sent < write.size()) {
 #ifdef MSG_NOSIGNAL
@@ -96,18 +100,19 @@ struct SocketExchange {
     static int init_ctx(context_t* c, Input* in) noexcept {
         c->loop = in->loop; c->timeout = in->timeout;
         try {
-            auto owned = std::make_unique<Io>();
-            auto& s = *owned;
-            s.fd = dup(in->fd);
-            if (s.fd < 0 || fcntl(s.fd, F_SETFL, fcntl(s.fd, F_GETFL) | O_NONBLOCK) < 0) return -1;
+            auto owned = std::unique_ptr<Io>(new(std::nothrow) Io());
+            if (!owned) return -1;
+            auto* s = owned.get();
+            s->fd = dup(in->fd);
+            if (s->fd < 0 || fcntl(s->fd, F_SETFL, fcntl(s->fd, F_GETFL) | O_NONBLOCK) < 0) return -1;
 #ifdef SO_NOSIGPIPE
-            int yes = 1; setsockopt(s.fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+            int yes = 1; setsockopt(s->fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
 #endif
             auto size = in->request.size();
             if (!size || size > max_frame) return -1;
-            s.write = {static_cast<unsigned char>(size >> 24), static_cast<unsigned char>(size >> 16),
+            s->write = {static_cast<unsigned char>(size >> 24), static_cast<unsigned char>(size >> 16),
                        static_cast<unsigned char>(size >> 8), static_cast<unsigned char>(size)};
-            s.write.insert(s.write.end(), in->request.begin(), in->request.end());
+            s->write.insert(s->write.end(), in->request.begin(), in->request.end());
             c->state = owned.release();
             return 0;
         } catch (...) { return -1; }
@@ -119,17 +124,19 @@ struct SocketExchange {
         auto* s = c->state; s->callback = callback; s->user = user;
         int code = uv_poll_init(c->loop, &s->poll, s->fd);
         if (code) { s->finish(uv_strerror(code)); return 0; }
-        s->poll_ready = true; s->poll.data = s;
+        (void)s->lifecycle.handle_init(); s->poll.data = s;
         code = uv_timer_init(c->loop, &s->timer);
         if (code) { s->finish(uv_strerror(code)); return 0; }
-        s->timer_ready = true; s->timer.data = s;
+        (void)s->lifecycle.handle_init(); s->timer.data = s;
+        (void)s->lifecycle.ready();
         code = uv_timer_start(&s->timer, [](uv_timer_t* t) { static_cast<Io*>(t->data)->finish("RPC timed out"); }, c->timeout, 0);
         if (code) s->finish(uv_strerror(code)); else s->progress(0, UV_WRITABLE);
         return 0;
     }
 };
-using Result = ff::result_t<Bytes, std::exception_ptr>;
-struct Receiver { using value_type = Result; std::unique_ptr<Result>* result; void emplace(Result&& r) noexcept { result->reset(new Result(std::move(r))); } };
+struct ExchangeOutcome { Bytes bytes; std::string error; };
+using Result = ff::result_t<ExchangeOutcome, std::exception_ptr>;
+struct Receiver { using value_type = Result; std::unique_ptr<Result>* result; void emplace(Result&& r) noexcept { result->reset(new(std::nothrow) Result(std::move(r))); } };
 #endif
 PyObject* failure(const std::exception& e) { PyErr_SetString(PyExc_RuntimeError, e.what()); return nullptr; }
 PyObject* pack(PyObject*, PyObject* arg) {
@@ -182,34 +189,50 @@ PyObject* exchange_frame(PyObject*, PyObject* args) {
     Bytes frame, output;
     try { frame.assign(raw, raw + count); }
     catch (const std::exception& e) { return failure(e); }
-    std::exception_ptr error;
+    std::string error_text;
     auto* saved = PyEval_SaveThread();
     try {
         uv_loop_t loop{};
-        if (uv_loop_init(&loop)) throw std::runtime_error("RPC loop initialization failed");
-        std::unique_ptr<Result> result;
-        auto bp = ff::make_blueprint<Input>() | ff::await_external_async<SocketExchange>()
-            | ff::then([](typename ff::extension::external_async_awaitable<SocketExchange>::async_result_type&& in) -> Result {
-                if (in.has_error()) return Result(ff::error_tag, in.error());
-                auto s = std::move(in).value();
-                if (s->error) return Result(ff::error_tag, s->error);
-                Bytes response(s->read.begin() + 4, s->read.end());
-                auto value = portal::rpc::detail::decode_response(response);
-                if (value.kind() != portal::rpc::value_kind::string) throw std::runtime_error("invalid shell RPC response");
-                return Result(ff::value_tag, Bytes(value.string_data(), value.string_data() + value.string_size()));
-            }) | ff::end();
-        auto blueprint = ff::make_lite_ptr<decltype(bp)>(std::move(bp));
-        ff::flow_runner<decltype(bp), Receiver> runner(blueprint, ff::make_lite_ptr<ff::flow_controller>(), Receiver{&result});
-        runner(Input{fd, std::move(frame), timeout, &loop});
-        uv_run(&loop, UV_RUN_DEFAULT);
-        const int close_error = uv_loop_close(&loop);
-        if (close_error || !result) throw std::runtime_error("RPC loop did not drain");
-        if (result->has_error()) std::rethrow_exception(result->error());
-        output = std::move(*result).value();
-    } catch (...) { error = std::current_exception(); }
+        if (uv_loop_init(&loop)) {
+            error_text = "RPC loop initialization failed";
+        } else {
+            std::unique_ptr<Result> result;
+            auto bp = ff::make_blueprint<Input>() | ff::await_external_async<SocketExchange>()
+                | ff::then([](typename ff::extension::external_async_awaitable<SocketExchange>::async_result_type&& in) noexcept -> Result {
+                    try {
+                        if (in.has_error()) return Result(ff::value_tag, ExchangeOutcome{{}, "RPC exchange failed"});
+                        auto s = std::move(in).value();
+                        if (!s->error.empty()) return Result(ff::value_tag, ExchangeOutcome{{}, std::move(s->error)});
+                        Bytes response(s->read.begin() + 4, s->read.end());
+                        auto value = portal::rpc::detail::decode_response(response);
+                        if (value.kind() != portal::rpc::value_kind::string) return Result(ff::value_tag, ExchangeOutcome{{}, "invalid shell RPC response"});
+                        return Result(ff::value_tag, ExchangeOutcome{Bytes(value.string_data(), value.string_data() + value.string_size()), {}});
+                    } catch (const std::exception& e) {
+                        try { return Result(ff::value_tag, ExchangeOutcome{{}, e.what()}); } catch (...) { return Result(ff::error_tag, std::current_exception()); }
+                    } catch (...) {
+                        return Result(ff::error_tag, std::current_exception());
+                    }
+                }) | ff::end();
+            auto blueprint = ff::make_lite_ptr<decltype(bp)>(std::move(bp));
+            ff::flow_runner<decltype(bp), Receiver> runner(blueprint, ff::make_lite_ptr<ff::flow_controller>(), Receiver{&result});
+            runner(Input{fd, std::move(frame), timeout, &loop});
+            uv_run(&loop, UV_RUN_DEFAULT);
+            const int close_error = uv_loop_close(&loop);
+            if (close_error || !result) error_text = "RPC loop did not drain";
+            else if (result->has_error()) error_text = "RPC exchange failed";
+            else {
+                auto outcome = std::move(*result).value();
+                if (!outcome.error.empty()) error_text = std::move(outcome.error);
+                else output = std::move(outcome.bytes);
+            }
+        }
+    } catch (const std::exception& e) { error_text = e.what(); }
+    catch (...) { error_text = "RPC exchange failed"; }
     PyEval_RestoreThread(saved);
-    try { if (error) std::rethrow_exception(error); }
-    catch (const std::exception& e) { return failure(e); }
+    if (!error_text.empty()) {
+        PyErr_SetString(PyExc_RuntimeError, error_text.c_str());
+        return nullptr;
+    }
     return PyBytes_FromStringAndSize(reinterpret_cast<const char*>(output.data()), output.size());
 }
 #endif
@@ -233,6 +256,6 @@ PyModuleDef definition = {PyModuleDef_HEAD_INIT, "_pal_shell_rpc", "Portal shell
 }
 PyMODINIT_FUNC PyInit__pal_shell_rpc() {
     auto* module = PyModule_Create(&definition);
-    if(module && shell_client::register_type(module)) { Py_DECREF(module); return nullptr; }
+    if(module && (shell_reply::register_type(module) || shell_client::register_type(module))) { Py_DECREF(module); return nullptr; }
     return module;
 }

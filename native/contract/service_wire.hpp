@@ -16,14 +16,15 @@ struct SessionWire {
 struct OperationWire {
   std::string epoch;
   std::string operation;
+  std::uint32_t wait_ms = 0;
 };
 struct OutputWire {
   std::string epoch;
   w::option<std::uint64_t> local{};
   w::option<std::string> remote{};
 };
-// Ordinary process intent, not an authorization grant. These are staged
-// schema declarations only; no dispatch backend or privilege field exists.
+// Ordinary process intent, separate from protected authorization grants.
+// The matched native Worker dispatches these owning Portal records.
 struct SubmitWire {
   OperationWire identity;
   std::string command;
@@ -60,11 +61,13 @@ struct ReadOutputWire {
   std::uint8_t stream = 0;
   std::uint64_t offset = 0;
   std::uint32_t max_bytes = 0;
+  std::string snapshot_proof;
 };
 struct OutputChunkWire {
   std::uint64_t offset = 0;
   std::string bytes;
   bool eof = false;
+  std::uint64_t total = 0;
 };
 struct SnapshotWire {
   SessionWire identity;
@@ -74,6 +77,18 @@ struct SnapshotWire {
   std::uint64_t stdout_bytes = 0;
   std::uint64_t stderr_bytes = 0;
   w::option<std::int32_t> exit_status{};
+  std::uint64_t session_id = 0;
+  std::uint64_t output_id = 0;
+  std::string output_token;
+  std::string proof;
+  std::string execution;
+  std::string event_kind;
+  std::uint64_t elapsed_ms = 0, remaining_ms = 0, wake_remaining_ms = 0;
+  bool has_deadline = false, has_wake = false, watching = true, tty = false, truncated = false;
+  std::int32_t signal = 0;
+  std::string error;
+  std::string observation_error;
+  std::uint64_t event_cursor = 0;
 };
 struct FailureWire {
   std::uint8_t extent = 0;
@@ -126,10 +141,12 @@ struct QueryWire {
 struct ReadSessionWire {
   SessionWire identity;
   std::uint32_t wait_ms = 0;
+  std::string operation;
 };
 struct EventCursorWire {
   std::string epoch;
   std::uint64_t cursor = 0;
+  std::uint32_t wait_ms = 0;
 };
 struct EventBatchWire {
   std::uint64_t cursor = 0;
@@ -255,7 +272,7 @@ namespace shell_w = portal::wire;
 using ShellObservationSequence = shell_w::sequence<shell_w::record<shell_wire::SnapshotWire>, 64>;
 #define SHELL_SESSION_FIELDS(X, T) X(T, 1, epoch, shell_w::blob<64>) X(T, 2, session, shell_w::u64)
 PORTAL_WIRE_RECORD(shell_wire::SessionWire, 0x5101, 1, SHELL_SESSION_FIELDS);
-#define SHELL_OPERATION_FIELDS(X, T) X(T, 1, epoch, shell_w::blob<64>) X(T, 2, operation, shell_w::blob<128>)
+#define SHELL_OPERATION_FIELDS(X, T) X(T, 1, epoch, shell_w::blob<64>) X(T, 2, operation, shell_w::blob<128>) X(T, 3, wait_ms, shell_w::u32)
 PORTAL_WIRE_RECORD(shell_wire::OperationWire, 0x5102, 1, SHELL_OPERATION_FIELDS);
 #define SHELL_OUTPUT_FIELDS(X, T)                                                                                                                              \
   X(T, 1, epoch, shell_w::blob<64>) X(T, 2, local, shell_w::maybe<shell_w::u64>) X(T, 3, remote, shell_w::maybe<shell_w::blob<128>>)
@@ -264,7 +281,13 @@ PORTAL_WIRE_RECORD(shell_wire::OutputWire, 0x5103, 1, SHELL_OUTPUT_FIELDS);
   X(T, 1, identity, shell_w::record<shell_wire::SessionWire>)                                                                                                  \
   X(T, 2, sequence, shell_w::u64)                                                                                                                              \
   X(T, 3, watch, shell_w::u64)                                                                                                                                 \
-  X(T, 4, state, shell_w::u8) X(T, 5, stdout_bytes, shell_w::u64) X(T, 6, stderr_bytes, shell_w::u64) X(T, 7, exit_status, shell_w::maybe<shell_w::i32>)
+  X(T, 4, state, shell_w::u8) X(T, 5, stdout_bytes, shell_w::u64) X(T, 6, stderr_bytes, shell_w::u64) X(T, 7, exit_status, shell_w::maybe<shell_w::i32>) \
+  X(T, 8, session_id, shell_w::u64) X(T, 9, output_id, shell_w::u64) X(T, 10, output_token, shell_w::blob<128>) \
+  X(T, 11, proof, shell_w::blob<2048>) X(T, 12, execution, shell_w::blob<128>) X(T, 13, event_kind, shell_w::blob<128>) \
+  X(T, 14, elapsed_ms, shell_w::u64) X(T, 15, remaining_ms, shell_w::u64) X(T, 16, wake_remaining_ms, shell_w::u64) \
+  X(T, 17, has_deadline, shell_w::boolean) X(T, 18, has_wake, shell_w::boolean) X(T, 19, watching, shell_w::boolean) \
+  X(T, 20, tty, shell_w::boolean) X(T, 21, truncated, shell_w::boolean) X(T, 22, signal, shell_w::i32) \
+  X(T, 23, error, shell_w::blob<8192>) X(T, 24, observation_error, shell_w::blob<8192>) X(T, 25, event_cursor, shell_w::u64)
 PORTAL_WIRE_RECORD(shell_wire::SnapshotWire, 0x5104, 1, SHELL_SNAPSHOT_FIELDS);
 #define SHELL_FAILURE_FIELDS(X, T) X(T, 1, extent, shell_w::u8) X(T, 2, code, shell_w::blob<128>) X(T, 3, diagnostic, shell_w::blob<8192>)
 PORTAL_WIRE_RECORD(shell_wire::FailureWire, 0x5105, 1, SHELL_FAILURE_FIELDS);
@@ -278,9 +301,9 @@ PORTAL_WIRE_RECORD(shell_wire::ObservationWire, 0x5106, 1, SHELL_OBSERVATION_FIE
 PORTAL_WIRE_RECORD(shell_wire::DeliveryWire, 0x5107, 1, SHELL_DELIVERY_FIELDS);
 #define SHELL_RECEIPT_FIELDS(X, T) X(T, 1, failure, shell_w::maybe<shell_w::record<shell_wire::FailureWire>>)
 PORTAL_WIRE_RECORD(shell_wire::ReceiptWire, 0x5108, 1, SHELL_RECEIPT_FIELDS);
-#define SHELL_READ_FIELDS(X, T) X(T, 1, identity, shell_w::record<shell_wire::SessionWire>) X(T, 2, wait_ms, shell_w::u32)
+#define SHELL_READ_FIELDS(X, T) X(T, 1, identity, shell_w::record<shell_wire::SessionWire>) X(T, 2, wait_ms, shell_w::u32) X(T, 3, operation, shell_w::blob<128>)
 PORTAL_WIRE_RECORD(shell_wire::ReadSessionWire, 0x5109, 1, SHELL_READ_FIELDS);
-#define SHELL_CURSOR_FIELDS(X, T) X(T, 1, epoch, shell_w::blob<64>) X(T, 2, cursor, shell_w::u64)
+#define SHELL_CURSOR_FIELDS(X, T) X(T, 1, epoch, shell_w::blob<64>) X(T, 2, cursor, shell_w::u64) X(T, 3, wait_ms, shell_w::u32)
 PORTAL_WIRE_RECORD(shell_wire::EventCursorWire, 0x510a, 1, SHELL_CURSOR_FIELDS);
 #define SHELL_EVENTS_FIELDS(X, T)                                                                                                                              \
   X(T, 1, cursor, shell_w::u64) X(T, 2, observations, ShellObservationSequence) X(T, 3, failure, shell_w::maybe<shell_w::record<shell_wire::FailureWire>>)
@@ -304,9 +327,10 @@ PORTAL_WIRE_RECORD(shell_wire::ResizeWire, 0x5111, 1, SHELL_RESIZE_FIELDS);
 #define SHELL_INPUT_FIELDS(X, T) X(T, 1, identity, shell_w::record<shell_wire::SessionControlWire>) X(T, 2, text, shell_w::blob<65536>)
 PORTAL_WIRE_RECORD(shell_wire::InputWire, 0x5112, 1, SHELL_INPUT_FIELDS);
 #define SHELL_READ_OUTPUT_FIELDS(X, T)                                                                                                                         \
-  X(T, 1, identity, shell_w::record<shell_wire::OutputWire>) X(T, 2, stream, shell_w::u8) X(T, 3, offset, shell_w::u64) X(T, 4, max_bytes, shell_w::u32)
+  X(T, 1, identity, shell_w::record<shell_wire::OutputWire>) X(T, 2, stream, shell_w::u8) X(T, 3, offset, shell_w::u64) X(T, 4, max_bytes, shell_w::u32) \
+  X(T, 5, snapshot_proof, shell_w::blob<2048>)
 PORTAL_WIRE_RECORD(shell_wire::ReadOutputWire, 0x5113, 1, SHELL_READ_OUTPUT_FIELDS);
-#define SHELL_CHUNK_FIELDS(X, T) X(T, 1, offset, shell_w::u64) X(T, 2, bytes, shell_w::blob<262144>) X(T, 3, eof, shell_w::boolean)
+#define SHELL_CHUNK_FIELDS(X, T) X(T, 1, offset, shell_w::u64) X(T, 2, bytes, shell_w::blob<262144>) X(T, 3, eof, shell_w::boolean) X(T, 4, total, shell_w::u64)
 PORTAL_WIRE_RECORD(shell_wire::OutputChunkWire, 0x5114, 1, SHELL_CHUNK_FIELDS);
 #define SHELL_CONTROL_RECEIPT_FIELDS(X, T) X(T, 1, kind, shell_w::u8)
 PORTAL_WIRE_RECORD(shell_wire::ControlReceiptWire, 0x5115, 1, SHELL_CONTROL_RECEIPT_FIELDS);

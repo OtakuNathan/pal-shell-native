@@ -1,2 +1,2 @@
 """Independent remote execution service. No dependency on Pal."""
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4

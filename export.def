@@ -258,3 +258,46 @@ BEGIN_CLASS(pal_shell, FileTransfers)
         DECL_MEMBER_FUNCTION(void, std::string)
     END_MEMBER_CALLABLE_GROUP
 END_CLASS
+
+BEGIN_CLASS(pal_shell, CommonWorker)
+    DECL_CONSTRUCTOR(std::string, pal_shell::WorkerBytes, pal_shell::id_t, pal_shell::id_t, pal_shell::id_t)
+    BEGIN_MEMBER_CALLABLE_GROUP(draining)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(set_draining)
+        DECL_MEMBER_FUNCTION(bool, bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(closed)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(fully_closed)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(admit_active_op)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(settle_active_op)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(begin_close)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(finish_close)
+        DECL_MEMBER_FUNCTION(bool)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(next_request_id)
+        DECL_MEMBER_FUNCTION(pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(sign_snapshot)
+        DECL_MEMBER_FUNCTION(std::string, std::string, pal_shell::id_t, pal_shell::id_t)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(verify_snapshot)
+        DECL_MEMBER_FUNCTION(pal_shell::WorkerSnapshotProof, std::string)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(check_submit)
+        DECL_MEMBER_FUNCTION(pal_shell::WorkerValidation, pal_shell::WorkerSubmitCheck)
+    END_MEMBER_CALLABLE_GROUP
+    BEGIN_MEMBER_CALLABLE_GROUP(check_session)
+        DECL_MEMBER_FUNCTION(pal_shell::WorkerValidation, pal_shell::WorkerSessionCheck)
+    END_MEMBER_CALLABLE_GROUP
+END_CLASS

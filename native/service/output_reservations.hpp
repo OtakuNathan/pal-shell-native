@@ -24,6 +24,7 @@ public:
   [[nodiscard]] bool valid() const noexcept { return output_bytes_ && output_bytes_ <= retained_bytes_; }
   [[nodiscard]] bool available() const noexcept { return valid() && count() < retained_bytes_ / output_bytes_; }
   [[nodiscard]] std::uint64_t count() const noexcept { return operations_.size(); }
+  [[nodiscard]] bool contains(std::string_view operation) const noexcept { return operations_.contains(operation); }
   [[nodiscard]] std::uint64_t reserved_bytes() const noexcept { return count() * output_bytes_; }
   [[nodiscard]] Admission reserve(std::string operation) {
     if(operation.empty() || operation.size() > 128 || operation.find('\0') != std::string::npos) return Admission::invalid_identity;

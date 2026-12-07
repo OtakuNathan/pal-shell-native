@@ -74,25 +74,26 @@ int main() {
   int sockets[2]; CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
   nonblocking(sockets[0]); nonblocking(sockets[1]);
   shell_transport::Loop loop;
-  auto channel = std::make_shared<shell_transport::Channel>(&loop, sockets[0], callback);
   std::promise<void> checked;
   auto done = checked.get_future();
   auto* saved = PyEval_SaveThread();
   loop.post([&] {
-    loop.channels.push_back(channel);
+    const auto cid = loop.next_channel_id.fetch_add(1, std::memory_order_relaxed);
+    auto* entry = loop.add_channel(cid, std::make_unique<shell_transport::Channel>(&loop, cid, sockets[0], callback));
+    auto* channel = entry->owner.get();
     channel->start();
-    shell_transport::start_request(channel.get(), 1, {'q'}, 1000);
+    shell_transport::start_request(channel, 1, {'q'}, 1000);
     channel->cancel(1); channel->cancel(1);
-    CHECK(channel->requests.empty() && channel->retired && channel->retired->delivered);
+    CHECK(channel->requests.empty() && channel->retired && channel->retired->lifecycle.delivered());
     channel->tick(); CHECK(!channel->retired);
-    shell_transport::start_request(channel.get(), 2, {'q'}, 1000);
+    shell_transport::start_request(channel, 2, {'q'}, 1000);
     response(sockets[1], 2);
     channel->progress(0, UV_READABLE);
     CHECK(channel->requests.empty());
     channel->tick(); CHECK(!channel->retired);
     response(sockets[1], 2); // late duplicate becomes an unclaimed frame
     channel->progress(0, UV_READABLE);
-    shell_transport::start_request(channel.get(), 3, {'q'}, 1000);
+    shell_transport::start_request(channel, 3, {'q'}, 1000);
     channel->requests.at(3)->deadline = 0;
     channel->tick(); channel->tick(); channel->cancel(3);
     CHECK(channel->requests.empty() && !channel->retired);
@@ -101,14 +102,14 @@ int main() {
     for(unsigned fault = 1; fault <= 12; ++fault) {
       shell_transport::Buffer payload{'q'};
       fail_after = allocation_fault ? fault : 0;
-      shell_transport::start_request(channel.get(), 40 + fault, std::move(payload), 1000);
+      shell_transport::start_request(channel, 40 + fault, std::move(payload), 1000);
       fail_after = 0;
       channel->cancel(40 + fault);
       channel->tick();
       CHECK(channel->requests.empty() && !channel->retired);
     }
-    for(unsigned id = 4; id <= 35; ++id) shell_transport::start_request(channel.get(), id, {'q'}, 1000);
-    shell_transport::start_request(channel.get(), 36, {'q'}, 1000);
+    for(unsigned id = 4; id <= 35; ++id) shell_transport::start_request(channel, id, {'q'}, 1000);
+    shell_transport::start_request(channel, 36, {'q'}, 1000);
     CHECK(channel->requests.size() == 32);
     channel->finish("test shutdown");
     CHECK(channel->requests.empty());
@@ -117,10 +118,9 @@ int main() {
   CHECK(done.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
   loop.close();
   PyEval_RestoreThread(saved);
-  CHECK(events.closed == 1 && events.frames == 1 && !channel->retired);
+  CHECK(events.closed == 1 && events.frames == 1 && loop.channels.empty());
   for(unsigned id = 1; id <= 36; ++id) CHECK(events.responses[id] == 1);
   for(unsigned id = 41; id <= 52; ++id) CHECK(events.responses[id] == 1);
-  channel.reset();
   close(sockets[0]); close(sockets[1]);
 
   // Failure while constructing an incoming frame must retain all admitted
@@ -128,27 +128,27 @@ int main() {
   shell_transport::Loop fault_loop;
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
   nonblocking(sockets[0]); nonblocking(sockets[1]);
-  channel = std::make_shared<shell_transport::Channel>(&fault_loop, sockets[0], callback);
   std::promise<void> fault_checked;
   auto fault_done = fault_checked.get_future();
   saved = PyEval_SaveThread();
   fault_loop.post([&] {
-    fault_loop.channels.push_back(channel);
+    const auto fcid = fault_loop.next_channel_id.fetch_add(1, std::memory_order_relaxed);
+    auto* entry = fault_loop.add_channel(fcid, std::make_unique<shell_transport::Channel>(&fault_loop, fcid, sockets[0], callback));
+    auto* channel = entry->owner.get();
     channel->start();
-    shell_transport::start_request(channel.get(), 40, {'q'}, 1000);
+    shell_transport::start_request(channel, 40, {'q'}, 1000);
     response(sockets[1], 40);
     fail_after = allocation_fault ? 1 : 0;
     channel->progress(0, UV_READABLE);
     CHECK(!fail_after.load() && channel->requests.empty());
-    if(allocation_fault) CHECK(channel->closed);
+    if(allocation_fault) CHECK(channel->lifecycle.closing_or_closed());
     else channel->finish("test shutdown");
     fault_checked.set_value();
   });
   CHECK(fault_done.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
   fault_loop.close();
   PyEval_RestoreThread(saved);
-  CHECK(events.responses[40] == 1 && events.closed == 2 && !channel->retired);
-  channel.reset();
+  CHECK(events.responses[40] == 1 && events.closed == 2 && fault_loop.channels.empty());
   close(sockets[0]); close(sockets[1]);
   Py_DECREF(callback); Py_DECREF(state);
   CHECK(Py_FinalizeEx() == 0);

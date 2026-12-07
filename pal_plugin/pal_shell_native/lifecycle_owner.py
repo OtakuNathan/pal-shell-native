@@ -7,24 +7,30 @@ from .observation_ledger import _checked
 
 
 class LifecycleOwner:
-    def __init__(self, core=None):
+    def __init__(self, core=None, *, loop=None):
         self.core = core
         self.thread = threading.get_ident()
         try:
             current = asyncio.get_running_loop()
         except RuntimeError:
             current = None
-        bound = core.main_loop._wakeup_loop if core is not None else None
-        self.loop = bound or current
-        if current is not None and core is not None and bound is None:
-            core.main_loop.bind_async_loop()
+        # NativeCoreHost is already on its owner asyncio loop and exposes no
+        # Python MainLoop. Portable hosts can supply their explicitly bound loop.
+        main_loop = getattr(core, "main_loop", None)
+        bound = main_loop._wakeup_loop if main_loop is not None else None
+        if loop is not None and not loop.is_running():
+            loop = None
+        self.loop = bound or current or loop
+        if current is not None and main_loop is not None and bound is None:
+            main_loop.bind_async_loop()
 
     def call(self, operation):
         try:
             current = asyncio.get_running_loop()
         except RuntimeError:
             current = None
-        loop = self.loop or (self.core.main_loop._wakeup_loop if self.core is not None else None)
+        main_loop = getattr(self.core, "main_loop", None)
+        loop = self.loop or (main_loop._wakeup_loop if main_loop is not None else None)
         if current is not None and current is loop:
             self.thread = threading.get_ident()
             return operation()

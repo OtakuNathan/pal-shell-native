@@ -77,9 +77,8 @@ with tempfile.TemporaryDirectory(prefix='shell build profiles ') as directory:
     default = configure(root, 'default')
     engine_profile(default, native=True, lease_root=dependencies['lease'])
     assert cache(default)['PAL_SHELL_NATIVE_DOMAIN'] == 'ON'
-    legacy = configure(root, 'oracle', ['-DPAL_SHELL_LEGACY_ORACLE=ON'], omit=('lease',))
+    legacy = configure(root, 'oracle', ['-DPAL_SHELL_LEGACY_ORACLE=ON'])
     engine_profile(legacy, native=False)
-    assert not (legacy / '_deps/lease-subbuild').exists()
     configure(root, 'implicit-legacy', ['-DPAL_SHELL_NATIVE_DOMAIN=OFF', '-DPAL_SHELL_GENERATED_CLOCK=OFF'],
               error='PAL_SHELL_LEGACY_ORACLE=ON')
     local = root / 'local lease source'

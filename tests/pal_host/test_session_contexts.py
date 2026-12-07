@@ -12,7 +12,7 @@ from pal_shell_native.session_contexts import SessionContexts
 @pytest.fixture
 def contexts():
     owner = native.ObservationLedger(True)
-    index = SessionContexts(SimpleNamespace(native=owner))
+    index = SessionContexts(SimpleNamespace(native=owner, session_fields=frozenset(native.SESSION_POLICY_FIELDS)))
     try:
         yield owner, index
     finally:

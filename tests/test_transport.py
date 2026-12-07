@@ -34,26 +34,26 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         original = self.worker.handle
         started, release = asyncio.Event(), asyncio.Event()
         async def handle(method,args):
-            if method=='test_slow':
-                started.set(); await release.wait(); return {'label':'slow'}
-            if method=='test_fast': return {'label':'fast'}
+            if method=='metadata' and args.get('label') == 'slow':
+                started.set(); await release.wait(); return {**await original(method,args), 'label':'slow'}
+            if method=='metadata' and args.get('label') == 'fast': return {**await original(method,args), 'label':'fast'}
             return await original(method,args)
         self.worker.handle=handle
-        slow=asyncio.create_task(self.client.request('test_slow'))
-        await started.wait()
-        fast=await asyncio.wait_for(self.client.request('test_fast'),1)
-        self.assertEqual(fast,{'label':'fast'}); self.assertFalse(slow.done())
-        release.set(); self.assertEqual(await slow,{'label':'slow'})
+        slow=asyncio.create_task(self.client.request('metadata', {'label': 'slow'}))
+        await asyncio.wait_for(started.wait(), 2)
+        fast=await asyncio.wait_for(self.client.request('metadata', {'label': 'fast'}),1)
+        self.assertEqual(fast['label'],'fast'); self.assertFalse(slow.done())
+        release.set(); self.assertEqual((await slow)['label'],'slow')
 
     async def test_cancel_only_one_request_and_drop_late_response(self):
         started, release=asyncio.Event(),asyncio.Event()
         original=self.worker.handle
         async def handle(method,args):
-            if method=='slow': started.set(); await release.wait(); return {'old':True}
+            if method=='metadata' and args.get('label') == 'slow': started.set(); await release.wait(); return {'old':True}
             return await original(method,args)
         self.worker.handle=handle
-        slow=asyncio.create_task(self.client.request('slow'))
-        await started.wait(); slow.cancel()
+        slow=asyncio.create_task(self.client.request('metadata', {'label': 'slow'}))
+        await asyncio.wait_for(started.wait(), 2); slow.cancel()
         with self.assertRaises(asyncio.CancelledError): await slow
         release.set()
         for _ in range(3):
@@ -91,7 +91,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_connection_close_survives_cancelled_caller_and_shared_drain(self):
         from unittest.mock import patch
         entered, release = asyncio.Event(), asyncio.Event()
-        original = self.client.channel.close
+        original = self.client._finish_close
         calls = []
         async def blocked():
             calls.append(True)
@@ -100,7 +100,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             await original()
         pending = asyncio.create_task(self.client.request('events', {'after': 0, 'wait_ms': 300000}))
         await asyncio.sleep(.02)
-        with patch.object(self.client.channel, 'close', blocked):
+        with patch.object(self.client, '_finish_close', blocked):
             first = asyncio.create_task(self.client.close())
             await entered.wait()
             first.cancel()
@@ -118,7 +118,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RemoteError):
             await pending
         self.assertEqual(self.client.pending, {})
-        self.assertIsNone(self.client.channel)
+        self.assertIsNone(self.client.driver)
 
     async def test_multiple_connections_share_executor(self):
         second=await self.connect()
@@ -130,11 +130,28 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         finally: await second.close()
 
     async def test_old_protocol_rejected_before_submit(self):
-        from unittest.mock import patch
-        with patch('pal_shell_worker.client.PROTOCOL_VERSION',1):
-            with self.assertRaises(RemoteError) as error: await self.connect()
-        self.assertEqual(error.exception.code,'protocol_mismatch')
-        self.assertFalse(self.worker.operations)
+        import _pal_shell_service as native
+        from pal_shell_worker.portal_service import NativeLoop
+        # A typed ordinary request before Hello cannot acquire authentication.
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        peer, driver = None, None
+        replies = asyncio.Queue()
+        try:
+            await asyncio.get_running_loop().sock_connect(sock, str(self.path))
+            peer = native.PortalPeer(sock.fileno(), '')
+            driver = NativeLoop(peer, replies.put_nowait)
+            _, request = native.prepare('query', {'runtime_epoch': self.worker.epoch, 'operation_id': 'never'})
+            peer.submit(request)
+            driver.drive()
+            receipt = await asyncio.wait_for(replies.get(), 2)
+            self.assertEqual(receipt[2], 'transport_lost')
+            self.assertFalse(peer.connected())
+            self.assertEqual(self.worker.operation_index.count(), 0)
+        finally:
+            if driver is not None:
+                driver.close()
+            sock.close()
 
     async def test_malformed_peer_frame_during_handshake_fails_cleanly(self):
         from pal_shell_worker.transport import Channel

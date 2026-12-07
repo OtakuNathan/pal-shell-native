@@ -395,6 +395,11 @@ class BunshinNativeTests(unittest.IsolatedAsyncioTestCase):
         engine = packaged_engine(plugin_root)
         engine.parent.mkdir(parents=True)
         shutil.copyfile(_engine_source(None), engine)
+        from pal_shell_contracts.package_layout import packaged_hub
+        import _pal_shell_local
+        local_binding = packaged_hub(plugin_root) / Path(_pal_shell_local.__file__).name
+        local_binding.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(_pal_shell_local.__file__, local_binding)
         endpoint = self.root / "data/bunshin-role/role.sock"
         endpoint.parent.mkdir(parents=True)
         endpoint.write_text("test endpoint")
@@ -408,7 +413,7 @@ class BunshinNativeTests(unittest.IsolatedAsyncioTestCase):
 from importlib.abc import MetaPathFinder
 class NoRPC(MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'pal_shell_worker', '_pal_shell_rpc', '_pal_shell_runtime', '_pal_shell_observation', '_pal_shell_host'}:
+        if fullname.split('.')[0] in {'pal_shell_worker', '_pal_shell_rpc', '_pal_shell_runtime', '_pal_shell_observation', '_pal_shell_host', '_pal_shell_service'}:
             raise AssertionError('Local role imported remote dependency: ' + fullname)
 sys.meta_path.insert(0, NoRPC())
 from pal.core.runtime import PalCore

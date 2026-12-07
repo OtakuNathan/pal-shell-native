@@ -54,6 +54,18 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
     async def query(self, oid, client=None):
         return await (client or self.client).request('query', {'operation_id': oid, 'wait_ms': 5000}, timeout_ms=6000)
 
+    def assert_stdin_retired(self, operation):
+        if operation in self.worker.operations:
+            # Protected/file boundary values still use the host approval facade.
+            self.assertNotIn('stdin', self.worker.operations[operation].args)
+            return
+        index = self.worker.operation_index
+        generation = index.generation(operation)
+        self.assertGreater(generation, 0)
+        self.assertEqual(len(index.fingerprint(operation, generation)), 64)
+        self.assertEqual(index.payload(operation, generation, False), 'null')
+        self.assertEqual(index.payload(operation, generation, True), 'null')
+
     async def test_native_output_chunks_preserve_binary_ranges_and_process_receipt(self):
         oid = await self.submit("printf 'a\\000b\\377tail'; printf error >&2; exit 7", wait=5000)
         receipt = await self.query(oid)
@@ -66,14 +78,14 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await chunk('stderr'))['data'], b'error')
         # An unchanged signed snapshot must fail honestly after the private
         # output is truncated, while the original execution receipt survives.
-        path = Path(self.worker.outputs[result['output_id']]['event']['stdout_path'])
+        path = Path(self.worker._portal.native.inspect_output(result['output_id'])['event']['stdout_path'])
         with path.open('r+b') as file:
             file.truncate(2)
         with self.assertRaises(RemoteError) as unreadable:
             await chunk()
         self.assertEqual((unreadable.exception.code, unreadable.exception.effect), ('output_unavailable', 'applied'))
         self.assertEqual(await self.query(oid), receipt)
-        self.assertTrue(self.worker.outputs)
+        self.assertGreater(self.worker.output_count, 0)
         await self.client.request('release', {'output_id': result['output_id']})
         with self.assertRaises(RemoteError) as retired:
             await chunk()
@@ -87,7 +99,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
             await self.client.request('submit', args)
             first = await self.query(args['operation_id'])
             self.assertEqual(first['result']['returncode'], 0, first)
-            self.assertNotIn('stdin', self.worker.operations[args['operation_id']].args)
+            self.assert_stdin_retired(args['operation_id'])
             other = await self.connect()
             await other.request('submit', args)
             self.assertEqual(await self.query(args['operation_id'], other), first)
@@ -99,7 +111,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
             await self.client.request('release', {'output_id': first['result']['output_id']})
             await other.request('submit', args)
             self.assertEqual(await self.query(args['operation_id'], other), first)
-            self.assertFalse(self.worker.outputs)
+            self.assertEqual(self.worker.output_count, 0)
 
     async def test_stdin_is_released_while_child_keeps_its_input(self):
         import shlex
@@ -110,7 +122,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         await self.client.request('submit', args)
         initial = await self.query(args['operation_id'])
         self.assertEqual(initial['result']['status'], 'running')
-        self.assertNotIn('stdin', self.worker.operations[args['operation_id']].args)
+        self.assert_stdin_retired(args['operation_id'])
         await self.client.request('submit', args)
         self.assertEqual(await self.query(args['operation_id']), initial)
         with self.assertRaises(RemoteError) as changed:
@@ -133,10 +145,11 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
                                                 'stdin': str(i).ljust(900000, 'x'), 'wait_ms': 5000})
             result = (await self.query(oid))['result']
             self.assertEqual(result['returncode'], 0)
+            self.assert_stdin_retired(oid)
             await self.client.request('release', {'output_id': result['output_id']})
-        self.assertFalse(self.worker.outputs)
-        self.assertFalse(self.worker.reservations)
-        self.assertEqual(len(self.worker.operations), 12)
+        self.assertEqual(self.worker.output_count, 0)
+        self.assertEqual(self.worker.reserved_output_bytes, 0)
+        self.assertEqual(self.worker.operation_index.count(), 12)
         self.assertFalse(any('stdin' in op.args for op in self.worker.operations.values()))
 
     async def test_rejected_and_unknown_requests_release_stdin_without_allowing_replay(self):
@@ -145,11 +158,11 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(error=type(error).__name__):
                 args = {'operation_id': uuid4().hex, 'cmd': 'true', 'stdin': 'x' * 300000}
                 with patch.object(self.worker, '_native', AsyncMock(side_effect=error)) as launch:
-                    await self.client.request('submit', args)
+                    await self.worker.handle('submit', args)
                     first = await self.query(args['operation_id'])
                     self.assertEqual(first['state'], 'failed')
-                    self.assertNotIn('stdin', self.worker.operations[args['operation_id']].args)
-                    await self.client.request('submit', args)
+                    self.assert_stdin_retired(args['operation_id'])
+                    await self.worker.handle('submit', args)
                     self.assertEqual(await self.query(args['operation_id']), first)
                     self.assertEqual(launch.await_count, 1)
 
@@ -160,7 +173,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.worker, '_native', AsyncMock()) as launch:
             first = await self.client.request('submit', args)
             self.assertEqual(first['error']['code'], 'worker_draining')
-            self.assertNotIn('stdin', self.worker.operations[args['operation_id']].args)
+            self.assert_stdin_retired(args['operation_id'])
             self.worker.draining = False
             self.assertEqual(await self.client.request('submit', args), first)
             launch.assert_not_awaited()
@@ -180,12 +193,15 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
                 await self.client.request('submit', {'operation_id': oid, 'cmd': 'true', **extra})
             self.assertEqual(rejected.exception.code, code)
             self.assertNotIn(oid, self.worker.operations)
-        with patch.object(native, 'STDIN_VERSION', 0):
+        self.worker._portal.native.set_stdin_supported(False)
+        try:
             with self.assertRaises(RemoteError) as rejected:
                 await self.client.request('submit', {'operation_id': uuid4().hex, 'cmd': 'true', 'stdin': ''})
             self.assertEqual(rejected.exception.code, 'stdin_unsupported')
             oid = await self.submit('true', wait=5000)
             self.assertEqual((await self.query(oid))['result']['returncode'], 0)
+        finally:
+            self.worker._portal.native.set_stdin_supported(True)
 
     @unittest.skipUnless(__import__('sys').platform.startswith('linux'), 'Linux management')
     async def test_privileged_stdin_capability_signature_and_launcher(self):
@@ -231,12 +247,12 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
                 signature = self.key.sign(canonical(prepared['approval'])).hex()
                 await self.client.request('commit_privileged', {'operation_id': args['operation_id'], 'signature': signature})
                 result = (await self.query(args['operation_id']))['result']
-                self.assertNotIn('stdin', self.worker.operations[args['operation_id']].args)
+                self.assert_stdin_retired(args['operation_id'])
                 await self.client.request('commit_privileged', {'operation_id': args['operation_id'], 'signature': signature})
                 replay = await self.client.request('prepare_privileged', args)
                 self.assertEqual(replay['approval'], prepared['approval'])
                 self.assertEqual(replay['normalized_args']['stdin'], args['stdin'])
-                self.assertNotIn('stdin', self.worker.operations[args['operation_id']].args)
+                self.assert_stdin_retired(args['operation_id'])
             self.assertEqual(len(launches), 1)
             chunk = await self.client.request('output', {'snapshot': result['snapshot'], 'stream': 'stdout'})
             self.assertEqual(chunk['data'], args['stdin'].encode())
@@ -245,7 +261,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
             self.worker.operations[expired['operation_id']].expires_at = 0
             rejected = await self.client.request('commit_privileged', {'operation_id': expired['operation_id']})
             self.assertEqual(rejected['error']['code'], 'approval_expired')
-            self.assertNotIn('stdin', self.worker.operations[expired['operation_id']].args)
+            self.assert_stdin_retired(expired['operation_id'])
 
     @unittest.skipUnless(__import__('sys').platform.startswith('linux'), 'Linux management')
     async def test_general_privilege_requires_worker_and_installed_policy(self):
@@ -273,7 +289,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prepared['state'], 'approval_required')
         self.assertEqual(prepared['normalized_args']['management'],
             {'action': 'shell_command', 'cmd': args['cmd'], 'cwd': '/var/tmp'})
-        self.assertFalse(self.worker.reservations)
+        self.assertEqual(self.worker.reserved_output_bytes, 0)
         with self.assertRaises(RemoteError) as invalid:
             await self.client.request('commit_privileged', {'operation_id': args['operation_id'],
                                                           'signature': '00'*64})
@@ -368,10 +384,10 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['status'], 'failed')
         self.assertTrue(result['truncated'])
         self.assertLessEqual(result['stdout_total'] + result['stderr_total'], 4096)
-        self.assertEqual(Path(self.worker.outputs[result['output_id']]['event']['stdout_path']).stat().st_size, 4096)
+        self.assertEqual(Path(self.worker._portal.native.inspect_output(result['output_id'])['event']['stdout_path']).stat().st_size, 4096)
         await self.client.request('release', {'output_id': result['output_id']})
         await self.client.request('release', {'output_id': result['output_id']})
-        self.assertFalse(self.worker.reservations)
+        self.assertEqual(self.worker.reserved_output_bytes, 0)
 
     async def test_wrong_identity_and_epoch(self):
         with self.assertRaises(RemoteError):
@@ -478,7 +494,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         result = (await self.query(op))['result']
         with self.assertRaises(RemoteError):
             await self.client.request('release', {'output_id': result['output_id']})
-        self.assertTrue(self.worker.reservations)
+        self.assertGreater(self.worker.reserved_output_bytes, 0)
 
     async def test_transport_cancellation_drains_without_killing_session(self):
         oid = await self.submit('sleep 0.2; printf still-here')
@@ -562,7 +578,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
                 response = await self.query(oid)
                 self.assertEqual(response['state'], 'complete')
                 self.assertEqual(response['result']['status'], 'running')
-                self.assertNotIn('stdin', self.worker.operations[oid].args)
+                self.assert_stdin_retired(oid)
                 with self.assertRaises(RemoteError) as renewal:
                     await self.client.request('session', {'operation_id': uuid4().hex,
                         'session_id': response['result']['session_id'], 'action': 'extend', 'extend_by_ms': 1000})
@@ -630,8 +646,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ, {'PAL_SHELL_APPROVAL': base64.urlsafe_b64encode(canonical(envelope)).decode()}), \
                  patch('pal_shell_worker.askpass.os.getppid', return_value=123), \
                  patch('pal_shell_worker.askpass.subprocess.run', return_value=SimpleNamespace(stdout=observed.encode())), \
-                 patch('pal_shell_worker.askpass.socket.socket'), \
-                 patch('_pal_shell_rpc.exchange', return_value=encode({'ok': True, 'result': {'authorized': True}})) as exchange:
+                 patch('pal_shell_worker.grant.consume_grant', return_value={'ok': True, 'result': {'authorized': True}}) as exchange:
                 self.assertEqual(authorize(config), accepted)
                 self.assertEqual(exchange.call_count, int(accepted))
 

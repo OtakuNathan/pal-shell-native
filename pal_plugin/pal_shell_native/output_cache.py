@@ -18,14 +18,16 @@ def _admission(reply):
 
 
 class OutputCache(HostRecovery):
-    def __init__(self, directory):
-        module = load_host()
+    def __init__(self, directory, *, binding=None):
+        module = binding if binding is not None else load_host()
         if getattr(module, 'OUTPUT_CACHE_VERSION', 0) != 2:
             raise ImportError('matching native output cache required')
         self.io_events = {}
+        self._remote_tasks = set()
+        self._local_reads = 0
         self.closing = False
         self.reader = None
-        super().__init__(native=module.OutputCache(str(directory)))
+        super().__init__(native=module.OutputCache(str(directory)), binding=module)
         descriptor = self.native.backend_fd()
         if descriptor < 0:
             super().close_idle()
@@ -48,6 +50,16 @@ class OutputCache(HostRecovery):
     @property
     def has_work(self):
         return super().has_work or bool(self.retained) or bool(self.native.io_pending())
+
+    @property
+    def has_remote_work(self):
+        return bool(self._remote_tasks) or self.retained > self._local_reads
+
+    def _track_remote(self, task):
+        if task is not None and not task.done():
+            self._remote_tasks.add(task)
+            task.add_done_callback(self._remote_tasks.discard)
+        return task
 
     @staticmethod
     def _key(ticket):
@@ -146,8 +158,8 @@ class OutputCache(HostRecovery):
         async def operation():
             reply = self.native.cache_begin(*key[1:], captured.get('stdout_total', 0), captured.get('stderr_total', 0), load_output)
             return await self._consume(reply, rpc=rpc, snapshot=captured['snapshot'], consumer=consume)
-        task = self.start(self._serial(key), uuid4().hex, False, operation, lambda *_: None,
-            propagate=True, maximum=1, scope='cache-read')
+        task = self._track_remote(self.start(self._serial(key), uuid4().hex, False, operation, lambda *_: None,
+            propagate=True, maximum=1, scope='cache-read'))
         return await task
 
     @staticmethod
@@ -168,8 +180,12 @@ class OutputCache(HostRecovery):
         async def operation():
             reply = self.native.cache_local_begin(key[2], key[3], captured, load_output)
             return await self._consume(reply, consumer=consume)
-        return await self.start(self._serial(key), uuid4().hex, False, operation, lambda *_: None,
-            propagate=True, maximum=1, scope='cache-read')
+        self._local_reads += 1
+        try:
+            return await self.start(self._serial(key), uuid4().hex, False, operation, lambda *_: None,
+                propagate=True, maximum=1, scope='cache-read')
+        finally:
+            self._local_reads -= 1
 
     async def read_range(self, path, offset, length):
         result = await self.materialize_local(dict(runtime_epoch='snapshot-range', output_id=path,
@@ -187,7 +203,7 @@ class OutputCache(HostRecovery):
         def finished(outcome, error, value):
             if outcome:
                 LOGGER.warning('shell native cache cleanup failed output=%s error=%s', key, type(error).__name__ if error else outcome)
-        return self.start(self._serial(key), 'cleanup', False, operation, finished, maximum=5, scope='cache-cleanup')
+        return self._track_remote(self.start(self._serial(key), 'cleanup', False, operation, finished, maximum=5, scope='cache-cleanup'))
 
     async def release(self, ticket, operation):
         # The native FF predecessor owns remote release admission too: an
@@ -206,8 +222,11 @@ class OutputCache(HostRecovery):
         def finished(outcome, error, value):
             if outcome == 0 and key[0] == 'worker':
                 value[0] = self._forget(key)
-        cleanup = await self.start(self._serial(key), 'backend-release', False, released, finished,
+        task = self.start(self._serial(key), 'backend-release', False, released, finished,
             propagate=True, maximum=1, scope='cache-release')
+        if key[0] == 'worker':
+            self._track_remote(task)
+        cleanup = await task
         if cleanup[0] is not None:
             await asyncio.shield(cleanup[0])
 

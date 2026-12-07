@@ -32,8 +32,8 @@ session; shell redirections still follow the selected shell's ordinary rules.
 Use `write_shell_session` for interactive PTY input.
 
 Version 0.5.0 adds native `STDIN_VERSION=1` and worker metadata `stdin_version=1`
-while preserving native API 2 and remote protocol 3. Calls without input continue
-to work with older compatible workers. Calls with input check capability before
+with native API 2. The matched migration profile uses Portal protocol 4 and
+requires the new plugin and worker kernel together. Calls with input check capability before
 submission and fail without execution if the worker or protected helper lacks
 support. Remote operation identities and privilege approvals bind the exact
 input. Local Typed RPC allows up to 512 KiB of UTF-8 stdin. Remote RPC-frame
@@ -43,8 +43,7 @@ result or failure. A running child keeps its input file; replay checks keep the
 original fingerprint without retaining the input body.
 
 For remote privileged input, the remote worker and its management helpers must
-advertise support. An already compatible protocol-v3 worker can keep running
-when the Pal plugin is upgraded. Settle active sessions and retained outputs before
+advertise support. Settle active sessions and retained outputs before
 activation.
 
 ## Targeted file tools
@@ -59,7 +58,7 @@ spans committed to its context after output budgeting. Context removal revokes
 the corresponding grants; a disconnected worker must synchronize before another
 mutation. Current request visibility also gates edits. A lost write response is
 queried by operation ID and is never automatically replayed. File calls require
-worker metadata `file_protocol_version=1`; shell compatibility stays on protocol 3.
+worker metadata `file_protocol_version=1`; the matched shell transport uses protocol 4.
 
 Version 0.6.1 clears pending file work when submission is explicitly refused before
 execution. Lost submission replies and failed queries retain the original operation
@@ -311,20 +310,24 @@ install matching binaries before activation. Approved launchers skip login scrip
 
 ## Multiplexed transport and upgrades
 
-Install matching 0.6.1 wheel, worker and palpkg: protocol-v3 negotiation rejects an
-old worker before command submission. A 64-bit transport request ID wraps the
-unchanged Portal payload. One caller-owned libuv RPC loop/executor per Hub or
-worker owns accepts, connected I/O and FF request awaits. Python business callbacks
-and the native process Runtime keep their existing owner loops. Slot locking is
-limited to connection lifecycle; slow replies do not block unrelated requests.
+Install the matching 0.9.2 wheel, worker and palpkg together. Protocol 4 rejects
+a mismatched worker before command submission. Ordinary execution uses owning
+Portal records and one C++ Worker kernel across all connections. The kernel owns
+the operation journal, Engine, output budget and event cursor. FF/libuv owns
+transport and read waits; Lease scopes state access. Python presents results
+and adapts the shared Pal file authority, protected helpers and host callbacks.
+Independent requests remain concurrent.
 
 Limits are 32 in-flight calls per connection, 1 MiB frames and 8 MiB queued sends.
 Slots asynchronously queue up to 128 more calls in FIFO order for at most 30 seconds;
 queued cancellation/detach never sends a request, and waiting timeout/overflow is
 NOT_STARTED. This does not serialize active RPC round trips.
-Cancellation/timeouts retain the channel and discard late replies without replay.
+FF cancels individual waits without closing unrelated calls or replaying mutations.
+The accepted native call keeps its scope until the response or physical disconnect
+joins it. Accepted sessions and their journal/output stay in the Worker; query the
+original operation ID to reconcile uncertain results.
 Idle authenticated connections no longer expire after 90 seconds. Handshake and
-partial-frame deadlines remain 30 seconds. Runtime epochs and execution IDs remain
+authentication admission deadlines remain 30 seconds. Runtime epochs and execution IDs remain
 independent of transport IDs. Upgrade during a coordinated window after resolving
 active sessions and retained outputs; building/installing files does not reload Pal.
 
@@ -334,7 +337,7 @@ active sessions and retained outputs; building/installing files does not reload 
 adapter, Bunshin driver, remote Hub, target Slots, setup skill and manifest.
 It ships as `plugin-remote-0.9.2.palpkg`, with a standalone engine per platform
 and separate Hub RPC dependencies per supported Python ABI. The remote worker
-bundles still use protocol v3.
+bundles use the same matched protocol 4.
 
 Build from release wheels using Pal's package tools:
 

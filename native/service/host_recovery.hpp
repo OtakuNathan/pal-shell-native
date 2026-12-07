@@ -92,6 +92,7 @@ struct State {
   bool waiter, initially_ready;
   bool periodic = false;
   Outcome outcome = Outcome::success;
+  unsigned deadline_ms = 0; // Optional bounded read wait; same Park/Notify/Join relation.
 };
 struct Job {
   uv_loop_t* loop;
@@ -236,6 +237,16 @@ public:
     });
     job_.route.read([this](Route const& route) noexcept { route.publish(route.service, job_.ticket, Handle(this)); });
     if(parked) notify();
+    else {
+      const auto delay = job_.access.borrow_ro().read([](State const& state) noexcept {
+        return state.waiter && state.phase.state() == Phase::State::Parked ? state.deadline_ms : 0;
+      });
+      if(delay) {
+        uv_update_time(job_.loop);
+        const int armed = uv_timer_start(&timer_, [](uv_timer_t* timer) noexcept { static_cast<Awaitable*>(timer->data)->notify(); }, delay, 0);
+        if(armed) cancel();
+      }
+    }
     return 0;
   }
 };
@@ -408,6 +419,7 @@ public:
 
 protected:
   uv_loop_t* owner_loop() noexcept { return initialized_ && same_thread() ? &loop_ : nullptr; }
+  ff::uv_executor* owner_executor() noexcept { return executor_ && same_thread() ? &*executor_ : nullptr; }
   bool owner_thread() const noexcept { return same_thread(); }
 
 public:

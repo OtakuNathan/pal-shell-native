@@ -235,13 +235,17 @@ struct Engine::Impl {
       auto session = job.owner->live_session(job.id);
       session->awaitable = this;
       std::optional<std::string> failure;
+#if defined(__cpp_exceptions)
       try {
+#endif
         if(auto output_failure = session->owner->spawn(session.view()))
           failure = std::visit([](const auto& error) { return std::string(error.diagnostic()); }, *output_failure);
+#if defined(__cpp_exceptions)
       } catch(const std::exception& e) {
         // Remaining allocator/process/library exception boundary.
         failure = e.what();
       }
+#endif
       if(failure) {
         session->error = std::move(*failure);
         session->awaitable = nullptr;
@@ -470,9 +474,13 @@ struct Engine::Impl {
 
   void notify(const Event& event) {
     delivering = this;
+#if defined(__cpp_exceptions)
     try {
       if(notifier) notifier(event);
     } catch(...) { ++notification_errors; }
+#else
+    if(notifier) notifier(event);
+#endif
     delivering = nullptr;
   }
 #ifdef PAL_SHELL_GENERATED_CLOCK
@@ -510,14 +518,18 @@ struct Engine::Impl {
       auto receipt = ::pal::shell::io::consume_inline_read(std::move(result).value());
       if(receipt.failure) {
         const auto failure = *receipt.failure;
+#if defined(__cpp_exceptions)
         try {
+#endif
           event.observation_error = failure.error_stream ? "stderr inline observation: " : "stdout inline observation: ";
 #ifdef _WIN32
           event.observation_error += uv_strerror(failure.code);
 #else
-          event.observation_error += std::error_code(-failure.code, std::generic_category()).message();
+        event.observation_error += std::error_code(-failure.code, std::generic_category()).message();
 #endif
+#if defined(__cpp_exceptions)
         } catch(...) { event.observation_error = "inline IO error"; }
+#endif
       } else {
         event.stdout_bytes = std::move(receipt.out);
         event.stderr_bytes = std::move(receipt.err);
@@ -539,7 +551,9 @@ struct Engine::Impl {
     while(notice_count) {
       auto& notice = *notices[notice_head];
       if(notice.snapshot.read) {
+#if defined(__cpp_exceptions)
         try {
+#endif
           ::pal::shell::io::InlineReadJob job{&loop, std::move(*notice.snapshot.read)};
           require_lifecycle_transition(notice_pump.submit());
           auto runner = ff::make_fast_runner_view(*inline_blueprint, InlineReceiver{this});
@@ -550,10 +564,12 @@ struct Engine::Impl {
           }
           require_lifecycle_transition(notice_pump.state() == State::Pumping);
           continue;
+#if defined(__cpp_exceptions)
         } catch(...) {
           notice.snapshot.read.reset();
           notice.snapshot.event.observation_error = "inline OOM";
         }
+#endif
       }
       notify(notice.snapshot.event);
       if(notice.response) release_response();
@@ -631,9 +647,13 @@ struct Engine::Impl {
 #ifdef PAL_SHELL_GENERATED_CLOCK
       begin_response(RequestIdentity{request});
 #endif
+#if defined(__cpp_exceptions)
       try {
         work();
       } catch(const std::exception& e) { fail(request, e.what()); }
+#else
+      work();
+#endif
     });
 #ifdef PAL_SHELL_GENERATED_CLOCK
     if(!reserve_response()) return PostAdmission::capacity;
@@ -1146,7 +1166,9 @@ struct Engine::Impl {
       s->errors = std::get<Poll*>(acquired);
     }
 #endif
+#if defined(__cpp_exceptions)
     try {
+#endif
 #ifdef _WIN32
       if(child.output >= 0) s->output = poll(s, std::exchange(child.output, -1), false);
       if(child.error >= 0) s->errors = poll(s, std::exchange(child.error, -1), true);
@@ -1190,10 +1212,12 @@ struct Engine::Impl {
         if(auto cleanup = rollback()) return cleanup;
         return *thread_failure;
       }
+#if defined(__cpp_exceptions)
     } catch(...) {
       if(auto cleanup = rollback()) return cleanup;
       throw;
     }
+#endif
     return std::nullopt;
   }
   void request_stop(SessionView s) noexcept {

@@ -3,6 +3,10 @@
 #include "native/bindings/host_recovery.hpp"
 #include "native/bindings/output_cache.hpp"
 #include "native/bindings/lifecycle_reply.hpp"
+#include "native/bindings/local_host_transport.hpp"
+#include "native/bindings/host_file_retention.hpp"
+#include "native/bindings/snapshot_streamer.hpp"
+#include "native/bindings/hub_registry.hpp"
 #include "native/service/remote_gate.hpp"
 #include "native/bindings/route_registry.hpp"
 #include "native/service/slot_requests.hpp"
@@ -436,6 +440,24 @@ PyMODINIT_FUNC PyInit__pal_shell_host() {
     Py_DECREF(result);
     return nullptr;
   }
+#ifndef _WIN32
+  if(PyModule_AddIntConstant(result, "LOCAL_HOST_TRANSPORT_VERSION", 1) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+#endif
+  if(PyModule_AddIntConstant(result, "HOST_FILE_RETENTION_VERSION", 1) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  if(PyModule_AddIntConstant(result, "SNAPSHOT_STREAMER_VERSION", 1) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  if(PyModule_AddIntConstant(result, "HUB_REGISTRY_VERSION", 1) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
   if(portal::session_policy_py::register_fields(result) || portal::route_policy_py::register_fields(result)) {
     Py_DECREF(result);
     return nullptr;
@@ -451,6 +473,12 @@ PyMODINIT_FUNC PyInit__pal_shell_host() {
     portal::exports::HostRecovery::register_all(*registration, module);
     portal::exports::OutputCache::register_all(*registration, module);
     portal::exports::LifecycleReply::register_all(*registration, module);
+#ifndef _WIN32
+    portal::exports::LocalHostTransport::register_all(*registration, module);
+#endif
+    portal::exports::HostFileRetention::register_all(*registration, module);
+    portal::exports::SnapshotStreamer::register_all(*registration, module);
+    portal::exports::HubRegistry::register_all(*registration, module);
     return result;
   } catch(const std::exception& error) {
     Py_DECREF(result);

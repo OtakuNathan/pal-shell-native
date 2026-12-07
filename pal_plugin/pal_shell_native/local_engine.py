@@ -14,6 +14,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 from uuid import uuid4
 
 from pal_shell_contracts.package_layout import packaged_engine, platform_key
@@ -101,6 +102,8 @@ def _command(number, operation, args, approval, epoch):
 
 class LocalEngine:
     def __init__(self, *, package_root=None, runtime_root=None, role=False, capacity=32):
+        from pal_shell_native.native_local import load_local
+        self.reply_module = load_local(package_root)
         state = Path(runtime_root) / "data" / "local-shell" if runtime_root and not role else None
         if state is not None:
             state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -109,12 +112,15 @@ class LocalEngine:
         self.directory = tempfile.TemporaryDirectory(prefix="pal-local-engine-", dir=state)
         self.output_dir = Path(self.directory.name)
         self.epoch = uuid4().hex
+        self.role = bool(role)
         self.closed = False
         self.process = None
         self.socket = None
-        self.tasks = ()
-        self.inflight = set()
-        self.awaiting_admission = set()
+        self._native = None
+        self._loop = None
+        self._loop_thread = None
+        self._reader_fd = None
+        self._driving = False
         try:
             executable = self.output_dir / "pal-shell-local-worker"
             shutil.copyfile(source, executable)
@@ -140,97 +146,122 @@ class LocalEngine:
             self.close()
             raise
 
+    @property
+    def inflight(self):
+        if self._native is not None:
+            return self._native.inflight_size()
+        return 0
+
+    @property
+    def awaiting_admission(self):
+        if self._native is not None:
+            return self._native.awaiting_size()
+        return 0
+
     def connect(self, event, failed):
         self.event, self.failed = event, failed
-        self.outbox = asyncio.Queue(_PENDING_LIMIT * 2)
-        self.tasks = (asyncio.create_task(self._read()), asyncio.create_task(self._write()))
+        if os.name != "nt":
+            # Both resident and isolated role clients use the same generic
+            # transport. No resident host owner or target configuration loads.
+            module = self.reply_module
+            if getattr(module, "LOCAL_HOST_TRANSPORT_VERSION", 0) != 1:
+                raise ImportError("matching native local host transport required")
+            loop = asyncio.get_running_loop()
+            transport = module.LocalHostTransport(self.socket.fileno(), self.first, self.end, str(self.output_dir))
+            if transport.transport_status() != 0:
+                transport.close_transport()
+                raise RuntimeError("native local host transport initialization failed")
+            descriptor = transport.backend_fd()
+            if descriptor < 0:
+                transport.close_transport()
+                raise RuntimeError("native local host transport requires an async backend descriptor")
+            self._native = transport
+            self._loop = loop
+            self._loop_thread = threading.get_ident()
+            self._reader_fd = descriptor
+            try:
+                loop.add_reader(descriptor, self._drive_native)
+            except BaseException:
+                self._reader_fd = None
+                self._native = None
+                transport.close_transport()
+                raise
+            return
+        raise RuntimeError("Native local transport is unavailable on this platform")
+
+    def _drive_native(self):
+        if self._driving or self._native is None:
+            return
+        self._driving = True
+        try:
+            while self._native is not None:
+                self._native.drive()
+                code, lost, lost_error, events = self._native.drain()
+                if code != 0:
+                    raise RuntimeError("native local host transport accessed from foreign owner")
+                for item in events:
+                    if not self.closed:
+                        self.event(item)
+                if lost:
+                    self._lost(RuntimeError(lost_error or "local engine connection closed"))
+                    break
+                if not events:
+                    break
+        finally:
+            self._driving = False
 
     def submit(self, operation, number, args, *, approval=None):
         if self.closed or self.process.poll() is not None:
             raise RuntimeError("local engine is unavailable")
-        if max(len(self.inflight), len(self.awaiting_admission)) >= _PENDING_LIMIT and operation != "cancel_request":
-            raise RuntimeError("local engine request capacity exceeded")
         command = _command(number, operation, args, approval, self.epoch)
-        self.outbox.put_nowait(local_wire.request("Submit", number + 1, command))
-        self.inflight.add(number)
-        self.awaiting_admission.add(number)
-
-    async def _read(self):
-        loop = asyncio.get_running_loop()
-
-        async def read(size):
-            buffer = bytearray()
-            while len(buffer) < size:
-                chunk = await loop.sock_recv(self.socket, size - len(buffer))
-                if not chunk:
-                    raise EOFError("local engine connection closed")
-                buffer.extend(chunk)
-            return bytes(buffer)
-
-        try:
-            while not self.closed:
-                packet = await read(_header(await read(4)))
-                identifier, = struct.unpack_from("!Q", packet)
-                if identifier:
-                    number = identifier - 1
-                    error = local_wire.response("Submit", packet[8:])
-                    if not local_wire.accepts_frame(self.closed, identifier, 0, 0,
-                                                    self.first, self.end, number in self.awaiting_admission):
-                        raise ValueError("unexpected local engine admission")
-                    self.awaiting_admission.remove(number)
-                    if error:
-                        self.inflight.remove(number)
-                        self.event({"request_id": number, "session_id": 0, "status": "rejected",
-                                    "error": error.decode(errors="replace")})
-                    continue
-                raw = local_wire.decode("Event", packet[8:])
-                number = raw.pop("request")
-                if not local_wire.accepts_frame(self.closed, number, raw["session"], raw["output"],
-                                                self.first, self.end, number in self.inflight):
-                    raise ValueError("event does not belong to the active local engine")
-                if number:
-                    self.inflight.remove(number)
-                raw["session_id"] = raw.pop("session")
-                raw["output_id"] = raw.pop("output")
-                event = {**raw, "request_id": number}
-                for key in ("event_kind", "status", "error"):
-                    event[key] = event[key].decode("utf-8", errors="replace")
-                for key in ("stdout_path", "stderr_path"):
-                    event[key] = os.fsdecode(event[key])
-                    if event[key] and not Path(event[key]).resolve().is_relative_to(self.output_dir.resolve()):
-                        raise ValueError("local engine output escapes its private directory")
-                for field, present in (("remaining_ms", "has_deadline"), ("wake_remaining_ms", "has_wake"),
-                                       ("returncode", "has_returncode")):
-                    if not event[present]:
-                        event[field] = None
-                self.event(event)
-        except (OSError, EOFError, ValueError, struct.error, KeyError) as error:
-            self._lost(error)
-
-    async def _write(self):
-        loop = asyncio.get_running_loop()
-        try:
-            while not self.closed:
-                await loop.sock_sendall(self.socket, await self.outbox.get())
-        except OSError as error:
-            self._lost(error)
+        if self._native is not None:
+            code, diagnostic = self._native.submit(command, operation == "cancel_request")
+            if code != 0:
+                if code in (3, 5):
+                    raise ValueError(diagnostic or "invalid local engine request")
+                raise RuntimeError(diagnostic or "local engine request rejected")
+            self._drive_native()
+            return
+        raise RuntimeError("Local engine transport is not connected")
 
     def _lost(self, error):
         if not self.closed:
             self._disconnect()
-            self.inflight.clear()
-            self.awaiting_admission.clear()
             self.failed(error)
+
+    def _close_native_on_owner(self):
+        if self._reader_fd is not None and self._loop is not None:
+            with suppress(Exception):
+                self._loop.remove_reader(self._reader_fd)
+            self._reader_fd = None
+        if self._native is not None:
+            native = self._native
+            self._native = None
+            native.close_transport()
 
     def _disconnect(self):
         self.closed = True
+        if self._native is not None:
+            if threading.get_ident() == self._loop_thread:
+                self._close_native_on_owner()
+            elif self._loop is not None and self._loop.is_running():
+                module = self.reply_module
+                receipt = module.LifecycleReply(True)
+                if receipt.ready():
+                    def finish():
+                        try:
+                            self._close_native_on_owner()
+                        except BaseException as error:
+                            receipt.complete(True, error)
+                        else:
+                            receipt.complete(False, None)
+                    with suppress(RuntimeError):
+                        self._loop.call_soon_threadsafe(finish)
+                        receipt.take()
         if self.socket is not None:
             with suppress(OSError):
                 self.socket.shutdown(socket.SHUT_RDWR)
             self.socket.close()
-        for task in self.tasks:
-            if not task.get_loop().is_closed():
-                task.get_loop().call_soon_threadsafe(task.cancel)
 
     def close(self):
         self._disconnect()

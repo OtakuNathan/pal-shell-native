@@ -1,5 +1,6 @@
 """Asyncio call/close adapter over the native Slot generation owner."""
 import asyncio
+from pal_shell_worker.async_reply import Reply
 from .admission import RequestAdmission
 from pal_shell_worker.protocol import RemoteError
 
@@ -69,14 +70,14 @@ class TransportOwner:
         identity = self._identity(capability)
         connection = self.native.begin(*identity)
         try:
-            # Connection decodes detached MessagePack values at the wire boundary.
+            # Connection presents detached Portal values at the host boundary.
             return await connection.request(method, params,
                 timeout_ms=max(35000, int(params.get('wait_ms') or 0) + 5000))
         finally:
             if not self.native.end(*identity):
                 raise RuntimeError('native transport call was not active')
-            if self._quiesced is not None and not self._quiesced.done() and not self.native.inflight(identity[1]):
-                self._quiesced.set_result(None)
+            if self._quiesced is not None and self._quiesced.pending and not self.native.inflight(identity[1]):
+                self._quiesced.publish(None)
 
     def _interrupt(self):
         try:
@@ -91,7 +92,7 @@ class TransportOwner:
     def _start_close(self, generation):
         coroutine = None
         try:
-            self._quiesced = asyncio.get_running_loop().create_future()
+            self._quiesced = Reply()
             coroutine = self._finish_close(generation)
             self._close_task = asyncio.create_task(coroutine)
         except BaseException:
@@ -103,7 +104,7 @@ class TransportOwner:
     async def _finish_close(self, generation):
         try:
             if self.native.inflight(generation):
-                await asyncio.wait_for(asyncio.shield(self._quiesced), self.drain_timeout)
+                await asyncio.wait_for(self._quiesced.wait(), self.drain_timeout)
             connection = self.native.start_close(generation)
             await connection.close()
         except BaseException as exc:
