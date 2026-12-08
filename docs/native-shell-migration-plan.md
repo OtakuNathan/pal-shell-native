@@ -1,8 +1,8 @@
 # Shell Native 第二阶段：Native 微内核迁移计划
 
-状态：Phase 1–6 的 Linux 实现已接入实际本地、远端、Bunshin 与文件入口，最终安装包组合验收为 597 passed / 4 skipped；补齐同版本 Telegram provider 夹具后另有定向验证，证据见文末。Windows 原型的新 Portal/uv 适配尚未完成，是否纳入本轮待用户确认；macOS、ARM 和其他 Python ABI 未在本机验证。Phase 7 未激活、未部署、未推送，完整跨平台 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，与当时 Pal Native 79 / IR 21 配套。目标仍是减少 Python hot-path ownership，不扩大权限或改变业务语义。
+状态：Phase 1–6 的 Linux 实现已接入实际本地、远端、Bunshin 与文件入口，此前安装包组合验收为 597 passed / 4 skipped；补齐同版本 Telegram provider 夹具后另有定向验证。最新模块拆分和提交前复核见文末。Windows 原型的新 Portal/uv 适配尚未完成，是否纳入本轮待用户确认；macOS、ARM 和其他 Python ABI 未在本机验证。Phase 7 未激活、未部署；Linux 迁移分支已有远端提交，完整跨平台 Phase 1–7 未完成。原始基线 Shell Native 0.9.1 commit 466dda61，与当时 Pal Native 79 / IR 21 配套。目标仍是减少 Python hot-path ownership，不扩大权限或改变业务语义。
 
-当前默认构建已启用 generated Engine owner/clock、Lease 和 FF 本地输入/输出；旧 Engine 只作为显式 `PAL_SHELL_LEGACY_ORACLE=ON` oracle。默认构建切换不代表剩余 Python 协调和 Phase 4/5/6 已验收。
+当前默认构建已启用 generated Engine owner/clock、Lease 和 FF 本地输入/输出；旧 Engine 只作为显式 `PAL_SHELL_LEGACY_ORACLE=ON` oracle。本文保留迁移过程记录，早期待办和阶段性验收数据应结合文末的最新状态解读。
 
 ## 1. 现状盘点
 
@@ -3679,3 +3679,48 @@ were rechecked afterward. Native-core mode on this old snapshot is not implied b
 these Python-mode results. Remote workers still need the matched protocol-4
 version; this audit does not claim compatibility with old protocol-3 workers and
 does not probe or upgrade the user's configured remote machines.
+
+### Module split and pre-push review (2026-12-08)
+
+On `migration/native-shell-phase6`, the changes after `9d841e4` separate
+implementation responsibilities while preserving public entry points and wire
+versions:
+
+- Engine implementation declarations move to `native/engine/engine_impl.hpp`;
+  reactor/ingress/shutdown and session IO/timers/process completion move to
+  separate translation units. Both normal and exception-disabled CMake targets
+  compile the new sources.
+- Worker connection/framing/authentication state moves to `standalone/peer_table.hpp`;
+  parked FF recovery waits move to `standalone/read_waiter.hpp`; shared records
+  move to `standalone/types.hpp`. Worker shutdown still physically joins Engine,
+  channels and read waits before their callback targets retire.
+- Python separates the shell owner, router IO, observation acknowledgement and
+  model-context projection into dedicated modules. Existing runtime/observation
+  imports remain available. The moved projection has the same AST after the
+  receiver parameter rename; the router mixin explicitly preserves superclass
+  output-release dispatch.
+
+Pre-push validation uses current compiled modules and the fixed paired Pal
+source/native snapshot described above. Native focused tests pass **13/13**,
+including exit races, physical join, output release, ingress, typed transport,
+retention, streaming, Worker, endpoint and cross-process behavior. The matching
+ASan/UBSan build passes **6/6** focused tests. No further full native/formal run
+was needed after the existing **157/157** run for these sources.
+
+Actual temporary plugin-package loading in NativeCoreHost, import boundaries,
+compatibility exports and remote readiness pass **12 tests**; evidence is
+`build/modern/prepush-modular-package.{log,xml}`. This package is assembled from
+the current plugin source and current compiled native artifacts, without
+installing or activating it in the live runtime. It is not a newly published
+release wheel. The broader focused Python regression run passes **169 tests**
+with **1 skip**, covering production host behavior, observations, Bunshin,
+package lifecycle, session contexts, output cleanup, remote routing, passive
+projection and the Portal service. The skip is isolated SSH integration because
+sshd is unavailable. Evidence: `build/modern/prepush-modular-focused.{log,xml}`.
+
+The older **597 passed / 4 skipped** installed-wheel combination is historical
+acceptance for the prior artifacts, not a claimed rerun for this split. The
+generated Python bridge and shared file-engine export consistency checks pass.
+`LoopRef` intrusive lifetime retention and required callback routing pointers
+remain; this split does not claim their removal. Existing Windows/other-platform
+gaps and Phase 7 cleanup/activation remain open.
