@@ -14,9 +14,9 @@ int main() {
     // Split 4-byte emoji U+1F600 (F0 9F 98 80) across two chunks
     const std::uint8_t part1[] = {'a', 0xF0, 0x9F};
     const std::uint8_t part2[] = {0x98, 0x80, 'b'};
-    san.feed(part1, sizeof(part1), out);
-    san.feed(part2, sizeof(part2), out);
-    san.finish(out);
+    out += san.feed(part1, sizeof(part1));
+    out += san.feed(part2, sizeof(part2));
+    out += san.finish();
     assert(out == std::string("a\xF0\x9F\x98\x80"
                               "b"));
 
@@ -24,8 +24,8 @@ int main() {
     san.reset();
     out.clear();
     const std::uint8_t bad[] = {0xFF, 0xC0, 0xAF, 0xED, 0xA0, 0x80, 0xE2, 0x82};
-    san.feed(bad, sizeof(bad), out);
-    san.finish(out);
+    out += san.feed(bad, sizeof(bad));
+    out += san.finish();
     // Expected U+FFFD count: 0xFF(1) + 0xC0(1) + 0xAF(1) + 0xED(1) + 0xA0(1) + 0x80(1) + truncated [E2 82](1) = 7 U+FFFDs
     std::string expected;
     for(int i = 0; i < 7; ++i) expected += "\xEF\xBF\xBD";

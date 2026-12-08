@@ -34,7 +34,7 @@ struct AuthCredentials {
   std::array<std::uint8_t, 32> private_key{};
 };
 
-inline int connect_unix_socket(std::string const& path) noexcept {
+inline int connect_unix_socket(std::string path) noexcept {
   if(path.empty() || path.size() >= sizeof(sockaddr_un::sun_path)) return -1;
   int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if(fd < 0) return -1;
@@ -93,7 +93,7 @@ class Sidecar final {
   flux_foundry::uv_executor* executor_ = nullptr;
 
   template <class Result>
-  void finish_query_inflight(std::int64_t target_id, std::uint64_t expected_gen, std::string const& op_id, portal::async_result<Result> result) {
+  void finish_query_inflight(std::int64_t target_id, std::uint64_t expected_gen, std::string op_id, portal::async_result<Result> result) {
     std::function<void(portal::async_result<wire::QueryWire>)> cb;
     bool counted_dispatch = false;
     owner_.write([&](State& s) {
@@ -169,12 +169,15 @@ public:
       auto it = s.slots.find(id);
       return it == s.slots.end() ? nullptr : it->second->transport.get();
     });
-    if(!transport || !transport->open()) { (void)registry_.end_dispatch(); return false; }
-    auto submitted = transport->async_round_trip(std::move(request),
-      [this, cb = std::move(completion)](rpc::bytes response, portal::async_error error) mutable {
-        (void)registry_.end_dispatch();
-        cb(std::move(response), std::move(error));
-      });
+    if(!transport || !transport->open()) {
+      (void)registry_.end_dispatch();
+      return false;
+    }
+    auto submitted =
+        transport->async_round_trip(std::move(request), [this, cb = std::move(completion)](rpc::bytes response, portal::async_error error) mutable {
+          (void)registry_.end_dispatch();
+          cb(std::move(response), std::move(error));
+        });
     if(!submitted.accepted) (void)registry_.end_dispatch();
     return submitted.accepted;
   }
@@ -184,81 +187,84 @@ public:
   // handshake over Portal Typed RPC, verifying worker_id and protocol_version.
   bool authenticate_target(std::int64_t target_id, AuthCredentials creds, std::function<void(bool, std::string)> callback) {
     if(!registry_.begin_dispatch()) return false;
-    trpc::Transport* transport = nullptr;
-    std::string expected_epoch;
-    owner_.borrow_ro().read([&](State const& s) {
+    const bool started = owner_.write([&](State& s) -> bool {
       auto it = s.slots.find(target_id);
-      if(it != s.slots.end() && it->second->transport && it->second->transport->open()) {
-        transport = it->second->transport.get();
-        expected_epoch = it->second->epoch;
-      }
+      if(it == s.slots.end() || !it->second->transport || !it->second->transport->open()) return false;
+      auto& slot = *it->second;
+      const std::uint64_t expected_gen = slot.generation;
+      std::string expected_epoch = slot.epoch;
+      auto sub = slot.transport->invoke<auth::Hello>(
+          w::limits{},
+          [this, target_id, expected_gen, creds = std::move(creds), expected_epoch = std::move(expected_epoch),
+           cb = std::move(callback)](portal::async_result<auth::HelloReplyWire> hello_res) mutable {
+            if(!bool(hello_res.value)) {
+              (void)registry_.end_dispatch();
+              if(cb) cb(false, "hello_failed");
+              return;
+            }
+            auto const& h = *hello_res.value;
+            if(h.protocol_version != auth::protocol_version) {
+              (void)registry_.end_dispatch();
+              if(cb) cb(false, "protocol_mismatch");
+              return;
+            }
+            if(!creds.worker_id.empty() && h.worker_id != creds.worker_id) {
+              (void)registry_.end_dispatch();
+              if(cb) cb(false, "worker_identity_mismatch");
+              return;
+            }
+            if(!expected_epoch.empty() && h.epoch != expected_epoch) {
+              (void)registry_.end_dispatch();
+              if(cb) cb(false, "runtime_changed");
+              return;
+            }
+            auto msg = auth::canonical_auth_message(h.nonce, h.worker_id, h.epoch, creds.client_id);
+            auto sig = msg ? auth::ed25519_sign_hex(creds.private_key, *msg) : std::nullopt;
+            if(!sig) {
+              (void)registry_.end_dispatch();
+              if(cb) cb(false, "sign_failed");
+              return;
+            }
+            const std::string negotiated_epoch = h.epoch;
+            const bool sent_auth = owner_.write([&](State& s2) -> bool {
+              auto it2 = s2.slots.find(target_id);
+              if(it2 == s2.slots.end() || it2->second->generation != expected_gen || !it2->second->transport || !it2->second->transport->open()) {
+                return false;
+              }
+              return it2->second->transport
+                  ->invoke<auth::Authenticate>(
+                      w::limits{},
+                      [this, target_id, expected_gen, negotiated_epoch, cb = std::move(cb)](portal::async_result<auth::AuthReplyWire> auth_res) mutable {
+                        bool ok = bool(auth_res.value) && auth_res.value->ok;
+                        std::string err;
+                        if(ok) {
+                          owner_.write([&](State& s3) {
+                            auto it3 = s3.slots.find(target_id);
+                            if(it3 != s3.slots.end() && it3->second->generation == expected_gen) {
+                              it3->second->epoch = negotiated_epoch;
+                              it3->second->gate.connected(negotiated_epoch);
+                            }
+                          });
+                        } else if(bool(auth_res.value) && auth_res.value->failure.present) {
+                          err = auth_res.value->failure.value.code;
+                        } else {
+                          err = "auth_failed";
+                        }
+                        (void)registry_.end_dispatch();
+                        if(cb) cb(ok, std::move(err));
+                      },
+                      auth::AuthWire{creds.client_id, std::move(*sig)})
+                  .accepted;
+            });
+            if(!sent_auth) {
+              (void)registry_.end_dispatch();
+              if(cb) cb(false, "auth_send_failed");
+            }
+          },
+          auth::HelloWire{auth::protocol_version});
+      return sub.accepted;
     });
-    if(!transport) {
-      (void)registry_.end_dispatch();
-      return false;
-    }
-    auto sub = trpc::invoke<auth::Hello>(
-        transport, w::limits{},
-        [this, target_id, transport, creds = std::move(creds), expected_epoch = std::move(expected_epoch),
-         cb = std::move(callback)](portal::async_result<auth::HelloReplyWire> hello_res) mutable {
-          if(!bool(hello_res.value)) {
-            (void)registry_.end_dispatch();
-            if(cb) cb(false, "hello_failed");
-            return;
-          }
-          auto const& h = *hello_res.value;
-          if(h.protocol_version != auth::protocol_version) {
-            (void)registry_.end_dispatch();
-            if(cb) cb(false, "protocol_mismatch");
-            return;
-          }
-          if(!creds.worker_id.empty() && h.worker_id != creds.worker_id) {
-            (void)registry_.end_dispatch();
-            if(cb) cb(false, "worker_identity_mismatch");
-            return;
-          }
-          if(!expected_epoch.empty() && h.epoch != expected_epoch) {
-            (void)registry_.end_dispatch();
-            if(cb) cb(false, "runtime_changed");
-            return;
-          }
-          auto msg = auth::canonical_auth_message(h.nonce, h.worker_id, h.epoch, creds.client_id);
-          auto sig = msg ? auth::ed25519_sign_hex(creds.private_key, *msg) : std::nullopt;
-          if(!sig) {
-            (void)registry_.end_dispatch();
-            if(cb) cb(false, "sign_failed");
-            return;
-          }
-          const std::string negotiated_epoch = h.epoch;
-          auto auth_sub = trpc::invoke<auth::Authenticate>(
-              transport, w::limits{},
-              [this, target_id, negotiated_epoch, cb = std::move(cb)](portal::async_result<auth::AuthReplyWire> auth_res) mutable {
-                bool ok = bool(auth_res.value) && auth_res.value->ok;
-                std::string err;
-                if(ok) {
-                  owner_.write([&](State& s) {
-                    auto it = s.slots.find(target_id);
-                    if(it != s.slots.end()) {
-                      it->second->epoch = negotiated_epoch;
-                      it->second->gate.connected(negotiated_epoch);
-                    }
-                  });
-                } else if(bool(auth_res.value) && auth_res.value->failure.present) {
-                  err = auth_res.value->failure.value.code;
-                } else {
-                  err = "auth_failed";
-                }
-                (void)registry_.end_dispatch();
-                if(cb) cb(ok, std::move(err));
-              },
-              auth::AuthWire{creds.client_id, std::move(*sig)});
-          if(!auth_sub.accepted) {
-            (void)registry_.end_dispatch();
-            if(cb) cb(false, "auth_send_failed");
-          }
-        },
-        auth::HelloWire{auth::protocol_version});
-    if(!sub.accepted) {
+    if(!started) {
       (void)registry_.end_dispatch();
       return false;
     }
@@ -340,7 +346,7 @@ public:
   // transitions RemoteGate to unknown outcome, frees SlotRequests immediately,
   // invokes the caller callback once with operation_canceled, and absorbs any
   // late wire reply arriving subsequently from the remote worker.
-  bool cancel_operation(std::int64_t target_id, std::string const& op_id) {
+  bool cancel_operation(std::int64_t target_id, std::string op_id) {
     std::function<void(portal::async_result<wire::QueryWire>)> cb;
     const bool cancelled = owner_.write([&](State& s) -> bool {
       auto it = s.slots.find(target_id);
@@ -368,18 +374,15 @@ public:
       (void)registry_.end_dispatch();
       return false;
     }
-    trpc::Transport* transport = nullptr;
-    std::uint64_t gen = 0;
-    std::uint64_t scope_id = 0;
     const std::string op_id = request.identity.operation;
-    const bool admitted = owner_.write([&](State& s) -> bool {
+    const bool sent = owner_.write([&](State& s) -> bool {
       auto it = s.slots.find(target_id);
       if(it == s.slots.end() || !it->second->transport || !it->second->transport->open()) return false;
       auto& slot = *it->second;
       if(!request.identity.epoch.empty() && !slot.epoch.empty() && request.identity.epoch != slot.epoch) return false;
       const auto created = slot.requests.begin(op_id, true);
       if(created.result != SlotRequests::Begin::created) return false;
-      scope_id = created.id;
+      const std::uint64_t scope_id = created.id;
       if(slot.requests.admit(scope_id) != SlotRequests::Admission::granted) {
         (void)slot.requests.finish(scope_id);
         return false;
@@ -396,8 +399,7 @@ public:
         return false;
       }
       if(request.identity.epoch.empty()) request.identity.epoch = slot.epoch;
-      gen = slot.generation;
-      transport = slot.transport.get();
+      const std::uint64_t gen = slot.generation;
       InFlightOp op{};
       op.generation = gen;
       op.scope_id = scope_id;
@@ -406,27 +408,21 @@ public:
       op.tracked_gate = true;
       op.query_cb = std::move(callback);
       slot.inflight.emplace(op_id, std::move(op));
+      auto sub = slot.transport->invoke<wire::Submit>(
+          w::limits{},
+          [this, target_id, gen, op_id](portal::async_result<wire::QueryWire> result) mutable {
+            finish_query_inflight(target_id, gen, std::move(op_id), std::move(result));
+          },
+          std::move(request));
+      if(!sub.accepted) {
+        slot.inflight.erase(op_id);
+        (void)slot.gate.failed(op_id, true, slot.epoch);
+        (void)slot.requests.finish(scope_id);
+        return false;
+      }
       return true;
     });
-    if(!admitted) {
-      (void)registry_.end_dispatch();
-      return false;
-    }
-    auto sub = trpc::invoke<wire::Submit>(
-        transport, w::limits{},
-        [this, target_id, gen, op_id](portal::async_result<wire::QueryWire> result) mutable {
-          finish_query_inflight(target_id, gen, op_id, std::move(result));
-        },
-        std::move(request));
-    if(!sub.accepted) {
-      owner_.write([&](State& s) {
-        auto it = s.slots.find(target_id);
-        if(it != s.slots.end()) {
-          it->second->inflight.erase(op_id);
-          (void)it->second->gate.failed(op_id, true, it->second->epoch);
-          (void)it->second->requests.finish(scope_id);
-        }
-      });
+    if(!sent) {
       (void)registry_.end_dispatch();
       return false;
     }
@@ -436,23 +432,20 @@ public:
   template <class Method, class Request>
   bool send_simple(std::int64_t target_id, Request req, std::function<void(portal::async_result<typename Method::result_type>)> callback) {
     if(!registry_.begin_dispatch()) return false;
-    trpc::Transport* transport = nullptr;
-    owner_.borrow_ro().read([&](State const& s) {
+    const bool sent = owner_.write([&](State& s) -> bool {
       auto it = s.slots.find(target_id);
-      if(it != s.slots.end() && it->second->transport && it->second->transport->open()) transport = it->second->transport.get();
+      if(it == s.slots.end() || !it->second->transport || !it->second->transport->open()) return false;
+      return it->second->transport
+          ->invoke<Method>(
+              w::limits{},
+              [this, cb = std::move(callback)](portal::async_result<typename Method::result_type> result) mutable {
+                (void)registry_.end_dispatch();
+                if(cb) cb(std::move(result));
+              },
+              std::move(req))
+          .accepted;
     });
-    if(!transport) {
-      (void)registry_.end_dispatch();
-      return false;
-    }
-    auto sub = trpc::invoke<Method>(
-        transport, w::limits{},
-        [this, cb = std::move(callback)](portal::async_result<typename Method::result_type> result) mutable {
-          (void)registry_.end_dispatch();
-          if(cb) cb(std::move(result));
-        },
-        std::move(req));
-    if(!sub.accepted) {
+    if(!sent) {
       (void)registry_.end_dispatch();
       return false;
     }

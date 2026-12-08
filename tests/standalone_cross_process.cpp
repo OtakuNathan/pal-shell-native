@@ -28,10 +28,12 @@ int main(int argc, char** argv) {
   std::filesystem::create_directories(out_dir);
 
   // 1. Generate real Ed25519 keypairs (authorized client + unauthorized attacker)
-  std::array<std::uint8_t, 32> client_priv{}, client_pub{};
-  std::array<std::uint8_t, 32> bad_priv{}, bad_pub{};
-  assert(auth::ed25519_generate_keypair(&client_priv, &client_pub));
-  assert(auth::ed25519_generate_keypair(&bad_priv, &bad_pub));
+  auto client_kp = auth::ed25519_generate_keypair();
+  auto bad_kp = auth::ed25519_generate_keypair();
+  assert(client_kp.has_value() && bad_kp.has_value());
+  auto const client_priv = client_kp->private_key;
+  auto const client_pub = client_kp->public_key;
+  auto const bad_priv = bad_kp->private_key;
 
   // Verify owner-private 0600 key file loading & symlink/permission rejection
   const std::string key_file = tmp_dir + "/client.key";
@@ -41,12 +43,11 @@ int main(int argc, char** argv) {
     const std::string hex = auth::to_hex(client_priv.data(), client_priv.size()) + "\n";
     assert(::write(kfd, hex.data(), hex.size()) == static_cast<ssize_t>(hex.size()));
     ::close(kfd);
-    std::array<std::uint8_t, 32> loaded{};
-    assert(auth::load_private_key_file(key_file, &loaded));
-    assert(loaded == client_priv);
+    auto loaded = auth::load_private_key_file(key_file);
+    assert(loaded.has_value() && *loaded == client_priv);
     // Group-readable key file must be refused!
     assert(::chmod(key_file.c_str(), 0640) == 0);
-    assert(!auth::load_private_key_file(key_file, &loaded));
+    assert(!auth::load_private_key_file(key_file).has_value());
     assert(::chmod(key_file.c_str(), 0600) == 0);
   }
 
@@ -90,13 +91,14 @@ int main(int argc, char** argv) {
       ::close(raw_fd);
       bool done = false;
       bool failed = false;
-      assert(trpc::invoke<wire::Submit>(
-                 &rogue, w::limits{},
-                 [&](portal::async_result<wire::QueryWire> res) {
-                   failed = !bool(res.value);
-                   done = true;
-                 },
-                 wire::SubmitWire{{epoch, "op-rogue"}, "printf pwned", "", {}, false, 1000, {}})
+      assert(rogue
+                 .invoke<wire::Submit>(
+                     w::limits{},
+                     [&](portal::async_result<wire::QueryWire> res) {
+                       failed = !bool(res.value);
+                       done = true;
+                     },
+                     wire::SubmitWire{{epoch, "op-rogue"}, "printf pwned", "", {}, false, 1000, {}})
                  .accepted);
       while(!done && uv_loop_alive(&loop)) (void)uv_run(&loop, UV_RUN_ONCE);
       assert(done && failed);
@@ -159,10 +161,11 @@ int main(int argc, char** argv) {
       assert(submit_done && oid > 0);
 
       bool read_done = false;
-      assert(hub.send_simple<wire::ReadOutput>(1, wire::ReadOutputWire{{hub.epoch(1), {true, oid}, {}}, 0, 0, 4096, snapshot.proof}, [&](portal::async_result<wire::OutputReadReplyWire> res) {
-        assert(bool(res.value) && res.value->chunk.present && res.value->chunk.value.bytes == "cross-proc-ok\n");
-        read_done = true;
-      }));
+      assert(hub.send_simple<wire::ReadOutput>(1, wire::ReadOutputWire{{hub.epoch(1), {true, oid}, {}}, 0, 0, 4096, snapshot.proof},
+                                               [&](portal::async_result<wire::OutputReadReplyWire> res) {
+                                                 assert(bool(res.value) && res.value->chunk.present && res.value->chunk.value.bytes == "cross-proc-ok\n");
+                                                 read_done = true;
+                                               }));
       while(!read_done && uv_loop_alive(&loop)) (void)uv_run(&loop, UV_RUN_ONCE);
       assert(read_done);
 
@@ -175,8 +178,10 @@ int main(int argc, char** argv) {
       ::close(next_fd);
       assert(replacement.freeze());
       bool replacement_ready = false;
-      assert(replacement.authenticate_target(1, hs::AuthCredentials{worker_id, "pal-client-1", client_priv},
-        [&](bool ok, std::string) { assert(ok); replacement_ready = true; }));
+      assert(replacement.authenticate_target(1, hs::AuthCredentials{worker_id, "pal-client-1", client_priv}, [&](bool ok, std::string) {
+        assert(ok);
+        replacement_ready = true;
+      }));
       while(!replacement_ready && uv_loop_alive(&loop)) (void)uv_run(&loop, UV_RUN_ONCE);
       assert(replacement_ready);
       hub.close_all();
@@ -191,10 +196,12 @@ int main(int argc, char** argv) {
       while(!query_done && uv_loop_alive(&loop)) (void)uv_run(&loop, UV_RUN_ONCE);
       assert(query_done);
       bool retained_read = false;
-      assert(replacement.send_simple<wire::ReadOutput>(1, wire::ReadOutputWire{{replacement.epoch(1), {true, oid}, {}}, 0, 0, 4096, snapshot.proof}, [&](portal::async_result<wire::OutputReadReplyWire> res) {
-        assert(bool(res.value) && res.value->chunk.present && res.value->chunk.value.bytes == "cross-proc-ok\n");
-        retained_read = true;
-      }));
+      assert(replacement.send_simple<wire::ReadOutput>(1, wire::ReadOutputWire{{replacement.epoch(1), {true, oid}, {}}, 0, 0, 4096, snapshot.proof},
+                                                       [&](portal::async_result<wire::OutputReadReplyWire> res) {
+                                                         assert(bool(res.value) && res.value->chunk.present &&
+                                                                res.value->chunk.value.bytes == "cross-proc-ok\n");
+                                                         retained_read = true;
+                                                       }));
       while(!retained_read && uv_loop_alive(&loop)) (void)uv_run(&loop, UV_RUN_ONCE);
       assert(retained_read);
 

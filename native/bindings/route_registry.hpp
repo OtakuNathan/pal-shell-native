@@ -55,22 +55,24 @@ class RouteRegistry final {
     if(!value) throw std::invalid_argument("retired route handle");
     return *value;
   }
-  static RouteIndex index_value(RouteOwner const& core, bool sessions, bool contexts = false) {
-    struct Item {
-      RouteId order;
-      std::string key;
-      RouteId handle;
-    };
-    std::vector<Item> ordered;
-    if(sessions)
-      for(auto const& [key, value] : core.sessions()) ordered.push_back({value.order, std::to_string(key), value.handle});
-    else
-      for(auto const& [key, value] : core.operations())
-        if(!contexts || core.context_present(value.handle)) ordered.push_back({value.order, key, value.handle});
-    std::sort(ordered.begin(), ordered.end(), [](auto const& a, auto const& b) { return a.order < b.order; });
-    RouteIndex result{sessions, {}};
-    for(auto& item : ordered) result.entries.emplace_back(std::move(item.key), item.handle);
-    return result;
+  static RouteIndex index_value(lease::access::shared_access<RouteOwner> owner, bool sessions, bool contexts = false) {
+    return owner.read([=](RouteOwner const& core) {
+      struct Item {
+        RouteId order;
+        std::string key;
+        RouteId handle;
+      };
+      std::vector<Item> ordered;
+      if(sessions)
+        for(auto const& [key, value] : core.sessions()) ordered.push_back({value.order, std::to_string(key), value.handle});
+      else
+        for(auto const& [key, value] : core.operations())
+          if(!contexts || core.context_present(value.handle)) ordered.push_back({value.order, key, value.handle});
+      std::sort(ordered.begin(), ordered.end(), [](auto const& a, auto const& b) { return a.order < b.order; });
+      RouteIndex result{sessions, {}};
+      for(auto& item : ordered) result.entries.emplace_back(std::move(item.key), item.handle);
+      return result;
+    });
   }
 
 public:
@@ -165,10 +167,12 @@ public:
     return read([&](RouteOwner const& core) { return core.same_epoch(id, epoch); });
   }
   RouteIndex index(bool sessions) const {
-    return read([=](RouteOwner const& core) { return index_value(core, sessions); });
+    check();
+    return index_value(owner_.borrow_ro(), sessions);
   }
   RouteIndex context_index() const {
-    return read([](RouteOwner const& core) { return index_value(core, false, true); });
+    check();
+    return index_value(owner_.borrow_ro(), false, true);
   }
   RouteId allocate(bool public_id) {
     return write([=](RouteOwner& core) {

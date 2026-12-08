@@ -199,8 +199,8 @@ public:
   Reply capture(std::string session, domain::ObservationSnapshotInput input) noexcept {
     if(closed_) return {Code::closed};
     if(!valid(session)) return {Code::invalid};
-    auto projection = domain::observation_projection(input);
-    if(!projection) return {Code::invalid};
+    auto projected = domain::observation_projection(std::move(input));
+    if(!projected) return {Code::invalid};
     SnapshotOwner* owner = nullptr;
     std::size_t empty = capacity;
     for(std::size_t i = 0; i < capacity; ++i) {
@@ -217,15 +217,15 @@ public:
     if(owner) {
       if(owner->candidate) return {Code::refused};
       if(owner->current) {
-        if(domain::snapshot_is_older(input.order, owner->current->order)) return {Code::covered};
-        const bool changed = owner->current->projection != *projection;
+        if(domain::snapshot_is_older(projected->order, owner->current->order)) return {Code::covered};
+        const bool changed = owner->current->projection != projected->projection;
         revision = owner->current->revision;
         if(changed && revision == std::numeric_limits<Id>::max()) return {Code::exhausted};
         revision += changed;
       }
     } else if(empty == capacity) return {Code::full};
     if(!next_) return {Code::exhausted};
-    auto candidate = std::unique_ptr<Snapshot>(new(std::nothrow) Snapshot(next_, revision, std::move(*projection), input.order));
+    auto candidate = std::unique_ptr<Snapshot>(new(std::nothrow) Snapshot(next_, revision, std::move(projected->projection), projected->order));
     if(!candidate) return {Code::full};
     if(!owner) {
       auto created = std::unique_ptr<SnapshotOwner>(new(std::nothrow) SnapshotOwner{std::move(session), {}, {}});
@@ -257,12 +257,12 @@ public:
       }
     return {Code::missing};
   }
-  Reply matches_snapshot(std::string const& session, domain::ObservationSnapshotInput input) const noexcept {
+  Reply matches_snapshot(std::string session, domain::ObservationSnapshotInput input) const noexcept {
     if(closed_) return {Code::closed};
-    auto projection = domain::observation_projection(input);
-    if(!projection) return {Code::invalid};
+    auto projected = domain::observation_projection(std::move(input));
+    if(!projected) return {Code::invalid};
     for(auto const& owner : snapshots_)
-      if(owner && owner->session == session && owner->current) return {owner->current->projection == *projection ? Code::ok : Code::refused};
+      if(owner && owner->session == session && owner->current) return {owner->current->projection == projected->projection ? Code::ok : Code::refused};
     return {Code::missing};
   }
   Reply offer(std::string session, std::string key, std::string identity, Id event, Id revision, Id out, Id err, Id watch = 0, bool terminal = false) noexcept {

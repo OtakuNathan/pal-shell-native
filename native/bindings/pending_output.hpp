@@ -8,13 +8,26 @@ template <> struct py_backend::converter<pal_shell::PendingInput> {
       return {};
     }
     pal_shell::PendingInput result;
-    if(!observation_snapshot_py::counter(raw, "session_id", result.session) || !observation_snapshot_py::counter(raw, "target", result.target) ||
-       !observation_snapshot_py::counter(raw, "stdout_total", result.out) || !observation_snapshot_py::counter(raw, "stderr_total", result.err) ||
-       !observation_snapshot_py::counter(raw, "event_sequence", result.sequence))
-      return {};
-    for(auto [name, field] : {std::pair{"runtime_epoch", &result.epoch}, std::pair{"output_id", &result.output}}) {
-      auto* value = PyDict_GetItemString(raw, name);
-      if(value && !observation_snapshot_py::scalar(value, *field)) return {};
+    auto session = observation_snapshot_py::counter(raw, "session_id");
+    auto target = session ? observation_snapshot_py::counter(raw, "target") : std::nullopt;
+    auto out = target ? observation_snapshot_py::counter(raw, "stdout_total") : std::nullopt;
+    auto err = out ? observation_snapshot_py::counter(raw, "stderr_total") : std::nullopt;
+    auto sequence = err ? observation_snapshot_py::counter(raw, "event_sequence") : std::nullopt;
+    if(!sequence) return {};
+    result.session = *session;
+    result.target = *target;
+    result.out = *out;
+    result.err = *err;
+    result.sequence = *sequence;
+    if(auto* value = PyDict_GetItemString(raw, "runtime_epoch")) {
+      auto parsed = observation_snapshot_py::scalar(value);
+      if(!parsed) return {};
+      result.epoch = std::move(*parsed);
+    }
+    if(auto* value = PyDict_GetItemString(raw, "output_id")) {
+      auto parsed = observation_snapshot_py::scalar(value);
+      if(!parsed) return {};
+      result.output = std::move(*parsed);
     }
     if(auto* epoch = PyDict_GetItemString(raw, "runtime_epoch")) {
       // Match the existing observation scope's scalar string representation.

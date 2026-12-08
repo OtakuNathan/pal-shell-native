@@ -163,12 +163,12 @@ int main(int argc, char** argv) {
       std::cerr << "pal-shell-local-worker: " << failure->diagnostic() << '\n';
       return 1;
     }
-    auto& engine = *std::get<std::unique_ptr<Engine>>(created);
-    pal::shell::contract::LocalCommandAdapter controller(engine);
-    const auto bound = engine.try_bind([&](const Event& event) {
+    auto engine_owner = std::move(std::get<std::unique_ptr<Engine>>(created));
+    pal::shell::contract::LocalCommandAdapter controller(lease::access::make_rw(*engine_owner));
+    const auto bound = controller.bind([&](const Event& event) {
       try {
         w::bytes body;
-        auto projected = pal::shell::contract::project_local_event(event);
+        auto projected = pal::shell::contract::project_local_event(lease::access::make_ro(event));
         auto* record = std::get_if<LocalEvent>(&projected);
         if(!record || w::encode_into<w::record<LocalEvent>>(*record, body) != w::errc::ok) replies.stop();
         else replies.send(0, std::move(body));
@@ -179,8 +179,9 @@ int main(int argc, char** argv) {
     router.define<LocalRpcHello>([&] { return LocalHello{static_cast<EngineID>(::getpid()), epoch, PAL_SHELL_VERSION}; });
     router.define<LocalRpcSubmit>([&](LocalCommand command) {
       // Remaining STL/codec allocation boundary; business refusal is typed.
-      try { return controller.submit(std::move(command)); }
-      catch(const std::exception& error) { return std::string(error.what()).substr(0, 8192); }
+      try {
+        return controller.submit(std::move(command));
+      } catch(const std::exception& error) { return std::string(error.what()).substr(0, 8192); }
     });
 #ifdef PAL_SHELL_GENERATED_CLOCK
     const auto input = pal::shell::io::serve_local_frames(fd, [&](std::uint64_t id, w::bytes frame) {
@@ -188,10 +189,10 @@ int main(int argc, char** argv) {
       router.dispatch_into(std::move(frame), response);
       replies.send(id, std::move(response));
     });
-    if(!input.started || input.end == pal::shell::io::LocalReadEnd::allocation_failed ||
-       input.end == pal::shell::io::LocalReadEnd::handler_failed || input.end == pal::shell::io::LocalReadEnd::flow_failed) {
+    if(!input.started || input.end == pal::shell::io::LocalReadEnd::allocation_failed || input.end == pal::shell::io::LocalReadEnd::handler_failed ||
+       input.end == pal::shell::io::LocalReadEnd::flow_failed) {
       replies.stop();
-      (void)engine.try_close();
+      (void)controller.close();
       std::cerr << "pal-shell-local-worker: input owner failed, stage " << static_cast<int>(input.end) << ", code " << input.code << '\n';
       return 1;
     }
@@ -215,7 +216,7 @@ int main(int argc, char** argv) {
     }
 #endif
     replies.stop();
-    return engine.try_close() == portal::pal_shell::EngineCloseOutcome::closed ? 0 : 1;
+    return controller.close() == portal::pal_shell::EngineCloseOutcome::closed ? 0 : 1;
   } catch(const std::exception& error) {
     std::cerr << "pal-shell-local-worker: " << error.what() << '\n';
     return 1;

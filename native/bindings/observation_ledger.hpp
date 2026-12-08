@@ -154,10 +154,11 @@ public:
   }
   ObservationReply offer(std::string session, std::string key, std::string identity, std::uint64_t revision, ObservationInput input) {
     auto result = write([&](Core& core) {
-      auto projection = ::pal::shell::domain::observation_projection(input);
-      if(!projection) return Core::Reply{Core::Code::invalid};
-      return core.offer(std::move(session), std::move(key), std::move(identity), input.order.sequence.value(), revision, input.order.bytes.stdout_bytes.value(),
-                        input.order.bytes.stderr_bytes.value(), input.order.watch.value(), input.order.terminal);
+      auto projected = ::pal::shell::domain::observation_projection(std::move(input));
+      if(!projected) return Core::Reply{Core::Code::invalid};
+      return core.offer(std::move(session), std::move(key), std::move(identity), projected->order.sequence.value(), revision,
+                        projected->order.bytes.stdout_bytes.value(), projected->order.bytes.stderr_bytes.value(), projected->order.watch.value(),
+                        projected->order.terminal);
     });
     if(result.code == Core::Code::ok && result.generation) result.publication = this;
     return result;

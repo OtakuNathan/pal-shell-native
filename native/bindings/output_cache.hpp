@@ -1,6 +1,7 @@
 #pragma once
 #include "native/service/output_cache.hpp"
 #include "portal/backends/python.h"
+#include <optional>
 namespace portal::pal_shell {
 struct CacheBytes {
   ::pal::shell::service::output_cache::Buffer value;
@@ -25,22 +26,27 @@ template <> struct py_backend::converter<pal_shell::LocalOutput> {
       return {};
     }
     pal_shell::LocalOutput result;
-    auto counter = [&](char const* name, std::uint64_t& value) {
+    auto counter = [&](char const* name) -> std::optional<std::uint64_t> {
       auto* raw = PyDict_GetItemString(object, name);
-      if(!raw) return !PyErr_Occurred();
+      if(!raw) return PyErr_Occurred() ? std::nullopt : std::optional<std::uint64_t>(0);
       if(!PyLong_CheckExact(raw)) {
         PyErr_Format(PyExc_TypeError, "%s must be an integer", name);
-        return false;
+        return std::nullopt;
       }
-      value = PyLong_AsUnsignedLongLong(raw);
-      return !PyErr_Occurred();
+      auto value = PyLong_AsUnsignedLongLong(raw);
+      if(PyErr_Occurred()) return std::nullopt;
+      return static_cast<std::uint64_t>(value);
     };
     const char* paths[]{"stdout_path", "stderr_path"};
     const char* totals[]{"stdout_total", "stderr_total"};
     const char* offsets[]{"stdout_offset", "stderr_offset"};
     const char* bytes[]{"stdout_bytes", "stderr_bytes"};
     for(unsigned s = 0; s < 2; ++s) {
-      if(!counter(totals[s], result.totals[s]) || !counter(offsets[s], result.offsets[s])) return {};
+      auto total = counter(totals[s]);
+      auto offset = total ? counter(offsets[s]) : std::nullopt;
+      if(!offset) return {};
+      result.totals[s] = *total;
+      result.offsets[s] = *offset;
       auto* path = PyDict_GetItemString(object, paths[s]);
       if(path && path != Py_None) {
         if(!PyUnicode_CheckExact(path)) {

@@ -33,7 +33,11 @@ struct AuthPolicy {
   std::string worker_id;
   std::map<std::string, std::array<std::uint8_t, 32>> authorized_clients;
 };
-struct BoundaryRequest { std::uint64_t id; std::string method; std::string payload; };
+struct BoundaryRequest {
+  std::uint64_t id;
+  std::string method;
+  std::string payload;
+};
 struct BoundaryRoute {
   void* target = nullptr;
   void (*request)(void*, BoundaryRequest) = nullptr;
@@ -65,6 +69,55 @@ class Worker final {
     bool session_released = false;
     portal::pal_shell::Event observed;
     bool measured = false;
+
+    void apply_event(lease::access::shared_access<portal::pal_shell::Event> event_ref) noexcept {
+      event_ref.read([&](portal::pal_shell::Event const& ev) noexcept {
+        // A late receipt cannot regress a terminal record or a newer watch/event.
+        if(ev.watch_generation < watch || ev.event_sequence < sequence) return;
+        auto parsed_state = contract::parse_process_status(ev.status);
+        if(contract::terminal(static_cast<contract::ProcessState>(state)) && parsed_state && !contract::terminal(*parsed_state)) return;
+        observed = ev;
+        measured = ev.stdout_total.has_value() && ev.stderr_total.has_value();
+        if(auto parsed = contract::parse_process_status(ev.status)) {
+          state = static_cast<std::uint8_t>(*parsed);
+          if(contract::terminal(*parsed)) live_session = false;
+        }
+        if(ev.event_sequence > sequence) sequence = ev.event_sequence;
+        watch = ev.watch_generation;
+        if(ev.stdout_total) stdout_bytes = *ev.stdout_total;
+        if(ev.stderr_total) stderr_bytes = *ev.stderr_total;
+        if(ev.has_returncode) {
+          exit_status = w::option<std::int32_t>{true, ev.returncode};
+        } else if(ev.signal > 0) {
+          exit_status = w::option<std::int32_t>{true, -ev.signal};
+        }
+      });
+    }
+
+    wire::SnapshotWire to_snapshot(std::string epoch, std::string proof) const {
+      wire::SnapshotWire result{
+          {std::move(epoch), identity_id}, sequence, watch, state, stdout_bytes, stderr_bytes, exit_status,
+      };
+      result.session_id = session_id;
+      result.output_id = output_id;
+      result.output_token = token;
+      result.proof = std::move(proof);
+      result.execution = operation_id;
+      auto const& ev = observed;
+      result.event_kind = ev.event_kind;
+      result.elapsed_ms = ev.elapsed_ms;
+      result.remaining_ms = ev.remaining_ms;
+      result.wake_remaining_ms = ev.wake_remaining_ms;
+      result.has_deadline = ev.has_deadline;
+      result.has_wake = ev.has_wake;
+      result.watching = ev.watching;
+      result.tty = ev.tty;
+      result.truncated = ev.truncated;
+      result.signal = ev.signal;
+      result.error = ev.error;
+      result.observation_error = ev.observation_error;
+      return result;
+    }
   };
 
   struct PendingEngineCall {
@@ -130,6 +183,16 @@ class Worker final {
     lease::access::exclusive_access<PeerState> owner;
     std::unique_ptr<channel_io::Channel> channel;
     Peer(Worker* service, std::uint64_t id) : service(service), id(id), owner(lease::access::make_rw(state)) {}
+
+    void send(channel_io::Bytes framed) {
+      if(channel && channel->open()) {
+        (void)channel->send(std::move(framed));
+        return;
+      }
+      owner.write([&](PeerState& s) {
+        if(!s.bound) s.deferred.push_back(std::move(framed));
+      });
+    }
   };
 
   std::unique_ptr<State> state_;
@@ -144,21 +207,19 @@ class Worker final {
   flux_foundry::uv_executor* executor_ = nullptr;
   w::limits limits_{};
   BoundaryRoute boundary_{};
-  recovery::Route read_route_{
-    this,
-    [](void* target, std::uint64_t id, recovery::Handle endpoint) noexcept {
-      auto* self = static_cast<Worker*>(target);
-      auto retained = self->owner_.write([&](State& s) {
-        auto found = s.reads.find(id);
-        if(found == s.reads.end()) return false;
-        found->second.endpoint = endpoint;
-        return true;
-      });
-      if(!retained) endpoint.notify();
-      self->wake_reads();
-    },
-    [](void* target, std::uint64_t id, recovery::Outcome, unsigned) noexcept { static_cast<Worker*>(target)->finish_read(id); }
-  };
+  recovery::Route read_route_{this,
+                              [](void* target, std::uint64_t id, recovery::Handle endpoint) noexcept {
+                                auto* self = static_cast<Worker*>(target);
+                                auto retained = self->owner_.write([&](State& s) {
+                                  auto found = s.reads.find(id);
+                                  if(found == s.reads.end()) return false;
+                                  found->second.endpoint = endpoint;
+                                  return true;
+                                });
+                                if(!retained) endpoint.notify();
+                                self->wake_reads();
+                              },
+                              [](void* target, std::uint64_t id, recovery::Outcome, unsigned) noexcept { static_cast<Worker*>(target)->finish_read(id); }};
   lease::access::exclusive_access<recovery::Route> read_route_owner_{lease::access::make_rw(read_route_)};
   std::optional<recovery::Blueprint> read_plan_;
 
@@ -187,61 +248,8 @@ class Worker final {
     return out;
   }
 
-  wire::SnapshotWire to_snapshot(std::string const& epoch, SessionRecord const& rec) const {
-    wire::SnapshotWire result{
-        {epoch, rec.identity_id}, rec.sequence, rec.watch, rec.state, rec.stdout_bytes, rec.stderr_bytes, rec.exit_status,
-    };
-    result.session_id = rec.session_id;
-    result.output_id = rec.output_id;
-    result.output_token = rec.token;
-    if(rec.measured) result.proof = core_.sign_snapshot(rec.token, rec.stdout_bytes, rec.stderr_bytes);
-    result.execution = rec.operation_id;
-    auto const& ev = rec.observed;
-    result.event_kind = ev.event_kind;
-    result.elapsed_ms = ev.elapsed_ms;
-    result.remaining_ms = ev.remaining_ms;
-    result.wake_remaining_ms = ev.wake_remaining_ms;
-    result.has_deadline = ev.has_deadline;
-    result.has_wake = ev.has_wake;
-    result.watching = ev.watching;
-    result.tty = ev.tty;
-    result.truncated = ev.truncated;
-    result.signal = ev.signal;
-    result.error = ev.error;
-    result.observation_error = ev.observation_error;
-    return result;
-  }
-
-  static void apply_engine_event(SessionRecord& rec, portal::pal_shell::Event const& ev) noexcept {
-    // A late receipt cannot regress a terminal record or a newer watch/event.
-    if(ev.watch_generation < rec.watch || ev.event_sequence < rec.sequence) return;
-    auto parsed_state = contract::parse_process_status(ev.status);
-    if(contract::terminal(static_cast<contract::ProcessState>(rec.state)) && parsed_state && !contract::terminal(*parsed_state)) return;
-    rec.observed = ev;
-    rec.measured = ev.stdout_total.has_value() && ev.stderr_total.has_value();
-    if(auto parsed = contract::parse_process_status(ev.status)) {
-      rec.state = static_cast<std::uint8_t>(*parsed);
-      if(contract::terminal(*parsed)) rec.live_session = false;
-    }
-    if(ev.event_sequence > rec.sequence) rec.sequence = ev.event_sequence;
-    rec.watch = ev.watch_generation;
-    if(ev.stdout_total) rec.stdout_bytes = *ev.stdout_total;
-    if(ev.stderr_total) rec.stderr_bytes = *ev.stderr_total;
-    if(ev.has_returncode) {
-      rec.exit_status = w::option<std::int32_t>{true, ev.returncode};
-    } else if(ev.signal > 0) {
-      rec.exit_status = w::option<std::int32_t>{true, -ev.signal};
-    }
-  }
-
-  void send_peer(Peer& peer, channel_io::Bytes framed) {
-    if(peer.channel && peer.channel->open()) {
-      (void)peer.channel->send(std::move(framed));
-      return;
-    }
-    peer.owner.write([&](PeerState& s) {
-      if(!s.bound) s.deferred.push_back(std::move(framed));
-    });
+  std::string sign_record_proof(bool measured, std::string token, std::uint64_t stdout_bytes, std::uint64_t stderr_bytes) const {
+    return measured ? core_.sign_snapshot(std::move(token), stdout_bytes, stderr_bytes) : std::string{};
   }
 
   void send_frame(std::uint64_t request, w::bytes body) {
@@ -254,54 +262,59 @@ class Worker final {
     });
     if(!route) return; // A disconnected caller cannot retire the operation.
     auto peer = peers_.find(route->first);
-    if(peer != peers_.end()) send_peer(*peer->second, frame_envelope(route->second, std::move(body)));
+    if(peer != peers_.end()) peer->second->send(frame_envelope(route->second, std::move(body)));
   }
 
-  template <class Method> void send_reply(std::uint64_t frame_id, typename Method::result_type const& reply) {
+  template <class Method> void send_reply(std::uint64_t frame_id, typename Method::result_type reply) {
     w::bytes body;
     if(rpc::encode_response<Method>(body, reply, limits_) == rpc::errc::ok) { send_frame(frame_id, std::move(body)); }
   }
 
-  void send_rpc_error(std::uint64_t frame_id, rpc::envelope const& env, rpc::errc status) {
+  void send_rpc_error(std::uint64_t frame_id, rpc::envelope env, rpc::errc status) {
     w::bytes body;
     (void)rpc::error_reply(body, env, status, limits_);
     if(!body.empty()) send_frame(frame_id, std::move(body));
   }
 
-  template <class Method> bool decode_request(rpc::envelope const& env, typename Method::arguments* out) const {
-    if(env.revision != Method::revision || env.fingerprint != Method::fingerprint()) return false;
+  template <class Method> std::optional<typename Method::arguments> decode_request(rpc::envelope env) const {
+    if(env.revision != Method::revision || env.fingerprint != Method::fingerprint()) return std::nullopt;
+    typename Method::arguments out{};
     w::reader reader(env.payload, limits_);
-    if(!Method::read_args(reader, *out, std::make_index_sequence<Method::arity>{}) || !reader.empty()) return false;
-    return true;
+    if(!Method::read_args(reader, out, std::make_index_sequence<Method::arity>{}) || !reader.empty()) return std::nullopt;
+    return out;
   }
 
-  void append_event_locked(State& s, SessionRecord const& rec) {
+  void publish_snapshot_event(wire::SnapshotWire snapshot, bool watching) {
     w::bytes payload;
-    if(w::encode_into<w::record<wire::SnapshotWire>>(to_snapshot(s.epoch, rec), payload) != w::errc::ok) return;
-    (void)core_.publish_event(rec.output_id, static_cast<contract::ProcessState>(rec.state), rec.observed.watching,
-      std::string(reinterpret_cast<char const*>(payload.data()), payload.size()), rec.operation_id);
+    const auto output_id = snapshot.output_id;
+    const auto state = static_cast<contract::ProcessState>(snapshot.state);
+    auto operation_id = snapshot.execution;
+    if(w::encode_into<w::record<wire::SnapshotWire>>(std::move(snapshot), payload) != w::errc::ok) return;
+    (void)core_.publish_event(output_id, state, watching, std::string(reinterpret_cast<char const*>(payload.data()), payload.size()), std::move(operation_id));
   }
 
   void park_read(channel_io::Frame frame, std::string operation, std::uint64_t cursor, bool events, unsigned deadline, std::uint64_t auth_peer = 0) {
     auto control = cancellation::make();
     if(!control || !read_plan_) {
-      if(auth_peer) { if(auto peer = peers_.find(auth_peer); peer != peers_.end()) reject_peer(*peer->second); return; }
+      if(auth_peer) {
+        reject_peer(auth_peer);
+        return;
+      }
       rpc::envelope env{};
       if(rpc::read_envelope(w::view(frame.body), rpc::request_magic, env, limits_) == rpc::errc::ok) {
         auto epoch = owner_.borrow_ro().read([](State const& s) { return s.epoch; });
-        handle_frame(std::move(frame), env, epoch, false);
+        handle_frame(std::move(frame), env, std::move(epoch), false);
       }
       return;
     }
     const auto id = frame.id;
     owner_.write([&](State& s) { s.reads.emplace(id, ReadWait{std::move(frame), std::move(operation), cursor, events, {}, control, auth_peer}); });
-    auto state = std::make_unique<recovery::State>(recovery::State{recovery::Phase{}, 0, 1, 1, true, false, false,
-      recovery::Outcome::success, deadline});
+    auto state = std::make_unique<recovery::State>(recovery::State{recovery::Phase{}, 0, 1, 1, true, false, false, recovery::Outcome::success, deadline});
     recovery::Job job(loop_, id, read_route_owner_.borrow_ro(), std::move(state));
     recovery::Receiver receiver{read_route_owner_.borrow_ro(), id, control};
     using View = decltype(ff::runner_impl::borrow_blueprint(*read_plan_));
-    ff::flow_runner<recovery::Blueprint, recovery::Receiver, cancellation::Control, View> runner(
-      ff::runner_impl::borrow_blueprint(*read_plan_), control, receiver);
+    ff::flow_runner<recovery::Blueprint, recovery::Receiver, cancellation::Control, View> runner(ff::runner_impl::borrow_blueprint(*read_plan_), control,
+                                                                                                 receiver);
     if(!runner(std::move(job))) receiver.emplace(recovery::Result(ff::error_tag, domain::FlowFailure{ff::flow_error_code::awaitable_create_failed}));
   }
   void finish_read(std::uint64_t id) {
@@ -317,14 +330,15 @@ class Worker final {
     });
     if(auth_peer) {
       auto found = peers_.find(auth_peer);
-      if(found != peers_.end() && !found->second->owner.borrow_ro().read([](PeerState const& p) { return p.closed || p.dfa.multiplexed(); })) reject_peer(*found->second);
+      if(found != peers_.end() && !found->second->owner.borrow_ro().read([](PeerState const& p) { return p.closed || p.dfa.multiplexed(); }))
+        reject_peer(auth_peer);
       return;
     }
     if(!request) return;
     rpc::envelope env{};
     if(rpc::read_envelope(w::view(request->body), rpc::request_magic, env, limits_) == rpc::errc::ok) {
-      const auto epoch = owner_.borrow_ro().read([](State const& s) { return s.epoch; });
-      handle_frame(std::move(*request), env, epoch, false);
+      auto epoch = owner_.borrow_ro().read([](State const& s) { return s.epoch; });
+      handle_frame(std::move(*request), env, std::move(epoch), false);
     }
   }
   void wake_reads() {
@@ -333,11 +347,14 @@ class Worker final {
       for(auto const& [id, read] : s.reads) {
         if(read.auth_peer) {
           auto found = peers_.find(read.auth_peer);
-          if(read.endpoint && (s.closing || found == peers_.end() || found->second->owner.borrow_ro().read([](PeerState const& p) { return p.closed || p.dfa.multiplexed(); }))) out.push_back(read.endpoint);
+          if(read.endpoint &&
+             (s.closing || found == peers_.end() || found->second->owner.borrow_ro().read([](PeerState const& p) { return p.closed || p.dfa.multiplexed(); })))
+            out.push_back(read.endpoint);
           continue;
         }
-        if(read.endpoint && (s.closing || !s.replies.contains(id) || (read.events ? !core_.events_page(read.cursor, 1).empty()
-            : !s.pending_ops.contains(read.operation)))) out.push_back(read.endpoint);
+        if(read.endpoint &&
+           (s.closing || !s.replies.contains(id) || (read.events ? !core_.events_page(read.cursor, 1).empty() : !s.pending_ops.contains(read.operation))))
+          out.push_back(read.endpoint);
       }
       return out;
     });
@@ -353,7 +370,10 @@ class Worker final {
   }
 
   void handle_engine_event(portal::pal_shell::Event ev) {
-    struct WakeReads { Worker* owner; ~WakeReads() { owner->wake_reads(); } } wake{this};
+    struct WakeReads {
+      Worker* owner;
+      ~WakeReads() { owner->wake_reads(); }
+    } wake{this};
     if(ev.request == 0) {
       // Unsolicited background session update / terminal exit.
       owner_.write([&](State& s) {
@@ -361,8 +381,8 @@ class Worker final {
         auto it = s.session_to_record.find(ev.session);
         if(it == s.session_to_record.end()) return;
         auto& rec = s.records.at(it->second);
-        apply_engine_event(rec, ev);
-        append_event_locked(s, rec);
+        rec.apply_event(lease::access::make_ro(ev));
+        publish_snapshot_event(rec.to_snapshot(s.epoch, sign_record_proof(rec.measured, rec.token, rec.stdout_bytes, rec.stderr_bytes)), rec.observed.watching);
         (void)core_.observe_output(rec.output_id, static_cast<contract::ProcessState>(rec.state), "{}", rec.token);
       });
       return;
@@ -415,7 +435,7 @@ class Worker final {
         rec.operation_id = pending->operation_id;
         rec.token = core_.output_token(oid);
         rec.live_session = (sid != 0);
-        apply_engine_event(rec, ev);
+        rec.apply_event(lease::access::make_ro(ev));
         s.records[id_key] = rec;
         if(sid != 0) s.session_to_record[sid] = id_key;
         if(oid != 0) s.output_to_record[oid] = id_key;
@@ -425,7 +445,8 @@ class Worker final {
         wire::QueryWire out{};
         out.identity = {s.epoch, rec.operation_id};
         out.state = static_cast<std::uint8_t>(wire::QueryState::complete);
-        out.snapshot = w::option<wire::SnapshotWire>{true, to_snapshot(s.epoch, rec)};
+        out.snapshot =
+            w::option<wire::SnapshotWire>{true, rec.to_snapshot(s.epoch, sign_record_proof(rec.measured, rec.token, rec.stdout_bytes, rec.stderr_bytes))};
         return out;
       });
       owner_.write([&](State& s) { s.completed_queries[pending->operation_id] = reply; });
@@ -443,17 +464,22 @@ class Worker final {
           auto it = s.session_to_record.find(pending->session_id);
           if(it != s.session_to_record.end()) {
             auto& rec = s.records.at(it->second);
-            apply_engine_event(rec, ev);
-            out.snapshot = w::option<wire::SnapshotWire>{true, to_snapshot(s.epoch, rec)};
+            rec.apply_event(lease::access::make_ro(ev));
+            out.snapshot =
+                w::option<wire::SnapshotWire>{true, rec.to_snapshot(s.epoch, sign_record_proof(rec.measured, rec.token, rec.stdout_bytes, rec.stderr_bytes))};
           }
           return out;
         });
       }
-      if(!pending->operation_id.empty()) owner_.write([&](State& s) {
-        wire::QueryWire receipt{{s.epoch, pending->operation_id}, static_cast<std::uint8_t>(reply.failure.present ? wire::QueryState::failed : wire::QueryState::complete),
-          reply.snapshot, reply.failure, {}};
-        s.completed_queries[pending->operation_id] = std::move(receipt);
-      });
+      if(!pending->operation_id.empty())
+        owner_.write([&](State& s) {
+          wire::QueryWire receipt{{s.epoch, pending->operation_id},
+                                  static_cast<std::uint8_t>(reply.failure.present ? wire::QueryState::failed : wire::QueryState::complete),
+                                  reply.snapshot,
+                                  reply.failure,
+                                  {}};
+          s.completed_queries[pending->operation_id] = std::move(receipt);
+        });
       send_reply<wire::ReadSession>(pending->frame_id, reply);
       return;
     }
@@ -479,13 +505,14 @@ class Worker final {
           auto it = s.session_to_record.find(pending->session_id);
           if(it != s.session_to_record.end()) {
             auto& rec = s.records.at(it->second);
-            apply_engine_event(rec, ev);
+            rec.apply_event(lease::access::make_ro(ev));
             if(pending->method_id == wire::ReleaseSession::id) {
               rec.session_released = true;
               rec.live_session = false;
             }
             if(pending->method_id == wire::Watch::id || pending->method_id == wire::Unwatch::id) core_.discard_event(rec.output_id);
-            out.snapshot = w::option<wire::SnapshotWire>{true, to_snapshot(s.epoch, rec)};
+            out.snapshot =
+                w::option<wire::SnapshotWire>{true, rec.to_snapshot(s.epoch, sign_record_proof(rec.measured, rec.token, rec.stdout_bytes, rec.stderr_bytes))};
           }
           if(pending->method_id == wire::WriteInput::id) {
             out.control = w::option<wire::ControlReceiptWire>{true, {static_cast<std::uint8_t>(wire::ControlReceiptKind::input_accepted)}};
@@ -558,12 +585,12 @@ class Worker final {
   }
 
   static void on_frame_trampoline(void* target, channel_io::Frame frame) {
-    auto& peer = *static_cast<Peer*>(target);
-    peer.service->handle_peer_frame(peer, std::move(frame));
+    auto* peer = static_cast<Peer*>(target);
+    peer->service->handle_peer_frame(peer->id, std::move(frame));
   }
   static void on_closed_trampoline(void* target, int) noexcept {
-    auto& peer = *static_cast<Peer*>(target);
-    peer.service->handle_closed(peer);
+    auto* peer = static_cast<Peer*>(target);
+    peer->service->handle_closed(peer->id);
   }
 
   std::uint64_t next_engine_req_id() noexcept {
@@ -573,52 +600,85 @@ class Worker final {
     return static_cast<int>(core_.index(2, std::move(operation), 0, std::move(fingerprint), {}, false).number);
   }
 
-  void reject_peer(Peer& peer) {
+  void reject_peer(std::uint64_t peer_id) {
+    auto found = peers_.find(peer_id);
+    if(found == peers_.end()) return;
     owner_.write([](State& s) noexcept { ++s.rejected_frames; });
-    peer.owner.write([](PeerState& p) noexcept { p.dfa.reject(); });
-    if(peer.channel) peer.channel->stop();
+    found->second->owner.write([](PeerState& p) noexcept { p.dfa.reject(); });
+    if(found->second->channel) found->second->channel->stop();
   }
 
-  template<class Method> void peer_reply(Peer& peer, std::uint64_t id, typename Method::result_type const& result) {
+  template <class Method> void peer_reply(std::uint64_t peer_id, std::uint64_t id, typename Method::result_type result) {
+    auto found = peers_.find(peer_id);
+    if(found == peers_.end()) return;
     w::bytes body;
-    if(rpc::encode_response<Method>(body, result, limits_) != rpc::errc::ok) { reject_peer(peer); return; }
-    send_peer(peer, frame_envelope(id, std::move(body)));
+    if(rpc::encode_response<Method>(body, result, limits_) != rpc::errc::ok) {
+      reject_peer(peer_id);
+      return;
+    }
+    found->second->send(frame_envelope(id, std::move(body)));
   }
 
-  void handle_peer_frame(Peer& peer, channel_io::Frame frame) {
-    if(!engine_ || owner_.borrow_ro().read([](State const& s) { return s.closing; })) { reject_peer(peer); return; }
+  void handle_peer_frame(std::uint64_t peer_id, channel_io::Frame frame) {
+    auto peer_it = peers_.find(peer_id);
+    if(peer_it == peers_.end()) return;
+    auto& peer = *peer_it->second;
+    if(!engine_ || owner_.borrow_ro().read([](State const& s) { return s.closing; })) {
+      reject_peer(peer_id);
+      return;
+    }
     rpc::envelope env{};
-    if(rpc::read_envelope(w::view(frame.body), rpc::request_magic, env, limits_) != rpc::errc::ok) { reject_peer(peer); return; }
+    if(rpc::read_envelope(w::view(frame.body), rpc::request_magic, env, limits_) != rpc::errc::ok) {
+      reject_peer(peer_id);
+      return;
+    }
     const auto stage = peer.owner.borrow_ro().read([](PeerState const& p) { return p.dfa.state(); });
-    const auto epoch = owner_.borrow_ro().read([](State const& s) { return s.epoch; });
+    auto epoch = owner_.borrow_ro().read([](State const& s) { return s.epoch; });
     if(stage == domain::WireDfa::State::AwaitHello && env.method_id == auth::ConsumeGrant::id) {
-      auth::ConsumeGrant::arguments args;
-      if(!frame.id || !boundary_.request || !decode_request<auth::ConsumeGrant>(env, &args)) { reject_peer(peer); return; }
-      auto request = std::move(std::get<0>(args));
+      auto args = frame.id && boundary_.request ? decode_request<auth::ConsumeGrant>(env) : std::nullopt;
+      if(!args) {
+        reject_peer(peer_id);
+        return;
+      }
+      auto request = std::move(std::get<0>(*args));
       if((request.method != "consume_privileged" && request.method != "consume_management") ||
-         !peer.owner.write([&](PeerState& p) { return p.dfa.on_grant(frame.body.size()); })) { reject_peer(peer); return; }
+         !peer.owner.write([&](PeerState& p) { return p.dfa.on_grant(frame.body.size()); })) {
+        reject_peer(peer_id);
+        return;
+      }
       const auto stamp = owner_.write([&](State& s) -> std::uint64_t {
         if(s.replies.size() >= 256 || s.next_frame == std::numeric_limits<std::uint64_t>::max()) return 0;
         const auto id = s.next_frame++;
-        s.replies.emplace(id, std::pair{peer.id, frame.id});
+        s.replies.emplace(id, std::pair{peer_id, frame.id});
         s.grants.insert(id);
         return id;
       });
-      if(!stamp) { reject_peer(peer); return; }
+      if(!stamp) {
+        reject_peer(peer_id);
+        return;
+      }
       boundary_.request(boundary_.target, BoundaryRequest{stamp, std::move(request.method), std::move(request.payload)});
       return;
     }
     if(stage == domain::WireDfa::State::AwaitHello) {
-      auth::Hello::arguments args;
-      if(!frame.id || env.method_id != auth::Hello::id || !decode_request<auth::Hello>(env, &args)
-         || std::get<0>(args).protocol_version != auth::protocol_version) { reject_peer(peer); return; }
+      auto args = (frame.id && env.method_id == auth::Hello::id) ? decode_request<auth::Hello>(env) : std::nullopt;
+      if(!args || std::get<0>(*args).protocol_version != auth::protocol_version) {
+        reject_peer(peer_id);
+        return;
+      }
 #ifdef PAL_SHELL_HAS_OPENSSL
       auto nonce = auth::random_nonce_hex();
-      if(!nonce) { reject_peer(peer); return; }
+      if(!nonce) {
+        reject_peer(peer_id);
+        return;
+      }
 #else
       // Authenticated listeners are unavailable without the crypto provider.
       std::optional<std::string> nonce;
-      if(owner_.borrow_ro().read([](State const& s) { return s.auth_policy.require_auth; })) { reject_peer(peer); return; }
+      if(owner_.borrow_ro().read([](State const& s) { return s.auth_policy.require_auth; })) {
+        reject_peer(peer_id);
+        return;
+      }
       nonce = hex_digest64(epoch);
 #endif
       auto worker_id = owner_.borrow_ro().read([](State const& s) { return s.auth_policy.worker_id; });
@@ -626,14 +686,20 @@ class Worker final {
         p.nonce = *nonce;
         return p.dfa.on_hello(frame.body.size());
       });
-      if(!accepted) { reject_peer(peer); return; }
-      peer_reply<auth::Hello>(peer, frame.id, auth::HelloReplyWire{auth::protocol_version, std::move(worker_id), epoch, *nonce});
+      if(!accepted) {
+        reject_peer(peer_id);
+        return;
+      }
+      peer_reply<auth::Hello>(peer_id, frame.id, auth::HelloReplyWire{auth::protocol_version, std::move(worker_id), std::move(epoch), *nonce});
       return;
     }
     if(stage == domain::WireDfa::State::AwaitAuth) {
-      auth::Authenticate::arguments args;
-      if(!frame.id || env.method_id != auth::Authenticate::id || !decode_request<auth::Authenticate>(env, &args)) { reject_peer(peer); return; }
-      auto const& req = std::get<0>(args);
+      auto args = (frame.id && env.method_id == auth::Authenticate::id) ? decode_request<auth::Authenticate>(env) : std::nullopt;
+      if(!args) {
+        reject_peer(peer_id);
+        return;
+      }
+      auto const& req = std::get<0>(*args);
       const auto nonce = peer.owner.borrow_ro().read([](PeerState const& p) { return p.nonce; });
       bool verified = false;
 #ifdef PAL_SHELL_HAS_OPENSSL
@@ -651,54 +717,65 @@ class Worker final {
         return true;
       });
       if(!accepted) {
-        peer_reply<auth::Authenticate>(peer, frame.id, auth::AuthReplyWire{false,
-          {true, make_failure(contract::Extent::not_started, "auth_failed", "Client authentication failed")}});
-        reject_peer(peer);
+        peer_reply<auth::Authenticate>(
+            peer_id, frame.id, auth::AuthReplyWire{false, {true, make_failure(contract::Extent::not_started, "auth_failed", "Client authentication failed")}});
+        reject_peer(peer_id);
         return;
       }
-      peer_reply<auth::Authenticate>(peer, frame.id, auth::AuthReplyWire{true, {}});
+      peer_reply<auth::Authenticate>(peer_id, frame.id, auth::AuthReplyWire{true, {}});
       wake_reads();
       return;
     }
-    if(!peer.owner.write([&](PeerState& p) { return p.dfa.on_request(frame.id, frame.body.size()); })) { reject_peer(peer); return; }
+    if(!peer.owner.write([&](PeerState& p) { return p.dfa.on_request(frame.id, frame.body.size()); })) {
+      reject_peer(peer_id);
+      return;
+    }
     // Socket request IDs are independent. A native correlation stamp routes
     // each accepted completion to its exact connection, never to a replacement.
     const auto stamp = owner_.write([&](State& s) -> std::uint64_t {
       if(s.replies.size() >= 256 || s.next_frame == std::numeric_limits<std::uint64_t>::max()) return 0;
       const auto stamp = s.next_frame++;
-      s.replies.emplace(stamp, std::pair{peer.id, frame.id});
+      s.replies.emplace(stamp, std::pair{peer_id, frame.id});
       return stamp;
     });
-    if(!stamp) { reject_peer(peer); return; }
+    if(!stamp) {
+      reject_peer(peer_id);
+      return;
+    }
     frame.id = stamp;
-    handle_frame(std::move(frame), env, epoch);
+    handle_frame(std::move(frame), env, std::move(epoch));
   }
 
-  void handle_frame(channel_io::Frame frame, rpc::envelope const& env, std::string const& epoch, bool may_wait = true) {
+  void handle_frame(channel_io::Frame frame, rpc::envelope env, std::string epoch, bool may_wait = true) {
     const auto fingerprint = hex_digest64(std::string_view(reinterpret_cast<char const*>(frame.body.data()), frame.body.size()));
     switch(env.method_id) {
     case auth::BoundaryCall::id: {
-      auth::BoundaryCall::arguments args;
-      if(!decode_request<auth::BoundaryCall>(env, &args)) { send_rpc_error(frame.id, env, rpc::errc::incompatible_schema); return; }
-      auto req = std::move(std::get<0>(args));
-      const bool cold = req.method == "metadata" || req.method == "owned_query" || req.method.starts_with("file_") || req.method == "prepare_privileged"
-        || req.method == "commit_privileged" || req.method == "privileged_query" || req.method == "privileged_session"
-        || req.method == "privileged_observe" || req.method == "privileged_read" || req.method == "privileged_release" || req.method == "privileged_output";
+      auto args = decode_request<auth::BoundaryCall>(env);
+      if(!args) {
+        send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
+        return;
+      }
+      auto req = std::move(std::get<0>(*args));
+      const bool cold = req.method == "metadata" || req.method == "owned_query" || req.method.starts_with("file_") || req.method == "prepare_privileged" ||
+                        req.method == "commit_privileged" || req.method == "privileged_query" || req.method == "privileged_session" ||
+                        req.method == "privileged_observe" || req.method == "privileged_read" || req.method == "privileged_release" ||
+                        req.method == "privileged_output";
       if(!cold || !boundary_.request) {
-        send_reply<auth::BoundaryCall>(frame.id, auth::BoundaryReplyWire{{},
-          {true, make_failure(contract::Extent::not_started, "boundary_unavailable", "Matching file/helper boundary required")}});
+        send_reply<auth::BoundaryCall>(
+            frame.id,
+            auth::BoundaryReplyWire{{}, {true, make_failure(contract::Extent::not_started, "boundary_unavailable", "Matching file/helper boundary required")}});
         return;
       }
       boundary_.request(boundary_.target, BoundaryRequest{frame.id, std::move(req.method), std::move(req.payload)});
       return;
     }
     case wire::Submit::id: {
-      wire::Submit::arguments args;
-      if(!decode_request<wire::Submit>(env, &args)) {
+      auto args = decode_request<wire::Submit>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto req = std::move(std::get<0>(args));
+      auto req = std::move(std::get<0>(*args));
       wire::QueryWire out{};
       out.identity = {epoch, req.identity.operation};
       const auto check = common_worker::validate_submit({
@@ -763,8 +840,10 @@ class Worker final {
           }
           auto it = s.op_to_record.find(req.identity.operation);
           if(it != s.op_to_record.end()) {
+            auto const& rec = s.records.at(it->second);
             q.state = static_cast<std::uint8_t>(wire::QueryState::complete);
-            q.snapshot = w::option<wire::SnapshotWire>{true, to_snapshot(s.epoch, s.records.at(it->second))};
+            q.snapshot =
+                w::option<wire::SnapshotWire>{true, rec.to_snapshot(s.epoch, sign_record_proof(rec.measured, rec.token, rec.stdout_bytes, rec.stderr_bytes))};
             return q;
           }
           return std::nullopt;
@@ -823,14 +902,14 @@ class Worker final {
       return;
     }
     case wire::Query::id: {
-      wire::Query::arguments args;
-      if(!decode_request<wire::Query>(env, &args)) {
+      auto args = decode_request<wire::Query>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto const& req = std::get<0>(args);
-      if(may_wait && req.wait_ms && req.wait_ms <= 300000 && (req.epoch.empty() || req.epoch == epoch)
-          && owner_.borrow_ro().read([&](State const& s) { return s.pending_ops.contains(req.operation); })) {
+      auto const& req = std::get<0>(*args);
+      if(may_wait && req.wait_ms && req.wait_ms <= 300000 && (req.epoch.empty() || req.epoch == epoch) &&
+         owner_.borrow_ro().read([&](State const& s) { return s.pending_ops.contains(req.operation); })) {
         park_read(std::move(frame), req.operation, 0, false, req.wait_ms);
         return;
       }
@@ -854,20 +933,22 @@ class Worker final {
           q.failure = w::option<wire::FailureWire>{true, make_failure(contract::Extent::unknown, "execution_unknown", "No operation record")};
           return q;
         }
+        auto const& rec = s.records.at(it->second);
         q.state = static_cast<std::uint8_t>(wire::QueryState::complete);
-        q.snapshot = w::option<wire::SnapshotWire>{true, to_snapshot(s.epoch, s.records.at(it->second))};
+        q.snapshot =
+            w::option<wire::SnapshotWire>{true, rec.to_snapshot(s.epoch, sign_record_proof(rec.measured, rec.token, rec.stdout_bytes, rec.stderr_bytes))};
         return q;
       });
       send_reply<wire::Query>(frame.id, out);
       return;
     }
     case wire::Observe::id: {
-      wire::Observe::arguments args;
-      if(!decode_request<wire::Observe>(env, &args)) {
+      auto args = decode_request<wire::Observe>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto const& req = std::get<0>(args);
+      auto const& req = std::get<0>(*args);
       auto out = owner_.borrow_ro().read([&](State const& s) -> wire::ObservationWire {
         wire::ObservationWire obs{};
         if(!req.epoch.empty() && req.epoch != s.epoch) {
@@ -879,19 +960,21 @@ class Worker final {
           obs.failure = w::option<wire::FailureWire>{true, make_failure(contract::Extent::not_started, "invalid_session", "Session is unknown or released")};
           return obs;
         }
-        obs.snapshot = w::option<wire::SnapshotWire>{true, to_snapshot(s.epoch, it->second)};
+        auto const& rec = it->second;
+        obs.snapshot =
+            w::option<wire::SnapshotWire>{true, rec.to_snapshot(s.epoch, sign_record_proof(rec.measured, rec.token, rec.stdout_bytes, rec.stderr_bytes))};
         return obs;
       });
       send_reply<wire::Observe>(frame.id, out);
       return;
     }
     case wire::ReadSession::id: {
-      wire::ReadSession::arguments args;
-      if(!decode_request<wire::ReadSession>(env, &args)) {
+      auto args = decode_request<wire::ReadSession>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto const& req = std::get<0>(args);
+      auto const& req = std::get<0>(*args);
       if(!req.identity.epoch.empty() && req.identity.epoch != epoch) {
         wire::ObservationWire out{};
         out.failure = w::option<wire::FailureWire>{true, make_failure(contract::Extent::unknown, "runtime_changed", "Runtime identity changed")};
@@ -905,14 +988,21 @@ class Worker final {
             auto found = s.completed_queries.find(req.operation);
             return found == s.completed_queries.end() ? std::nullopt : std::optional<wire::QueryWire>(found->second);
           });
-          if(prior) { send_reply<wire::ReadSession>(frame.id, wire::ObservationWire{prior->snapshot, prior->failure}); return; }
-          if(may_wait) { park_read(std::move(frame), req.operation, 0, false, req.wait_ms ? std::min(req.wait_ms, 300000u) : 1); return; }
+          if(prior) {
+            send_reply<wire::ReadSession>(frame.id, wire::ObservationWire{prior->snapshot, prior->failure});
+            return;
+          }
+          if(may_wait) {
+            park_read(std::move(frame), req.operation, 0, false, req.wait_ms ? std::min(req.wait_ms, 300000u) : 1);
+            return;
+          }
           send_reply<wire::ReadSession>(frame.id, wire::ObservationWire{});
           return;
         }
         if(admission != 0) {
           wire::ObservationWire out{};
-          out.failure = {true, make_failure(contract::Extent::not_started, admission == 2 ? "operation_conflict" : "operation_capacity", "Read was not admitted")};
+          out.failure = {true,
+                         make_failure(contract::Extent::not_started, admission == 2 ? "operation_conflict" : "operation_capacity", "Read was not admitted")};
           send_reply<wire::ReadSession>(frame.id, out);
           return;
         }
@@ -931,24 +1021,32 @@ class Worker final {
       });
       const auto rc = engine_->try_read(req_id, req.identity.session, static_cast<int>(req.wait_ms));
       if(!rc.accepted()) {
-        owner_.write([&](State& s) { s.pending_calls.erase(req_id); s.pending_ops.erase(req.operation); });
+        owner_.write([&](State& s) {
+          s.pending_calls.erase(req_id);
+          s.pending_ops.erase(req.operation);
+        });
         wire::ObservationWire out{};
         out.failure = w::option<wire::FailureWire>{true, make_failure(contract::Extent::not_started, "rejected", std::string(rc.diagnostic()))};
-        if(!req.operation.empty()) owner_.write([&](State& s) {
-          s.completed_queries[req.operation] = wire::QueryWire{{s.epoch, req.operation}, static_cast<std::uint8_t>(wire::QueryState::failed), {}, out.failure, {}};
-        });
-        if(!req.operation.empty()) { core_.settle_operation(req.operation, true); (void)core_.settle_active_op(); }
+        if(!req.operation.empty())
+          owner_.write([&](State& s) {
+            s.completed_queries[req.operation] =
+                wire::QueryWire{{s.epoch, req.operation}, static_cast<std::uint8_t>(wire::QueryState::failed), {}, out.failure, {}};
+          });
+        if(!req.operation.empty()) {
+          core_.settle_operation(req.operation, true);
+          (void)core_.settle_active_op();
+        }
         send_reply<wire::ReadSession>(frame.id, out);
       }
       return;
     }
     case wire::ReadEvents::id: {
-      wire::ReadEvents::arguments args;
-      if(!decode_request<wire::ReadEvents>(env, &args)) {
+      auto args = decode_request<wire::ReadEvents>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto const& req = std::get<0>(args);
+      auto const& req = std::get<0>(*args);
       if(may_wait && req.wait_ms && req.wait_ms <= 30000 && (req.epoch.empty() || req.epoch == epoch) && core_.events_page(req.cursor, 1).empty()) {
         park_read(std::move(frame), {}, req.cursor, true, req.wait_ms);
         return;
@@ -961,8 +1059,7 @@ class Worker final {
           return batch;
         }
         for(auto const& entry : core_.events_page(req.cursor, 64)) {
-          auto decoded = w::decode<w::record<wire::SnapshotWire>>(w::view{
-            reinterpret_cast<std::uint8_t const*>(entry.payload.data()), entry.payload.size()});
+          auto decoded = w::decode<w::record<wire::SnapshotWire>>(w::view{reinterpret_cast<std::uint8_t const*>(entry.payload.data()), entry.payload.size()});
           if(!decoded) continue;
           decoded.value.event_cursor = entry.cursor.value();
           batch.observations.push_back(std::move(decoded.value));
@@ -974,87 +1071,89 @@ class Worker final {
       return;
     }
     case wire::Watch::id: {
-      wire::Watch::arguments args;
-      if(!decode_request<wire::Watch>(env, &args)) {
+      auto args = decode_request<wire::Watch>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto const& req = std::get<0>(args);
+      auto const& req = std::get<0>(*args);
       dispatch_control<wire::Watch>(frame.id, req.identity, epoch, fingerprint, [&](std::uint64_t rid, std::uint64_t sid) {
         return engine_->try_watch(rid, sid, static_cast<int>(req.wait_ms), static_cast<int>(req.extend_ms));
       });
       return;
     }
     case wire::Extend::id: {
-      wire::Extend::arguments args;
-      if(!decode_request<wire::Extend>(env, &args)) {
+      auto args = decode_request<wire::Extend>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto const& req = std::get<0>(args);
+      auto const& req = std::get<0>(*args);
       dispatch_control<wire::Extend>(frame.id, req.identity, epoch, fingerprint,
                                      [&](std::uint64_t rid, std::uint64_t sid) { return engine_->try_extend(rid, sid, static_cast<int>(req.extend_ms)); });
       return;
     }
     case wire::Unwatch::id: {
-      wire::Unwatch::arguments args;
-      if(!decode_request<wire::Unwatch>(env, &args)) {
+      auto args = decode_request<wire::Unwatch>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto const& req = std::get<0>(args);
+      auto const& req = std::get<0>(*args);
       dispatch_control<wire::Unwatch>(frame.id, req, epoch, fingerprint, [&](std::uint64_t rid, std::uint64_t sid) { return engine_->try_unwatch(rid, sid); });
       return;
     }
     case wire::Resize::id: {
-      wire::Resize::arguments args;
-      if(!decode_request<wire::Resize>(env, &args)) {
+      auto args = decode_request<wire::Resize>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto const& req = std::get<0>(args);
+      auto const& req = std::get<0>(*args);
       dispatch_control<wire::Resize>(frame.id, req.identity, epoch, fingerprint,
                                      [&](std::uint64_t rid, std::uint64_t sid) { return engine_->try_resize(rid, sid, req.rows, req.columns); });
       return;
     }
     case wire::WriteInput::id: {
-      wire::WriteInput::arguments args;
-      if(!decode_request<wire::WriteInput>(env, &args)) {
+      auto args = decode_request<wire::WriteInput>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto req = std::move(std::get<0>(args));
+      auto req = std::move(std::get<0>(*args));
       dispatch_control<wire::WriteInput>(frame.id, req.identity, epoch, fingerprint,
                                          [&](std::uint64_t rid, std::uint64_t sid) { return engine_->try_write(rid, sid, std::move(req.text)); });
       return;
     }
     case wire::Terminate::id: {
-      wire::Terminate::arguments args;
-      if(!decode_request<wire::Terminate>(env, &args)) {
+      auto args = decode_request<wire::Terminate>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto const& req = std::get<0>(args);
-      dispatch_control<wire::Terminate>(frame.id, req, epoch, fingerprint, [&](std::uint64_t rid, std::uint64_t sid) { return engine_->try_terminate(rid, sid); });
+      auto const& req = std::get<0>(*args);
+      dispatch_control<wire::Terminate>(frame.id, req, epoch, fingerprint,
+                                        [&](std::uint64_t rid, std::uint64_t sid) { return engine_->try_terminate(rid, sid); });
       return;
     }
     case wire::ReleaseSession::id: {
-      wire::ReleaseSession::arguments args;
-      if(!decode_request<wire::ReleaseSession>(env, &args)) {
+      auto args = decode_request<wire::ReleaseSession>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto const& req = std::get<0>(args);
-      dispatch_control<wire::ReleaseSession>(frame.id, req, epoch, fingerprint, [&](std::uint64_t rid, std::uint64_t sid) { return engine_->try_release(rid, sid); });
+      auto const& req = std::get<0>(*args);
+      dispatch_control<wire::ReleaseSession>(frame.id, req, epoch, fingerprint,
+                                             [&](std::uint64_t rid, std::uint64_t sid) { return engine_->try_release(rid, sid); });
       return;
     }
     case wire::ReadOutput::id: {
-      wire::ReadOutput::arguments args;
-      if(!decode_request<wire::ReadOutput>(env, &args)) {
+      auto args = decode_request<wire::ReadOutput>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto const& req = std::get<0>(args);
+      auto const& req = std::get<0>(*args);
       if(!req.identity.epoch.empty() && req.identity.epoch != epoch) {
         wire::OutputReadReplyWire out{};
         out.failure = w::option<wire::FailureWire>{true, make_failure(contract::Extent::unknown, "runtime_changed", "Runtime identity changed")};
@@ -1150,12 +1249,12 @@ class Worker final {
       return;
     }
     case wire::ReleaseOutput::id: {
-      wire::ReleaseOutput::arguments args;
-      if(!decode_request<wire::ReleaseOutput>(env, &args)) {
+      auto args = decode_request<wire::ReleaseOutput>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto const& req = std::get<0>(args);
+      auto const& req = std::get<0>(*args);
       if(!req.epoch.empty() && req.epoch != epoch) {
         wire::ReceiptWire out{};
         out.failure = w::option<wire::FailureWire>{true, make_failure(contract::Extent::unknown, "runtime_changed", "Runtime identity changed")};
@@ -1187,12 +1286,12 @@ class Worker final {
       return;
     }
     case wire::DeliveryReceipt::id: {
-      wire::DeliveryReceipt::arguments args;
-      if(!decode_request<wire::DeliveryReceipt>(env, &args)) {
+      auto args = decode_request<wire::DeliveryReceipt>(env);
+      if(!args) {
         send_rpc_error(frame.id, env, rpc::errc::incompatible_schema);
         return;
       }
-      auto const& req = std::get<0>(args);
+      auto const& req = std::get<0>(*args);
       if(!req.identity.epoch.empty() && req.identity.epoch != epoch) {
         wire::ReceiptWire out{};
         out.failure = w::option<wire::FailureWire>{true, make_failure(contract::Extent::unknown, "runtime_changed", "Runtime identity changed")};
@@ -1240,7 +1339,7 @@ class Worker final {
     }
   }
 
-  std::uint64_t resolve_output_id(wire::OutputWire const& id) const {
+  std::uint64_t resolve_output_id(wire::OutputWire id) const {
     return owner_.borrow_ro().read([&](State const& s) -> std::uint64_t {
       if(id.local.present) {
         auto it = s.output_to_record.find(id.local.value);
@@ -1258,8 +1357,7 @@ class Worker final {
   }
 
   template <class Method, class SubmitFn>
-  void dispatch_control(std::uint64_t frame_id, wire::SessionControlWire const& ctrl, std::string const& epoch,
-                        std::string const& fingerprint, SubmitFn&& submit) {
+  void dispatch_control(std::uint64_t frame_id, wire::SessionControlWire ctrl, std::string epoch, std::string fingerprint, SubmitFn&& submit) {
     wire::QueryWire out{};
     out.identity = {epoch, ctrl.operation.operation};
     if(ctrl.operation.epoch != epoch || ctrl.session.epoch != epoch) {
@@ -1276,7 +1374,10 @@ class Worker final {
         return std::nullopt;
       });
       if(prior) send_reply<Method>(frame_id, *prior);
-      else { out.state = static_cast<std::uint8_t>(wire::QueryState::pending); send_reply<Method>(frame_id, out); }
+      else {
+        out.state = static_cast<std::uint8_t>(wire::QueryState::pending);
+        send_reply<Method>(frame_id, out);
+      }
       return;
     }
     if(admission != 0) {
@@ -1308,7 +1409,10 @@ class Worker final {
     });
     const auto rc = submit(req_id, ctrl.session.session);
     if(!rc.accepted()) {
-      owner_.write([&](State& s) { s.pending_calls.erase(req_id); s.pending_ops.erase(ctrl.operation.operation); });
+      owner_.write([&](State& s) {
+        s.pending_calls.erase(req_id);
+        s.pending_ops.erase(ctrl.operation.operation);
+      });
       out.state = static_cast<std::uint8_t>(wire::QueryState::failed);
       out.failure = w::option<wire::FailureWire>{true, make_failure(contract::Extent::not_started, "rejected", std::string(rc.diagnostic()))};
       owner_.write([&](State& s) { s.completed_queries[ctrl.operation.operation] = out; });
@@ -1318,11 +1422,16 @@ class Worker final {
     }
   }
 
-  void handle_closed(Peer& peer) noexcept {
-    peer.owner.write([](PeerState& p) noexcept { p.closed = true; p.dfa.close(); });
+  void handle_closed(std::uint64_t peer_id) noexcept {
+    auto found = peers_.find(peer_id);
+    if(found != peers_.end())
+      found->second->owner.write([](PeerState& p) noexcept {
+        p.closed = true;
+        p.dfa.close();
+      });
     owner_.write([&](State& s) {
       std::erase_if(s.replies, [&](auto const& entry) {
-        if(entry.second.first != peer.id) return false;
+        if(entry.second.first != peer_id) return false;
         s.grants.erase(entry.first);
         return true;
       });
@@ -1364,11 +1473,13 @@ public:
 
   bool engine_ready() const noexcept { return bool(engine_); }
   bool ready() const noexcept {
-    for(auto const& [id, peer] : peers_) if(peer->channel && peer->channel->open()) return bool(engine_);
+    for(auto const& [id, peer] : peers_)
+      if(peer->channel && peer->channel->open()) return bool(engine_);
     return false;
   }
   bool joined() const noexcept {
-    for(auto const& [id, peer] : peers_) if(peer->channel && !peer->channel->joined()) return false;
+    for(auto const& [id, peer] : peers_)
+      if(peer->channel && !peer->channel->joined()) return false;
     return true;
   }
 
@@ -1376,7 +1487,8 @@ public:
     if(!engine_ || owner_.borrow_ro().read([](State const& s) { return s.closing; })) return false;
     std::erase_if(peers_, [&](auto const& item) {
       return item.second->channel && item.second->channel->joined() && owner_.borrow_ro().read([&](State const& s) {
-        for(auto const& [id, read] : s.reads) if(read.auth_peer == item.first) return false;
+        for(auto const& [id, read] : s.reads)
+          if(read.auth_peer == item.first) return false;
         return true;
       });
     });
@@ -1384,16 +1496,21 @@ public:
     const auto id = next_peer_++;
     auto peer = std::make_unique<Peer>(this, id);
     const bool authenticated = owner_.borrow_ro().read([](State const& s) { return !s.auth_policy.require_auth; });
-    if(authenticated) peer->owner.write([](PeerState& p) { (void)p.dfa.on_hello(1); (void)p.dfa.on_auth(true, 1); });
+    if(authenticated)
+      peer->owner.write([](PeerState& p) {
+        (void)p.dfa.on_hello(1);
+        (void)p.dfa.on_auth(true, 1);
+      });
     auto* route = peer.get();
     peers_.emplace(id, std::move(peer));
     route->channel = std::make_unique<channel_io::Channel>(loop_, executor_, fd,
-      channel_io::ChannelRoute{route, &Worker::on_frame_trampoline, &Worker::on_closed_trampoline});
+                                                           channel_io::ChannelRoute{route, &Worker::on_frame_trampoline, &Worker::on_closed_trampoline});
     auto flush = route->owner.write([](PeerState& p) {
       p.bound = true;
       return std::pair{std::exchange(p.deferred, {}), p.dfa.rejected()};
     });
-    for(auto& frame : flush.first) if(route->channel->open()) (void)route->channel->send(std::move(frame));
+    for(auto& frame : flush.first)
+      if(route->channel->open()) (void)route->channel->send(std::move(frame));
     if(flush.second) route->channel->stop();
     if(!authenticated && route->channel->open()) {
       const auto wait_id = owner_.write([](State& s) { return s.next_frame++; });
@@ -1406,8 +1523,12 @@ public:
     owner_.write([](State& s) noexcept { s.closing = true; });
     cancel_reads();
     (void)core_.begin_close();
-    if(engine_) { (void)engine_->try_close(); engine_.reset(); }
-    for(auto& [id, peer] : peers_) if(peer->channel) peer->channel->stop();
+    if(engine_) {
+      (void)engine_->try_close();
+      engine_.reset();
+    }
+    for(auto& [id, peer] : peers_)
+      if(peer->channel) peer->channel->stop();
   }
 
   void stop_and_join() noexcept {
@@ -1416,22 +1537,31 @@ public:
     (void)core_.begin_close();
     // The Engine physically joins before queued completion routes and channels
     // can retire. Peer disconnects never close the worker-wide execution owner.
-    if(engine_) { (void)engine_->try_close(); engine_.reset(); }
-    if(loop_) { (void)uv_run(loop_, UV_RUN_NOWAIT); (void)uv_run(loop_, UV_RUN_NOWAIT); }
-    for(auto& [id, peer] : peers_) if(peer->channel) peer->channel->stop();
-    if(loop_) while((!joined() || owner_.borrow_ro().read([](State const& s) { return !s.reads.empty(); })) && uv_loop_alive(loop_)) (void)uv_run(loop_, UV_RUN_ONCE);
+    if(engine_) {
+      (void)engine_->try_close();
+      engine_.reset();
+    }
+    if(loop_) {
+      (void)uv_run(loop_, UV_RUN_NOWAIT);
+      (void)uv_run(loop_, UV_RUN_NOWAIT);
+    }
+    for(auto& [id, peer] : peers_)
+      if(peer->channel) peer->channel->stop();
+    if(loop_)
+      while((!joined() || owner_.borrow_ro().read([](State const& s) { return !s.reads.empty(); })) && uv_loop_alive(loop_)) (void)uv_run(loop_, UV_RUN_ONCE);
     peers_.clear();
     (void)core_.finish_close();
   }
 
   bool set_draining(bool value) noexcept { return core_.set_draining(value); }
-  OutputInspection inspect_output(std::string const& token) const {
+  OutputInspection inspect_output(std::string token) const {
     return owner_.borrow_ro().read([&](State const& s) -> OutputInspection {
       auto found = s.token_to_record.find(token);
       if(found == s.token_to_record.end()) return {};
       auto const& record = s.records.at(found->second);
       if(record.output_released) return {};
-      return {to_snapshot(s.epoch, record), record.observed.stdout_path, record.observed.stderr_path};
+      return {record.to_snapshot(s.epoch, sign_record_proof(record.measured, record.token, record.stdout_bytes, record.stderr_bytes)),
+              record.observed.stdout_path, record.observed.stderr_path};
     });
   }
   common_worker::IndexReply index(unsigned action, std::string operation, std::uint64_t generation, std::string first, std::string second, bool flag) {
@@ -1451,8 +1581,12 @@ public:
     result[3] = core_.draining();
     return result;
   }
-  void set_stdin_supported(bool supported) { owner_.write([&](State& s) { s.stdin_supported = supported; }); }
-  void set_shell(std::string shell) { owner_.write([&](State& s) { s.shell_path = std::move(shell); }); }
+  void set_stdin_supported(bool supported) {
+    owner_.write([&](State& s) { s.stdin_supported = supported; });
+  }
+  void set_shell(std::string shell) {
+    owner_.write([&](State& s) { s.shell_path = std::move(shell); });
+  }
   void set_boundary(BoundaryRoute route) noexcept { boundary_ = route; }
   bool boundary_reply(std::uint64_t id, std::string payload) {
     if(!owner_.borrow_ro().read([&](State const& s) { return s.replies.contains(id); })) return false;
@@ -1465,15 +1599,18 @@ public:
     return owner_.borrow_ro().read([](State const& s) noexcept { return s.rejected_frames; });
   }
   bool dfa_rejected() const noexcept {
-    for(auto const& [id, peer] : peers_) if(peer->owner.borrow_ro().read([](PeerState const& p) { return p.dfa.rejected(); })) return true;
+    for(auto const& [id, peer] : peers_)
+      if(peer->owner.borrow_ro().read([](PeerState const& p) { return p.dfa.rejected(); })) return true;
     return false;
   }
   bool authenticated() const noexcept {
-    for(auto const& [id, peer] : peers_) if(peer->owner.borrow_ro().read([](PeerState const& p) { return p.dfa.multiplexed(); })) return true;
+    for(auto const& [id, peer] : peers_)
+      if(peer->owner.borrow_ro().read([](PeerState const& p) { return p.dfa.multiplexed(); })) return true;
     return false;
   }
   bool peer_closed() const noexcept {
-    for(auto const& [id, peer] : peers_) if(peer->owner.borrow_ro().read([](PeerState const& p) { return p.closed; })) return true;
+    for(auto const& [id, peer] : peers_)
+      if(peer->owner.borrow_ro().read([](PeerState const& p) { return p.closed; })) return true;
     return false;
   }
   std::uint64_t reserved_bytes() const noexcept { return core_.reserved_bytes(); }

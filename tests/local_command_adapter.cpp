@@ -3,11 +3,14 @@
 #include <latch>
 using namespace portal::pal_shell;
 using pal::shell::contract::LocalCommandAdapter;
-#define CHECK(x) do { if(!(x)) std::abort(); } while(false)
+#define CHECK(x)                                                                                                                                               \
+  do {                                                                                                                                                         \
+    if(!(x)) std::abort();                                                                                                                                     \
+  } while(false)
 int main() {
   auto created = Engine::create(1);
-  auto& engine = *std::get<std::unique_ptr<Engine>>(created);
-  LocalCommandAdapter adapter(engine);
+  auto engine_owner = std::move(std::get<std::unique_ptr<Engine>>(created));
+  LocalCommandAdapter adapter(lease::access::make_rw(*engine_owner));
   LocalCommand command;
   command.operation = "read";
   CHECK(adapter.submit(command) == "invalid or repeated native request id");
@@ -28,7 +31,7 @@ int main() {
   CHECK(adapter.submit(command) == "negative wait budget");
   std::latch completed{1};
   int events = 0;
-  CHECK(engine.try_bind([&](const Event& event) {
+  CHECK(adapter.bind([&](const Event& event) {
     CHECK(event.request == 5 && event.status == "exited" && event.returncode == 7);
     ++events;
     completed.count_down();
@@ -43,7 +46,7 @@ int main() {
   CHECK(adapter.submit(command).empty());
   CHECK(adapter.submit(command) == "invalid or repeated native request id");
   completed.wait();
-  CHECK(engine.try_close() == EngineCloseOutcome::closed);
+  CHECK(adapter.close() == EngineCloseOutcome::closed);
   CHECK(events == 1);
   command.request = 6;
   command.operation = "terminate";

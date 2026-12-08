@@ -103,6 +103,15 @@ class Service {
       out.receipt_releases = receipt_releases;
       return out;
     }
+
+    bool set_visible(bool has_visible, std::vector<std::string> next_visible) {
+      if(has_visible) std::sort(next_visible.begin(), next_visible.end());
+      std::optional<std::vector<std::string>> next = has_visible ? std::optional<std::vector<std::string>>(std::move(next_visible)) : std::nullopt;
+      if(visible == next) return false;
+      visible = std::move(next);
+      (void)lifecycle.update_visible();
+      return true;
+    }
   };
 
   struct Inventory {
@@ -111,15 +120,6 @@ class Service {
   };
   Inventory state_;
   lease::access::exclusive_access<Inventory> owner_{lease::access::make_rw(state_)};
-
-  static bool set_visible_impl(Scope& s, bool has_visible, std::vector<std::string> visible) {
-    if(has_visible) std::sort(visible.begin(), visible.end());
-    std::optional<std::vector<std::string>> next = has_visible ? std::optional<std::vector<std::string>>(std::move(visible)) : std::nullopt;
-    if(s.visible == next) return false;
-    s.visible = std::move(next);
-    (void)s.lifecycle.update_visible();
-    return true;
-  }
 
 public:
   Service() = default;
@@ -180,7 +180,7 @@ public:
       std::vector<std::string> dirty;
       for(auto& [k, s] : inv.scopes) {
         if(s.lifetime == lifetime && !s.lifecycle.closed()) {
-          if(set_visible_impl(s, has_visible, visible)) dirty.push_back(k);
+          if(s.set_visible(has_visible, visible)) dirty.push_back(k);
         }
       }
       return dirty;
@@ -191,7 +191,7 @@ public:
     return owner_.write([&](Inventory& inv) {
       auto found = inv.scopes.find(key);
       if(found == inv.scopes.end()) return false;
-      return set_visible_impl(found->second, has_visible, std::move(visible));
+      return found->second.set_visible(has_visible, std::move(visible));
     });
   }
 

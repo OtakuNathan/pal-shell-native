@@ -47,11 +47,7 @@ class Utf8Sanitizer final {
   std::uint8_t len_ = 0;
   std::uint8_t needed_ = 0;
 
-  static void emit_fffd(std::string& out) {
-    out.push_back(static_cast<char>(0xEF));
-    out.push_back(static_cast<char>(0xBF));
-    out.push_back(static_cast<char>(0xBD));
-  }
+  static constexpr char fffd[3] = {static_cast<char>(0xEF), static_cast<char>(0xBF), static_cast<char>(0xBD)};
 
   bool valid_next(std::uint8_t b) const noexcept {
     if(len_ == 1) {
@@ -67,8 +63,9 @@ class Utf8Sanitizer final {
 public:
   void reset() noexcept { len_ = needed_ = 0; }
 
-  void feed(std::uint8_t const* data, std::size_t size, std::string& out) {
-    out.reserve(out.size() + size);
+  std::string feed(std::uint8_t const* data, std::size_t size) {
+    std::string out;
+    out.reserve(size);
     for(std::size_t i = 0; i < size; ++i) {
       const std::uint8_t b = data[i];
       if(needed_ > 0) {
@@ -80,7 +77,7 @@ public:
           }
           continue;
         }
-        emit_fffd(out);
+        out.append(fffd, 3);
         len_ = needed_ = 0;
       }
       if(b < 0x80) {
@@ -98,16 +95,16 @@ public:
         len_ = 1;
         needed_ = 4;
       } else {
-        emit_fffd(out);
+        out.append(fffd, 3);
       }
     }
+    return out;
   }
 
-  void finish(std::string& out) {
-    if(len_ > 0) {
-      emit_fffd(out);
-      len_ = needed_ = 0;
-    }
+  std::string finish() {
+    if(len_ == 0) return {};
+    len_ = needed_ = 0;
+    return std::string(fffd, 3);
   }
 };
 
@@ -149,6 +146,26 @@ class Service {
       loop_ready = false;
     }
 
+    io::OutputChunkReceipt read_chunk(std::string path, std::uint64_t offset, std::size_t length) noexcept {
+      if(!init()) return {{}, UV_ENOMEM};
+      bool done = false;
+      io::OutputChunkReceipt receipt{};
+      struct Receiver {
+        using value_type = io::OutputChunkResult;
+        bool* done_flag;
+        io::OutputChunkReceipt* out;
+        void emplace(value_type&& result) noexcept {
+          *out = result.has_value() ? io::consume_output_chunk(std::move(result).value()) : io::OutputChunkReceipt{{}, UV_ENOMEM};
+          *done_flag = true;
+        }
+      };
+      io::OutputChunkJob job{&loop, std::move(path), offset, length};
+      auto runner = flux_foundry::make_fast_runner_view(*blueprint, Receiver{&done, &receipt});
+      runner(std::move(job));
+      while(!done && uv_loop_alive(&loop)) (void)uv_run(&loop, UV_RUN_ONCE);
+      return receipt;
+    }
+
     ~UvLane() { close(); }
   };
 #endif
@@ -180,38 +197,15 @@ class Service {
     bool handle_closed() const noexcept { return true; } // OutputChunkAwaitable closes fd every chunk.
     ~State() { close_handle(); }
 #endif
+    ChunkReply fail(std::string msg) {
+      close_handle();
+      (void)lifecycle.fail(handle_closed());
+      return {2, {}, std::move(msg)};
+    }
   };
 
   std::unique_ptr<State> state_;
   lease::access::exclusive_access<State> owner_;
-
-  static ChunkReply fail_state(State& st, std::string msg) {
-    st.close_handle();
-    (void)st.lifecycle.fail(st.handle_closed());
-    return {2, {}, std::move(msg)};
-  }
-
-#ifndef _WIN32
-  static io::OutputChunkReceipt run_async_chunk(UvLane& lane, std::string path, std::uint64_t offset, std::size_t length) noexcept {
-    if(!lane.init()) return {{}, UV_ENOMEM};
-    bool done = false;
-    io::OutputChunkReceipt receipt{};
-    struct Receiver {
-      using value_type = io::OutputChunkResult;
-      bool* done_flag;
-      io::OutputChunkReceipt* out;
-      void emplace(value_type&& result) noexcept {
-        *out = result.has_value() ? io::consume_output_chunk(std::move(result).value()) : io::OutputChunkReceipt{{}, UV_ENOMEM};
-        *done_flag = true;
-      }
-    };
-    io::OutputChunkJob job{&lane.loop, std::move(path), offset, length};
-    auto runner = flux_foundry::make_fast_runner_view(*lane.blueprint, Receiver{&done, &receipt});
-    runner(std::move(job));
-    while(!done && uv_loop_alive(&lane.loop)) (void)uv_run(&lane.loop, UV_RUN_ONCE);
-    return receipt;
-  }
-#endif
 
 public:
   Service(std::string header, StreamSpec stdout_spec, StreamSpec stderr_spec, std::size_t chunk_bytes = default_chunk_bytes)
@@ -259,7 +253,7 @@ public:
         char const* name = idx == 0 ? "stdout" : "stderr";
         auto const& spec = st.streams[idx];
         if(phase == S::StreamHeading) {
-          if(spec.start > spec.end) return {false, fail_state(st, "shell output snapshot bounds moved backwards"), {}, 0, 0};
+          if(spec.start > spec.end) return {false, st.fail("shell output snapshot bounds moved backwards"), {}, 0, 0};
           st.current_label = spec.start ? (std::string(name) + " (from byte " + std::to_string(spec.start) + ")") : std::string(name);
           std::string heading = st.current_label + ":\n";
           st.position += heading.size();
@@ -267,7 +261,7 @@ public:
           st.cursor = spec.start;
           st.utf8.reset();
           if(spec.start < spec.end && spec.path.empty() && spec.inline_bytes.size() < spec.end) {
-            return {false, fail_state(st, std::string("captured ") + name + " is missing from the shell snapshot"), {}, 0, 0};
+            return {false, st.fail(std::string("captured ") + name + " is missing from the shell snapshot"), {}, 0, 0};
           }
           (void)st.lifecycle.emit_heading();
           return {false, {0, std::move(heading), {}}, {}, 0, 0};
@@ -276,17 +270,15 @@ public:
           if(st.cursor < spec.end) {
             const std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(st.chunk_bytes, spec.end - st.cursor));
             if(!spec.path.empty()) return {true, {}, spec.path, st.cursor, want};
-            std::string sanitized;
             auto const* ptr = reinterpret_cast<std::uint8_t const*>(spec.inline_bytes.data() + st.cursor);
             st.cursor += want;
-            st.utf8.feed(ptr, want, sanitized);
+            std::string sanitized = st.utf8.feed(ptr, want);
             (void)st.lifecycle.emit_body();
             st.position += sanitized.size();
             if(!sanitized.empty()) return {false, {0, std::move(sanitized), {}}, {}, 0, 0};
             continue;
           }
-          std::string tail;
-          st.utf8.finish(tail);
+          std::string tail = st.utf8.finish();
           (void)st.lifecycle.finish_stream(st.handle_closed());
           st.position += tail.size();
           st.spans.push_back({st.current_label, st.stream_begin, st.position});
@@ -315,16 +307,15 @@ public:
         auto receipt = result.has_value() ? io::consume_output_chunk(std::move(result).value()) : io::OutputChunkReceipt{{}, UV_ENOMEM};
         if(receipt.error != 0) {
           auto reply = self->owner_.write([&](State& st) -> ChunkReply {
-            return fail_state(st, receipt.error == UV_EIO ? "shell output file is shorter than its snapshot"
-                                                          : (std::string("cannot read shell output file: ") + uv_strerror(receipt.error)));
+            return st.fail(receipt.error == UV_EIO ? "shell output file is shorter than its snapshot"
+                                                   : (std::string("cannot read shell output file: ") + uv_strerror(receipt.error)));
           });
           fn(std::move(reply));
           return;
         }
         auto sanitized = self->owner_.write([&](State& st) -> std::string {
-          std::string out;
           st.cursor += want;
-          st.utf8.feed(reinterpret_cast<std::uint8_t const*>(receipt.bytes.data()), receipt.bytes.size(), out);
+          std::string out = st.utf8.feed(reinterpret_cast<std::uint8_t const*>(receipt.bytes.data()), receipt.bytes.size());
           (void)st.lifecycle.emit_body();
           st.position += out.size();
           return out;
@@ -358,7 +349,7 @@ public:
         char const* name = idx == 0 ? "stdout" : "stderr";
         auto const& spec = st.streams[idx];
         if(phase == S::StreamHeading) {
-          if(spec.start > spec.end) return fail_state(st, "shell output snapshot bounds moved backwards");
+          if(spec.start > spec.end) return st.fail("shell output snapshot bounds moved backwards");
           st.current_label = spec.start ? (std::string(name) + " (from byte " + std::to_string(spec.start) + ")") : std::string(name);
           std::string heading = st.current_label + ":\n";
           st.position += heading.size();
@@ -369,10 +360,10 @@ public:
             if(!spec.path.empty()) {
 #ifdef _WIN32
               st.file = std::fopen(spec.path.c_str(), "rb");
-              if(!st.file) return fail_state(st, "cannot open shell output file");
+              if(!st.file) return st.fail("cannot open shell output file");
 #endif
             } else if(spec.inline_bytes.size() < spec.end) {
-              return fail_state(st, std::string("captured ") + name + " is missing from the shell snapshot");
+              return st.fail(std::string("captured ") + name + " is missing from the shell snapshot");
             }
           }
           (void)st.lifecycle.emit_heading();
@@ -387,34 +378,33 @@ public:
               std::vector<std::uint8_t> raw(want);
               std::size_t got = 0;
               while(got < want) {
-                if(std::fseek(st.file, static_cast<long>(st.cursor + got), SEEK_SET) != 0) return fail_state(st, "shell output file seek failed");
+                if(std::fseek(st.file, static_cast<long>(st.cursor + got), SEEK_SET) != 0) return st.fail("shell output file seek failed");
                 auto n = std::fread(raw.data() + got, 1, want - got, st.file);
-                if(n == 0) return fail_state(st, "shell output file is shorter than its snapshot");
+                if(n == 0) return st.fail("shell output file is shorter than its snapshot");
                 got += n;
               }
               st.cursor += got;
-              st.utf8.feed(raw.data(), got, sanitized);
+              sanitized = st.utf8.feed(raw.data(), got);
 #else
-              auto receipt = run_async_chunk(st.lane, spec.path, st.cursor, want);
+              auto receipt = st.lane.read_chunk(spec.path, st.cursor, want);
               if(receipt.error != 0) {
-                return fail_state(st, receipt.error == UV_EIO ? "shell output file is shorter than its snapshot"
-                                                              : (std::string("cannot read shell output file: ") + uv_strerror(receipt.error)));
+                return st.fail(receipt.error == UV_EIO ? "shell output file is shorter than its snapshot"
+                                                       : (std::string("cannot read shell output file: ") + uv_strerror(receipt.error)));
               }
               st.cursor += receipt.bytes.size();
-              st.utf8.feed(reinterpret_cast<std::uint8_t const*>(receipt.bytes.data()), receipt.bytes.size(), sanitized);
+              sanitized = st.utf8.feed(reinterpret_cast<std::uint8_t const*>(receipt.bytes.data()), receipt.bytes.size());
 #endif
             } else {
               auto const* ptr = reinterpret_cast<std::uint8_t const*>(spec.inline_bytes.data() + st.cursor);
               st.cursor += want;
-              st.utf8.feed(ptr, want, sanitized);
+              sanitized = st.utf8.feed(ptr, want);
             }
             (void)st.lifecycle.emit_body();
             st.position += sanitized.size();
             if(!sanitized.empty()) return {0, std::move(sanitized), {}};
             continue;
           }
-          std::string tail;
-          st.utf8.finish(tail);
+          std::string tail = st.utf8.finish();
           st.close_handle();
           (void)st.lifecycle.finish_stream(st.handle_closed());
           st.position += tail.size();

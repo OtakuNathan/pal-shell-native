@@ -4,16 +4,15 @@
 #include "portal/backends/python.h"
 namespace portal::route_policy_py {
 namespace domain = ::pal::shell::domain;
-inline bool text(PyObject* raw, std::string& value) {
+inline std::optional<std::string> read_text(PyObject* raw) {
   if(!raw || !PyUnicode_CheckExact(raw)) {
     PyErr_SetString(PyExc_TypeError, "route field must be owning text");
-    return false;
+    return std::nullopt;
   }
   Py_ssize_t size = 0;
   auto* data = PyUnicode_AsUTF8AndSize(raw, &size);
-  if(!data) return false;
-  value.assign(data, static_cast<std::size_t>(size));
-  return true;
+  if(!data) return std::nullopt;
+  return std::string(data, static_cast<std::size_t>(size));
 }
 inline PyObject* text(std::string const& value) { return PyUnicode_DecodeUTF8(value.data(), static_cast<Py_ssize_t>(value.size()), "strict"); }
 inline int register_fields(PyObject* module) {
@@ -55,9 +54,9 @@ template <> struct py_backend::converter<pal_shell::RoutePatch> {
     if(auto* item = PyDict_GetItemString(raw, "latest_status")) {
       result.status_present = true;
       if(item != Py_None) {
-        std::string status;
-        if(!text(item, status)) return {};
-        result.status = std::move(status);
+        auto status = read_text(item);
+        if(!status) return {};
+        result.status = std::move(*status);
       }
     }
     return optional<pal_shell::RoutePatch>(std::move(result));
@@ -85,14 +84,21 @@ template <> struct py_backend::converter<pal_shell::RouteContext> {
 };
 template <> struct py_backend::converter<pal_shell::RouteObservation> {
   static optional<pal_shell::RouteObservation> from(context_t&, PyObject* raw) {
-    ::pal::shell::domain::ObservationSnapshotInput input;
-    if(!observation_snapshot_py::read(raw, input)) return {};
+    auto input = observation_snapshot_py::read(raw);
+    if(!input) return {};
+    auto epoch = route_policy_py::read_text(PyDict_GetItemString(raw, "runtime_epoch"));
+    auto native = epoch ? observation_snapshot_py::counter(raw, "session_id") : std::nullopt;
+    if(!native) return {};
     pal_shell::RouteObservation result;
-    if(!route_policy_py::text(PyDict_GetItemString(raw, "runtime_epoch"), result.epoch) || !observation_snapshot_py::counter(raw, "session_id", result.native))
-      return {};
-    if(auto* output = PyDict_GetItemString(raw, "output_id"); output && !route_policy_py::text(output, result.output)) return {};
-    result.status = std::get<std::string>(input.fields[static_cast<std::size_t>(::pal::shell::domain::ObservationField::status)].value);
-    result.order = input.order;
+    result.epoch = std::move(*epoch);
+    result.native = *native;
+    if(auto* output = PyDict_GetItemString(raw, "output_id")) {
+      auto parsed = route_policy_py::read_text(output);
+      if(!parsed) return {};
+      result.output = std::move(*parsed);
+    }
+    result.status = std::get<std::string>(input->fields[static_cast<std::size_t>(::pal::shell::domain::ObservationField::status)].value);
+    result.order = input->order;
     return optional<pal_shell::RouteObservation>(std::move(result));
   }
 };
@@ -125,9 +131,9 @@ template <> struct py_backend::converter<pal_shell::RouteTurns> {
     }
     pal_shell::RouteTurns result;
     for(Py_ssize_t i = 0; i < PyList_GET_SIZE(raw); ++i) {
-      std::string value;
-      if(!route_policy_py::text(PyList_GET_ITEM(raw, i), value)) return {};
-      result.values.push_back(std::move(value));
+      auto value = route_policy_py::read_text(PyList_GET_ITEM(raw, i));
+      if(!value) return {};
+      result.values.push_back(std::move(*value));
     }
     return optional<pal_shell::RouteTurns>(std::move(result));
   }

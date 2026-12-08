@@ -9,17 +9,18 @@ namespace auth = pal::shell::contract::auth_wire;
 namespace wire = pal::shell::contract::wire_projection;
 namespace rpc = portal::typed_rpc;
 
-template<class Method, class Value> ep::Bytes prepare(Value value) {
+template <class Method, class Value> ep::Bytes prepare(Value value) {
   ep::Bytes bytes;
   assert(rpc::encode_request<Method>(bytes, portal::wire::limits{}, value) == rpc::errc::ok);
   return bytes;
 }
 
 int main() {
-  std::array<std::uint8_t, 32> private_key{}, public_key{};
-  assert(auth::ed25519_generate_keypair(&private_key, &public_key));
-  ep::Server server("epoch", "snapshot-secret", "", "worker", "client",
-    auth::to_hex(public_key.data(), public_key.size()), 4096, 8192, 64);
+  auto kp = auth::ed25519_generate_keypair();
+  assert(kp.has_value());
+  auto const private_key = kp->private_key;
+  auto const public_key = kp->public_key;
+  ep::Server server("epoch", "snapshot-secret", "", "worker", "client", auth::to_hex(public_key.data(), public_key.size()), 4096, 8192, 64);
   assert(server.ready());
   int sockets[2];
   assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
@@ -75,7 +76,10 @@ int main() {
     return true;
   });
   assert(peer.connected());
-  until([&] { (void)peer.drain(); return peer.pending() == 0; });
+  until([&] {
+    (void)peer.drain();
+    return peer.pending() == 0;
+  });
   assert(peer.drain().empty());
   // Abandoned calls retain bounded native capacity until their physical return.
   for(unsigned i = 0; i < 32; ++i) {

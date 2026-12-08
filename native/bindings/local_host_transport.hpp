@@ -4,6 +4,7 @@
 #include "portal/backends/python.h"
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 
 namespace portal::pal_shell {
@@ -30,79 +31,69 @@ public:
 
 namespace portal {
 namespace local_host_py {
-inline bool read_blob(PyObject* dict, char const* key, std::size_t limit, std::string* out, std::string* error) {
+template <class T> struct ReadResult {
+  bool ok = true;
+  std::optional<T> value;
+  std::string error;
+};
+
+inline ReadResult<std::string> read_blob(PyObject* dict, char const* key, std::size_t limit) {
   auto* raw = PyDict_GetItemString(dict, key);
-  if(!raw) return !PyErr_Occurred();
+  if(!raw) return {!PyErr_Occurred(), std::nullopt, {}};
   PyObject* encoded = nullptr;
   const char* data = nullptr;
   Py_ssize_t size = 0;
   if(PyBytes_Check(raw)) {
-    if(PyBytes_AsStringAndSize(raw, const_cast<char**>(&data), &size) < 0) return false;
+    if(PyBytes_AsStringAndSize(raw, const_cast<char**>(&data), &size) < 0) return {false, std::nullopt, {}};
   } else if(PyUnicode_Check(raw)) {
     encoded = PyUnicode_AsEncodedString(raw, "utf-8", "surrogateescape");
-    if(!encoded) return false;
+    if(!encoded) return {false, std::nullopt, {}};
     if(PyBytes_AsStringAndSize(encoded, const_cast<char**>(&data), &size) < 0) {
       Py_DECREF(encoded);
-      return false;
+      return {false, std::nullopt, {}};
     }
   } else {
-    *error = "local engine expected text or bytes";
-    return true;
+    return {true, std::nullopt, "local engine expected text or bytes"};
   }
   if(size < 0 || static_cast<std::size_t>(size) > limit) {
     Py_XDECREF(encoded);
-    *error = "local engine payload field exceeds " + std::to_string(limit) + " bytes";
-    return true;
+    return {true, std::nullopt, "local engine payload field exceeds " + std::to_string(limit) + " bytes"};
   }
-  out->assign(data, static_cast<std::size_t>(size));
+  std::string value(data, static_cast<std::size_t>(size));
   Py_XDECREF(encoded);
-  return true;
+  return {true, std::move(value), {}};
 }
 
-inline bool read_u64(PyObject* dict, char const* key, std::uint64_t* out, std::string* error) {
+inline ReadResult<std::uint64_t> read_u64(PyObject* dict, char const* key) {
   auto* raw = PyDict_GetItemString(dict, key);
-  if(!raw) return !PyErr_Occurred();
-  if(!PyLong_CheckExact(raw) || PyBool_Check(raw)) {
-    *error = "local engine expected u64";
-    return true;
-  }
+  if(!raw) return {!PyErr_Occurred(), std::nullopt, {}};
+  if(!PyLong_CheckExact(raw) || PyBool_Check(raw)) { return {true, std::nullopt, "local engine expected u64"}; }
   auto value = PyLong_AsUnsignedLongLong(raw);
   if(PyErr_Occurred()) {
     PyErr_Clear();
-    *error = "local engine u64 out of range";
-    return true;
+    return {true, std::nullopt, "local engine u64 out of range"};
   }
-  *out = static_cast<std::uint64_t>(value);
-  return true;
+  return {true, static_cast<std::uint64_t>(value), {}};
 }
 
-inline bool read_i32(PyObject* dict, char const* key, std::int32_t* out, std::string* error) {
+inline ReadResult<std::int32_t> read_i32(PyObject* dict, char const* key) {
   auto* raw = PyDict_GetItemString(dict, key);
-  if(!raw) return !PyErr_Occurred();
-  if(!PyLong_CheckExact(raw) || PyBool_Check(raw)) {
-    *error = "local engine expected i32";
-    return true;
-  }
+  if(!raw) return {!PyErr_Occurred(), std::nullopt, {}};
+  if(!PyLong_CheckExact(raw) || PyBool_Check(raw)) { return {true, std::nullopt, "local engine expected i32"}; }
   int overflow = 0;
   long long value = PyLong_AsLongLongAndOverflow(raw, &overflow);
   if(PyErr_Occurred() || overflow != 0 || value < std::numeric_limits<std::int32_t>::min() || value > std::numeric_limits<std::int32_t>::max()) {
     PyErr_Clear();
-    *error = "local engine i32 out of range";
-    return true;
+    return {true, std::nullopt, "local engine i32 out of range"};
   }
-  *out = static_cast<std::int32_t>(value);
-  return true;
+  return {true, static_cast<std::int32_t>(value), {}};
 }
 
-inline bool read_bool(PyObject* dict, char const* key, bool* out, std::string* error) {
+inline ReadResult<bool> read_bool(PyObject* dict, char const* key) {
   auto* raw = PyDict_GetItemString(dict, key);
-  if(!raw) return !PyErr_Occurred();
-  if(!PyBool_Check(raw)) {
-    *error = "local engine expected boolean";
-    return true;
-  }
-  *out = raw == Py_True;
-  return true;
+  if(!raw) return {!PyErr_Occurred(), std::nullopt, {}};
+  if(!PyBool_Check(raw)) { return {true, std::nullopt, "local engine expected boolean"}; }
+  return {true, raw == Py_True, {}};
 }
 
 inline bool set_item(PyObject* dict, char const* key, PyObject* value) {
@@ -173,25 +164,36 @@ template <> struct py_backend::converter<pal_shell::LocalHostSubmitInput> {
     pal_shell::LocalHostSubmitInput input{};
     auto& cmd = input.command;
     using namespace local_host_py;
-    auto step = [&](bool ok) -> bool { return ok && input.error.empty(); };
     bool ok = true;
-    if(step(ok)) ok = read_u64(object, "request", &cmd.request, &input.error);
-    if(step(ok)) ok = read_blob(object, "operation", 32, &cmd.operation, &input.error);
-    if(step(ok)) ok = read_u64(object, "session", &cmd.session, &input.error);
-    if(step(ok)) ok = read_blob(object, "shell", 4096, &cmd.shell, &input.error);
-    if(step(ok)) ok = read_blob(object, "text", 262144, &cmd.text, &input.error);
-    if(step(ok)) ok = read_blob(object, "cwd", 4096, &cmd.cwd, &input.error);
-    if(step(ok)) ok = read_blob(object, "stdin", 524288, &cmd.stdin, &input.error);
-    if(step(ok)) ok = read_bool(object, "has_stdin", &cmd.has_stdin, &input.error);
-    if(step(ok)) ok = read_bool(object, "tty", &cmd.tty, &input.error);
-    if(step(ok)) ok = read_bool(object, "authorized", &cmd.authorized, &input.error);
-    if(step(ok)) ok = read_i32(object, "wait", &cmd.wait, &input.error);
-    if(step(ok)) ok = read_i32(object, "timeout", &cmd.timeout, &input.error);
-    if(step(ok)) ok = read_i32(object, "rows", &cmd.rows, &input.error);
-    if(step(ok)) ok = read_i32(object, "columns", &cmd.columns, &input.error);
-    if(step(ok)) ok = read_bool(object, "terminal", &cmd.terminal, &input.error);
-    if(step(ok)) ok = read_blob(object, "approval", 64, &cmd.approval, &input.error);
-    if(step(ok)) ok = read_blob(object, "epoch", 64, &cmd.epoch, &input.error);
+    auto step = [&]() -> bool { return ok && input.error.empty(); };
+    auto take = [&](auto r, auto fallback) {
+      if(!r.ok) {
+        ok = false;
+        return fallback;
+      }
+      if(!r.error.empty()) {
+        input.error = std::move(r.error);
+        return fallback;
+      }
+      return r.value ? std::move(*r.value) : std::move(fallback);
+    };
+    if(step()) cmd.request = take(read_u64(object, "request"), cmd.request);
+    if(step()) cmd.operation = take(read_blob(object, "operation", 32), std::move(cmd.operation));
+    if(step()) cmd.session = take(read_u64(object, "session"), cmd.session);
+    if(step()) cmd.shell = take(read_blob(object, "shell", 4096), std::move(cmd.shell));
+    if(step()) cmd.text = take(read_blob(object, "text", 262144), std::move(cmd.text));
+    if(step()) cmd.cwd = take(read_blob(object, "cwd", 4096), std::move(cmd.cwd));
+    if(step()) cmd.stdin = take(read_blob(object, "stdin", 524288), std::move(cmd.stdin));
+    if(step()) cmd.has_stdin = take(read_bool(object, "has_stdin"), cmd.has_stdin);
+    if(step()) cmd.tty = take(read_bool(object, "tty"), cmd.tty);
+    if(step()) cmd.authorized = take(read_bool(object, "authorized"), cmd.authorized);
+    if(step()) cmd.wait = take(read_i32(object, "wait"), cmd.wait);
+    if(step()) cmd.timeout = take(read_i32(object, "timeout"), cmd.timeout);
+    if(step()) cmd.rows = take(read_i32(object, "rows"), cmd.rows);
+    if(step()) cmd.columns = take(read_i32(object, "columns"), cmd.columns);
+    if(step()) cmd.terminal = take(read_bool(object, "terminal"), cmd.terminal);
+    if(step()) cmd.approval = take(read_blob(object, "approval", 64), std::move(cmd.approval));
+    if(step()) cmd.epoch = take(read_blob(object, "epoch", 64), std::move(cmd.epoch));
     if(!ok) return {};
     return optional<pal_shell::LocalHostSubmitInput>(std::move(input));
   }

@@ -46,8 +46,14 @@ struct AuthReplyWire {
 
 // Fixed cold boundary for Pal-owned file contracts and protected helpers.
 // Ordinary process operations use shell_service.def's typed records instead.
-struct BoundaryWire { std::string method; std::string payload; };
-struct BoundaryReplyWire { std::string payload; w::option<wire::FailureWire> failure{}; };
+struct BoundaryWire {
+  std::string method;
+  std::string payload;
+};
+struct BoundaryReplyWire {
+  std::string payload;
+  w::option<wire::FailureWire> failure{};
+};
 
 inline std::string to_hex(std::uint8_t const* data, std::size_t size) {
   static constexpr char hex[] = "0123456789abcdef";
@@ -81,19 +87,30 @@ inline bool from_hex(std::string_view hex, std::uint8_t* out, std::size_t expect
 // ["pal-shell-auth-v1","<nonce>","<worker_id>","<epoch>","<client_id>"]
 inline std::optional<std::string> canonical_auth_message(std::string_view nonce, std::string_view worker_id, std::string_view epoch,
                                                          std::string_view client_id) {
+  auto e_nonce = service::common_worker::crypto::encode_json_string(nonce);
+  auto e_worker = service::common_worker::crypto::encode_json_string(worker_id);
+  auto e_epoch = service::common_worker::crypto::encode_json_string(epoch);
+  auto e_client = service::common_worker::crypto::encode_json_string(client_id);
+  if(!e_nonce || !e_worker || !e_epoch || !e_client) return std::nullopt;
   std::string out;
-  out.reserve(nonce.size() + worker_id.size() + epoch.size() + client_id.size() + 48);
+  out.reserve(e_nonce->size() + e_worker->size() + e_epoch->size() + e_client->size() + 32);
   out.append("[\"pal-shell-auth-v1\",");
-  if(!service::common_worker::crypto::append_json_string(&out, nonce)) return std::nullopt;
+  out.append(*e_nonce);
   out.push_back(',');
-  if(!service::common_worker::crypto::append_json_string(&out, worker_id)) return std::nullopt;
+  out.append(*e_worker);
   out.push_back(',');
-  if(!service::common_worker::crypto::append_json_string(&out, epoch)) return std::nullopt;
+  out.append(*e_epoch);
   out.push_back(',');
-  if(!service::common_worker::crypto::append_json_string(&out, client_id)) return std::nullopt;
+  out.append(*e_client);
   out.push_back(']');
   return out;
 }
+
+using KeyBytes = std::array<std::uint8_t, 32>;
+struct KeyPair {
+  KeyBytes private_key{};
+  KeyBytes public_key{};
+};
 
 #ifdef PAL_SHELL_HAS_OPENSSL
 struct EvpPkeyDeleter {
@@ -118,20 +135,23 @@ inline std::optional<std::string> random_nonce_hex() {
   return to_hex(buf.data(), buf.size());
 }
 
-inline bool ed25519_generate_keypair(std::array<std::uint8_t, 32>* priv_out, std::array<std::uint8_t, 32>* pub_out) noexcept {
-  if(!priv_out || !pub_out) return false;
+inline std::optional<KeyPair> ed25519_generate_keypair() noexcept {
   std::unique_ptr<EVP_PKEY_CTX, EvpPkeyCtxDeleter> ctx(EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr));
-  if(!ctx || EVP_PKEY_keygen_init(ctx.get()) != 1) return false;
+  if(!ctx || EVP_PKEY_keygen_init(ctx.get()) != 1) return std::nullopt;
   EVP_PKEY* raw = nullptr;
-  if(EVP_PKEY_keygen(ctx.get(), &raw) != 1 || !raw) return false;
+  if(EVP_PKEY_keygen(ctx.get(), &raw) != 1 || !raw) return std::nullopt;
   std::unique_ptr<EVP_PKEY, EvpPkeyDeleter> key(raw);
-  std::size_t priv_len = priv_out->size();
-  std::size_t pub_len = pub_out->size();
-  return EVP_PKEY_get_raw_private_key(key.get(), priv_out->data(), &priv_len) == 1 && priv_len == 32 &&
-         EVP_PKEY_get_raw_public_key(key.get(), pub_out->data(), &pub_len) == 1 && pub_len == 32;
+  KeyPair out{};
+  std::size_t priv_len = out.private_key.size();
+  std::size_t pub_len = out.public_key.size();
+  if(EVP_PKEY_get_raw_private_key(key.get(), out.private_key.data(), &priv_len) != 1 || priv_len != 32 ||
+     EVP_PKEY_get_raw_public_key(key.get(), out.public_key.data(), &pub_len) != 1 || pub_len != 32) {
+    return std::nullopt;
+  }
+  return out;
 }
 
-inline std::optional<std::string> ed25519_sign_hex(std::array<std::uint8_t, 32> const& priv32, std::string_view message) {
+inline std::optional<std::string> ed25519_sign_hex(KeyBytes priv32, std::string_view message) {
   std::unique_ptr<EVP_PKEY, EvpPkeyDeleter> key(EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, priv32.data(), priv32.size()));
   if(!key) return std::nullopt;
   std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter> md(EVP_MD_CTX_new());
@@ -144,7 +164,7 @@ inline std::optional<std::string> ed25519_sign_hex(std::array<std::uint8_t, 32> 
   return to_hex(sig.data(), sig.size());
 }
 
-inline bool ed25519_verify_hex(std::array<std::uint8_t, 32> const& pub32, std::string_view message, std::string_view sig_hex) noexcept {
+inline bool ed25519_verify_hex(KeyBytes pub32, std::string_view message, std::string_view sig_hex) noexcept {
   std::array<std::uint8_t, 64> sig{};
   if(!from_hex(sig_hex, sig.data(), sig.size())) return false;
   std::unique_ptr<EVP_PKEY, EvpPkeyDeleter> key(EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr, pub32.data(), pub32.size()));
@@ -157,23 +177,25 @@ inline bool ed25519_verify_hex(std::array<std::uint8_t, 32> const& pub32, std::s
 
 #ifndef _WIN32
 // Enforces owner-private regular non-symlink key file (0600), matching client.py::load_private_key.
-inline bool load_private_key_file(std::string const& path, std::array<std::uint8_t, 32>* priv_out) noexcept {
-  if(!priv_out || path.empty()) return false;
+inline std::optional<KeyBytes> load_private_key_file(std::string path) noexcept {
+  if(path.empty()) return std::nullopt;
   struct stat lst{};
-  if(::lstat(path.c_str(), &lst) != 0) return false;
-  if(!S_ISREG(lst.st_mode) || lst.st_uid != ::getuid() || (lst.st_mode & 0077) != 0) return false;
+  if(::lstat(path.c_str(), &lst) != 0) return std::nullopt;
+  if(!S_ISREG(lst.st_mode) || lst.st_uid != ::getuid() || (lst.st_mode & 0077) != 0) return std::nullopt;
   const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  if(fd < 0) return false;
+  if(fd < 0) return std::nullopt;
   struct stat fst{};
   bool ok = (::fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_uid == ::getuid() && (fst.st_mode & 0077) == 0);
   char buf[128]{};
   ssize_t n = ok ? ::read(fd, buf, sizeof(buf) - 1) : -1;
   ::close(fd);
-  if(!ok || n < 64) return false;
+  if(!ok || n < 64) return std::nullopt;
   std::string_view sv(buf, static_cast<std::size_t>(n));
   while(!sv.empty() && (sv.back() == '\n' || sv.back() == '\r' || sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
   while(!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
-  return from_hex(sv, priv_out->data(), priv_out->size());
+  KeyBytes out{};
+  if(!from_hex(sv, out.data(), out.size())) return std::nullopt;
+  return out;
 }
 #endif
 } // namespace pal::shell::contract::auth_wire
@@ -192,7 +214,8 @@ PORTAL_WIRE_RECORD(shell_auth::AuthWire, 0x5203, 1, SHELL_AUTH_FIELDS);
 PORTAL_WIRE_RECORD(shell_auth::AuthReplyWire, 0x5204, 1, SHELL_AUTH_REPLY_FIELDS);
 #define SHELL_BOUNDARY_FIELDS(X, T) X(T, 1, method, shell_aw::blob<128>) X(T, 2, payload, shell_aw::blob<786432>)
 PORTAL_WIRE_RECORD(shell_auth::BoundaryWire, 0x5205, 1, SHELL_BOUNDARY_FIELDS);
-#define SHELL_BOUNDARY_REPLY_FIELDS(X, T) X(T, 1, payload, shell_aw::blob<786432>) X(T, 2, failure, shell_aw::maybe<shell_aw::record<pal::shell::contract::wire_projection::FailureWire>>)
+#define SHELL_BOUNDARY_REPLY_FIELDS(X, T)                                                                                                                      \
+  X(T, 1, payload, shell_aw::blob<786432>) X(T, 2, failure, shell_aw::maybe<shell_aw::record<pal::shell::contract::wire_projection::FailureWire>>)
 PORTAL_WIRE_RECORD(shell_auth::BoundaryReplyWire, 0x5206, 1, SHELL_BOUNDARY_REPLY_FIELDS);
 #undef SHELL_HELLO_FIELDS
 #undef SHELL_HELLO_REPLY_FIELDS

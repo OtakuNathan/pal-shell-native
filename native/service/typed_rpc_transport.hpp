@@ -37,10 +37,10 @@ class Transport final {
     int error = 0;
     PushRoute push{};
   };
+  uv_loop_t* loop_ = nullptr;
   Inventory state_;
   lease::access::exclusive_access<Inventory> owner_{lease::access::make_rw(state_)};
   std::unique_ptr<channel_io::Channel> channel_;
-  uv_loop_t* loop_ = nullptr;
 
   static void on_frame_trampoline(void* target, channel_io::Frame frame) { static_cast<Transport*>(target)->handle_frame(std::move(frame)); }
   static void on_closed_trampoline(void* target, int error) noexcept { static_cast<Transport*>(target)->handle_closed(error); }
@@ -151,31 +151,29 @@ public:
     if(status != rpc::errc::ok) { return portal::async_submission::reject(rpc::make_error_code(status)); }
     return async_round_trip(std::move(request), std::move(completion));
   }
-};
 
-// Zero-shared_ptr typed RPC invocation helper using Portal's prepared_request + decode_response.
-template <class Method, class Callback, class... Args>
-portal::async_submission invoke(Transport* transport, w::limits budget, Callback cb, Args&&... args) noexcept {
-  using R = typename Method::result_type;
-  if(!transport) return portal::async_submission::reject(rpc::make_error_code(rpc::errc::transport_failed));
-  rpc::prepared_request<Method> prepared(budget, std::forward<Args>(args)...);
-  if(prepared.error() != rpc::errc::ok) return portal::async_submission::reject(rpc::make_error_code(prepared.error()));
-  return transport->async_round_trip_into(std::move(prepared), [budget, fn = std::move(cb)](rpc::bytes response, portal::async_error err) mutable noexcept {
-    if(err.code || err.exception) {
-      fn(portal::async_result<R>(portal::async_error_tag, std::move(err)));
-      return;
-    }
-    auto decoded = rpc::decode_response<Method>(w::view(response), budget);
-    if(decoded) {
-      if constexpr(std::is_void_v<R>) {
-        fn(portal::async_result<void>{});
-      } else {
-        fn(portal::async_result<R>(std::move(decoded.value)));
+  // Zero-shared_ptr typed RPC invocation using Portal's prepared_request + decode_response.
+  template <class Method, class Callback, class... Args> portal::async_submission invoke(w::limits budget, Callback cb, Args&&... args) noexcept {
+    using R = typename Method::result_type;
+    rpc::prepared_request<Method> prepared(budget, std::forward<Args>(args)...);
+    if(prepared.error() != rpc::errc::ok) return portal::async_submission::reject(rpc::make_error_code(prepared.error()));
+    return async_round_trip_into(std::move(prepared), [budget, fn = std::move(cb)](rpc::bytes response, portal::async_error err) mutable noexcept {
+      if(err.code || err.exception) {
+        fn(portal::async_result<R>(portal::async_error_tag, std::move(err)));
+        return;
       }
-    } else {
-      fn(portal::async_result<R>(portal::async_error_tag, rpc::make_error_code(decoded.error)));
-    }
-  });
-}
+      auto decoded = rpc::decode_response<Method>(w::view(response), budget);
+      if(decoded) {
+        if constexpr(std::is_void_v<R>) {
+          fn(portal::async_result<void>{});
+        } else {
+          fn(portal::async_result<R>(std::move(decoded.value)));
+        }
+      } else {
+        fn(portal::async_result<R>(portal::async_error_tag, rpc::make_error_code(decoded.error)));
+      }
+    });
+  }
+};
 } // namespace pal::shell::service::typed_rpc_transport
 #endif

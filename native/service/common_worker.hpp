@@ -180,64 +180,72 @@ inline std::optional<std::string> base64url_decode(std::string_view input) {
   return out;
 }
 
-inline bool append_json_string(std::string* out, std::string_view value) {
-  out->push_back('"');
+inline std::optional<std::string> encode_json_string(std::string_view value) {
+  std::string out;
+  out.reserve(value.size() + 2);
+  out.push_back('"');
   for(unsigned char ch : value) {
     if(ch == '"' || ch == '\\') {
-      out->push_back('\\');
-      out->push_back(static_cast<char>(ch));
+      out.push_back('\\');
+      out.push_back(static_cast<char>(ch));
     } else if(ch < 0x20u) {
-      return false; // Tokens and epochs never contain control bytes.
+      return std::nullopt; // Tokens and epochs never contain control bytes.
     } else {
-      out->push_back(static_cast<char>(ch));
+      out.push_back(static_cast<char>(ch));
     }
   }
-  out->push_back('"');
-  return true;
+  out.push_back('"');
+  return out;
 }
 
-inline bool parse_json_string(std::string_view input, std::size_t* pos, std::string* out) {
-  if(*pos >= input.size() || input[*pos] != '"') return false;
-  ++(*pos);
-  out->clear();
-  while(*pos < input.size()) {
-    char ch = input[*pos];
-    ++(*pos);
-    if(ch == '"') return true;
+struct ParsedJsonString {
+  std::string value;
+  std::size_t next = 0;
+};
+
+struct ParsedJsonU64 {
+  Id value = 0;
+  std::size_t next = 0;
+};
+
+inline std::optional<ParsedJsonString> parse_json_string(std::string_view input, std::size_t pos) {
+  if(pos >= input.size() || input[pos] != '"') return std::nullopt;
+  ++pos;
+  std::string out;
+  while(pos < input.size()) {
+    char ch = input[pos++];
+    if(ch == '"') return ParsedJsonString{std::move(out), pos};
     if(ch == '\\') {
-      if(*pos >= input.size()) return false;
-      char esc = input[*pos];
-      ++(*pos);
-      if(esc == '"' || esc == '\\' || esc == '/') out->push_back(esc);
-      else return false;
+      if(pos >= input.size()) return std::nullopt;
+      char esc = input[pos++];
+      if(esc == '"' || esc == '\\' || esc == '/') out.push_back(esc);
+      else return std::nullopt;
     } else if(static_cast<unsigned char>(ch) < 0x20u) {
-      return false;
+      return std::nullopt;
     } else {
-      out->push_back(ch);
+      out.push_back(ch);
     }
   }
-  return false;
+  return std::nullopt;
 }
 
-inline bool parse_json_u64(std::string_view input, std::size_t* pos, Id* out) {
-  if(*pos >= input.size()) return false;
-  char first = input[*pos];
-  if(first < '0' || first > '9') return false;
+inline std::optional<ParsedJsonU64> parse_json_u64(std::string_view input, std::size_t pos) {
+  if(pos >= input.size()) return std::nullopt;
+  char first = input[pos];
+  if(first < '0' || first > '9') return std::nullopt;
   if(first == '0') {
-    ++(*pos);
-    if(*pos < input.size() && input[*pos] >= '0' && input[*pos] <= '9') return false;
-    *out = 0;
-    return true;
+    ++pos;
+    if(pos < input.size() && input[pos] >= '0' && input[pos] <= '9') return std::nullopt;
+    return ParsedJsonU64{0, pos};
   }
   Id value = 0;
-  while(*pos < input.size() && input[*pos] >= '0' && input[*pos] <= '9') {
-    const Id digit = static_cast<Id>(input[*pos] - '0');
-    if(value > (std::numeric_limits<Id>::max() - digit) / 10u) return false;
+  while(pos < input.size() && input[pos] >= '0' && input[pos] <= '9') {
+    const Id digit = static_cast<Id>(input[pos] - '0');
+    if(value > (std::numeric_limits<Id>::max() - digit) / 10u) return std::nullopt;
     value = value * 10u + digit;
-    ++(*pos);
+    ++pos;
   }
-  *out = value;
-  return true;
+  return ParsedJsonU64{value, pos};
 }
 } // namespace crypto
 
@@ -329,7 +337,11 @@ inline ValidationOutcome validate_session(SessionCheck input) {
 
 // Unified native CommonWorker kernel owning lifecycle, snapshot proof crypto,
 // monotonic request allocation, and shared domain validation via Lease + Jacquard.
-struct IndexReply { bool valid = true; Id number = 0, aux = 0; std::string text; };
+struct IndexReply {
+  bool valid = true;
+  Id number = 0, aux = 0;
+  std::string text;
+};
 class Service {
   struct State {
     domain::CommonWorkerLifecycle lifecycle{};
@@ -421,16 +433,19 @@ public:
   }
   std::string sign_snapshot(std::string token, Id stdout_total, Id stderr_total) const {
     return owner_.borrow_ro().read([&](State const& s) -> std::string {
+      auto encoded_token = crypto::encode_json_string(token);
+      auto encoded_epoch = crypto::encode_json_string(s.epoch);
+      if(!encoded_token || !encoded_epoch) return {};
       std::string raw;
-      raw.reserve(token.size() + s.epoch.size() + 64);
+      raw.reserve(encoded_token->size() + encoded_epoch->size() + 48);
       raw.push_back('[');
-      if(!crypto::append_json_string(&raw, token)) return {};
+      raw.append(*encoded_token);
       raw.push_back(',');
       raw.append(std::to_string(stdout_total));
       raw.push_back(',');
       raw.append(std::to_string(stderr_total));
       raw.push_back(',');
-      if(!crypto::append_json_string(&raw, s.epoch)) return {};
+      raw.append(*encoded_epoch);
       raw.push_back(']');
       const auto sig = crypto::hmac_sha256(s.snapshot_key, raw);
       std::string payload;
@@ -449,25 +464,17 @@ public:
       std::string_view raw(decoded->data() + 32, decoded->size() - 32);
       const auto expected = crypto::hmac_sha256(s.snapshot_key, raw);
       if(!crypto::constant_time_equal(tag, expected.data(), 32)) return {};
-      std::size_t pos = 0;
-      if(pos >= raw.size() || raw[pos] != '[') return {};
-      ++pos;
-      SnapshotProof out{};
-      if(!crypto::parse_json_string(raw, &pos, &out.token)) return {};
-      if(pos >= raw.size() || raw[pos] != ',') return {};
-      ++pos;
-      if(!crypto::parse_json_u64(raw, &pos, &out.stdout_total)) return {};
-      if(pos >= raw.size() || raw[pos] != ',') return {};
-      ++pos;
-      if(!crypto::parse_json_u64(raw, &pos, &out.stderr_total)) return {};
-      if(pos >= raw.size() || raw[pos] != ',') return {};
-      ++pos;
-      std::string parsed_epoch;
-      if(!crypto::parse_json_string(raw, &pos, &parsed_epoch)) return {};
-      if(pos + 1 != raw.size() || raw[pos] != ']') return {};
-      if(parsed_epoch != s.epoch) return {};
-      out.ok = true;
-      return out;
+      if(raw.empty() || raw[0] != '[') return {};
+      auto tok = crypto::parse_json_string(raw, 1);
+      if(!tok || tok->next >= raw.size() || raw[tok->next] != ',') return {};
+      auto out_n = crypto::parse_json_u64(raw, tok->next + 1);
+      if(!out_n || out_n->next >= raw.size() || raw[out_n->next] != ',') return {};
+      auto err_n = crypto::parse_json_u64(raw, out_n->next + 1);
+      if(!err_n || err_n->next >= raw.size() || raw[err_n->next] != ',') return {};
+      auto ep = crypto::parse_json_string(raw, err_n->next + 1);
+      if(!ep || ep->next + 1 != raw.size() || raw[ep->next] != ']') return {};
+      if(ep->value != s.epoch) return {};
+      return SnapshotProof{true, std::move(tok->value), out_n->value, err_n->value};
     });
   }
 
@@ -478,7 +485,7 @@ public:
       return static_cast<int>(s.operations.admit(std::move(oid), std::move(fingerprint)));
     });
   }
-  void settle_operation(std::string const& operation, bool failed) {
+  void settle_operation(std::string operation, bool failed) {
     owner_.write([&](State& s) {
       const auto generation = s.operations.generation(operation);
       if(generation) (void)s.operations.settle(operation, generation, "null", "null", failed);
@@ -503,7 +510,9 @@ public:
   }
 
   bool reservation_available() const noexcept {
-    return owner_.borrow_ro().read([](State const& s) noexcept { return s.reservations.valid() && s.reservations.count() + s.helper_reservations.size() < s.retained_limit / s.output_limit; });
+    return owner_.borrow_ro().read([](State const& s) noexcept {
+      return s.reservations.valid() && s.reservations.count() + s.helper_reservations.size() < s.retained_limit / s.output_limit;
+    });
   }
 
   // Owning value ABI for the cold file/approval facade. Ordinary and protected
@@ -511,19 +520,38 @@ public:
   IndexReply index(unsigned action, std::string operation, Id generation, std::string first, std::string second, bool flag) {
     return owner_.write([&](State& s) -> IndexReply {
       switch(action) {
-      case 0: return {true, s.operations.count()};
-      case 1: return {true, s.operations.set_limit(generation)};
-      case 2: return {true, static_cast<Id>(s.operations.admit(std::move(operation), std::move(first)))};
-      case 3: return {true, s.operations.generation(operation)};
-      case 4: { auto value = s.operations.fingerprint(operation, generation); return {value.has_value(), 0, 0, value ? std::string(*value) : std::string{}}; }
-      case 5: { auto value = s.operations.state(operation, generation); return {value.has_value(), 0, 0, value ? std::string(*value) : std::string{}}; }
-      case 6: { auto value = s.operations.payload(operation, generation, flag); return {value.has_value(), 0, 0, value ? std::string(*value) : std::string{}}; }
-      case 7: return {true, s.operations.prepare(operation, generation)};
-      case 8: return {true, s.operations.commit(operation, generation)};
-      case 9: return {true, s.operations.settle(operation, generation, std::move(first), std::move(second), flag)};
-      case 10: return {true, s.operations.replace_result(operation, generation, std::move(first))};
-      case 11: return {true, s.operations.forget_unsubmitted(operation, generation)};
-      default: return {false};
+      case 0:
+        return {true, s.operations.count()};
+      case 1:
+        return {true, s.operations.set_limit(generation)};
+      case 2:
+        return {true, static_cast<Id>(s.operations.admit(std::move(operation), std::move(first)))};
+      case 3:
+        return {true, s.operations.generation(operation)};
+      case 4: {
+        auto value = s.operations.fingerprint(operation, generation);
+        return {value.has_value(), 0, 0, value ? std::string(*value) : std::string{}};
+      }
+      case 5: {
+        auto value = s.operations.state(operation, generation);
+        return {value.has_value(), 0, 0, value ? std::string(*value) : std::string{}};
+      }
+      case 6: {
+        auto value = s.operations.payload(operation, generation, flag);
+        return {value.has_value(), 0, 0, value ? std::string(*value) : std::string{}};
+      }
+      case 7:
+        return {true, s.operations.prepare(operation, generation)};
+      case 8:
+        return {true, s.operations.commit(operation, generation)};
+      case 9:
+        return {true, s.operations.settle(operation, generation, std::move(first), std::move(second), flag)};
+      case 10:
+        return {true, s.operations.replace_result(operation, generation, std::move(first))};
+      case 11:
+        return {true, s.operations.forget_unsubmitted(operation, generation)};
+      default:
+        return {false};
       }
     });
   }
@@ -531,15 +559,19 @@ public:
     return owner_.write([&](State& s) -> IndexReply {
       const bool available = s.reservations.valid() && s.reservations.count() + s.helper_reservations.size() < s.retained_limit / s.output_limit;
       switch(action) {
-      case 0: return {true, s.helper_reservations.size(), s.helper_reservations.size() * s.output_limit};
-      case 1: return {true, available};
+      case 0:
+        return {true, s.helper_reservations.size(), s.helper_reservations.size() * s.output_limit};
+      case 1:
+        return {true, available};
       case 2:
         if(s.helper_reservations.contains(operation)) return {true, 1};
         if(!available || s.lifecycle.closing_or_closed() || !s.operations.generation(operation)) return {true, 0};
         s.helper_reservations.insert(std::move(operation));
         return {true, 1};
-      case 3: return {true, s.helper_reservations.erase(operation)};
-      default: return {false};
+      case 3:
+        return {true, s.helper_reservations.erase(operation)};
+      default:
+        return {false};
       }
     });
   }
@@ -575,6 +607,8 @@ public:
   std::vector<WorkerEvents::Record> events_page(Id after, Id limit) const {
     return owner_.borrow_ro().read([&](State const& s) { return s.events.page(contract::WorkerEventCursor{after}, limit); });
   }
-  void discard_event(Id id) { owner_.write([&](State& s) { (void)s.events.discard(contract::LocalOutputId{id}); }); }
+  void discard_event(Id id) {
+    owner_.write([&](State& s) { (void)s.events.discard(contract::LocalOutputId{id}); });
+  }
 };
 } // namespace pal::shell::service::common_worker

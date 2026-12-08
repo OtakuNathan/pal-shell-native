@@ -59,7 +59,11 @@ struct ObservationSnapshotInput {
   ObservationOrder order;
   contract::Duration elapsed, remaining, wake_remaining;
 };
-inline std::optional<ObservationProjection> observation_projection(ObservationSnapshotInput& input) noexcept {
+struct ObservationProjected {
+  ObservationProjection projection;
+  ObservationOrder order;
+};
+inline std::optional<ObservationProjected> observation_projection(ObservationSnapshotInput input) noexcept {
   auto* status = std::get_if<std::string>(&input.fields[static_cast<std::size_t>(ObservationField::status)].value);
   if(!status) return {};
   auto process = contract::parse_process_status(*status);
@@ -68,6 +72,6 @@ inline std::optional<ObservationProjection> observation_projection(ObservationSn
       semantic_clock({input.fields[static_cast<std::size_t>(ObservationField::deadline)].truth(), !input.order.terminal, input.elapsed, input.remaining});
   auto wake = semantic_clock({input.fields[static_cast<std::size_t>(ObservationField::wake)].truth(), true, input.elapsed, input.wake_remaining});
   if(!deadline || !wake) return {};
-  return ObservationProjection{std::move(input.fields), *deadline, *wake};
+  return ObservationProjected{ObservationProjection{std::move(input.fields), *deadline, *wake}, input.order};
 }
 }

@@ -2,12 +2,13 @@
 #include "native/bindings/observation_snapshot.hpp"
 namespace portal::session_policy_py {
 namespace service = ::pal::shell::service;
-inline bool value(PyObject* object, service::SessionValue& result, bool offsets) {
+inline std::optional<service::SessionValue> value(PyObject* object, bool offsets) {
   using K = service::SessionValue::Kind;
+  service::SessionValue result{};
   if(offsets) {
     if(!PyDict_CheckExact(object)) {
       PyErr_SetString(PyExc_TypeError, "output offsets must be a dict");
-      return false;
+      return std::nullopt;
     }
     result.kind = K::offsets;
     PyObject *key, *entry;
@@ -15,42 +16,48 @@ inline bool value(PyObject* object, service::SessionValue& result, bool offsets)
     while(PyDict_Next(object, &position, &key, &entry)) {
       if(!PyUnicode_CheckExact(key) || (PyUnicode_CompareWithASCIIString(key, "stdout") != 0 && PyUnicode_CompareWithASCIIString(key, "stderr") != 0)) {
         PyErr_SetString(PyExc_TypeError, "output offsets may contain only stdout and stderr");
-        return false;
+        return std::nullopt;
       }
     }
     result.stdout_present = PyDict_GetItemString(object, "stdout") != nullptr;
     result.stderr_present = PyDict_GetItemString(object, "stderr") != nullptr;
-    return observation_snapshot_py::counter(object, "stdout", result.number) && observation_snapshot_py::counter(object, "stderr", result.stderr_bytes);
+    auto out = observation_snapshot_py::counter(object, "stdout");
+    auto err = out ? observation_snapshot_py::counter(object, "stderr") : std::nullopt;
+    if(!err) return std::nullopt;
+    result.number = *out;
+    result.stderr_bytes = *err;
+    return result;
   }
   if(object == Py_None) {
     result.kind = K::null;
-    return true;
+    return result;
   }
   if(PyBool_Check(object)) {
     result.kind = K::boolean;
     result.number = object == Py_True;
-    return true;
+    return result;
   }
   if(PyLong_CheckExact(object)) {
     result.kind = K::number;
     result.number = PyLong_AsUnsignedLongLong(object);
-    return !PyErr_Occurred();
+    if(PyErr_Occurred()) return std::nullopt;
+    return result;
   }
   if(PyUnicode_CheckExact(object)) {
     Py_ssize_t size = 0;
     auto* text = PyUnicode_AsUTF8AndSize(object, &size);
-    if(!text) return false;
+    if(!text) return std::nullopt;
     if(size > static_cast<Py_ssize_t>(result.text.size())) {
       PyErr_SetString(PyExc_ValueError, "session status is too long");
-      return false;
+      return std::nullopt;
     }
     result.kind = K::text;
     result.size = static_cast<std::size_t>(size);
     if(size) std::memcpy(result.text.data(), text, result.size);
-    return true;
+    return result;
   }
   PyErr_SetString(PyExc_TypeError, "invalid session policy field");
-  return false;
+  return std::nullopt;
 }
 inline PyObject* to(service::SessionValue const& input) {
   using K = service::SessionValue::Kind;
@@ -110,7 +117,9 @@ template <> struct py_backend::converter<pal_shell::SessionPatch> {
       auto* field = PyDict_GetItemString(raw, ::pal::shell::service::session_field_names[i]);
       if(field) {
         result.present[i] = true;
-        if(!session_policy_py::value(field, result.values[i], i == static_cast<std::size_t>(::pal::shell::service::SessionField::offsets))) return {};
+        auto parsed = session_policy_py::value(field, i == static_cast<std::size_t>(::pal::shell::service::SessionField::offsets));
+        if(!parsed) return {};
+        result.values[i] = std::move(*parsed);
       }
     }
     return optional<pal_shell::SessionPatch>(std::move(result));
