@@ -148,3 +148,44 @@ socket_path = "{sock}"
             self.assertNotIn("remote_files", payload)
             payload["remote_files"] = FileCheckpoint(root).load()
             self.assertEqual(before, after)
+
+
+class ConsentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_worker_binding(self):
+        import hashlib
+        import time
+        from types import SimpleNamespace
+        from pal.execution.native_approval import Decision
+        from pal_shell_contracts import RemoteFailure
+        from pal_shell_native.native_approval import current_request, ResidentApprovals
+
+        ticket = SimpleNamespace(origin_turn="turn", target=1, epoch="epoch")
+        port = ResidentApprovals(SimpleNamespace(shell=SimpleNamespace(operations={"op": ticket})))
+        args = {"target": 1, "test": "fixture"}
+        digest = hashlib.sha256(json.dumps(["privileged", args], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        approval = dict(operation_id="op", target=1, worker_id="worker", runtime_epoch="epoch",
+                        protocol="pal-shell-approval.v1", fingerprint=digest, expires_at=time.time()+60)
+        prompts = []
+        async def ask(prompt):
+            prompts.append(prompt)
+            if len(prompts) == 3:
+                args["test"] = "changed"
+            return Decision.DENIED if len(prompts) == 1 else Decision.APPROVED
+
+        async def refused(code, payload):
+            with self.assertRaises(RemoteFailure) as failure:
+                await port.request("turn", 1, args, payload)
+            self.assertEqual(failure.exception.code, code)
+            self.assertEqual(failure.exception.effect, "not_started")
+
+        await refused("approval_unavailable", approval)
+        token = current_request.set(("turn", ask))
+        try:
+            await refused("approval_invalid", dict(approval, fingerprint="forged"))
+            self.assertFalse(prompts)
+            await refused("approval_rejected", approval)
+            self.assertIn("fixture", prompts[0].text)
+            await port.request("turn", 1, args, approval)
+            await refused("approval_invalid", approval)
+        finally:
+            current_request.reset(token)

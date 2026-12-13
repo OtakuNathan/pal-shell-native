@@ -39,7 +39,12 @@ the resident socket. Confirm the operator's configured target list separately.
 Keep the original host serving until human approval reaches the originating
 actor and route, and completion notifications and retained outputs are
 verified. The plain tool provider can read background sessions explicitly.
-It cannot publish human approval cards, task events, declared skills or
+For protected operations the provider uses Execution's on_request consent
+port. The Telegram physical provider (0.3.20) presents the exact worker
+operation. Check the operation ticket and fingerprint before presentation
+and the same ticket and payload after approval. Only the existing hub can
+sign the challenge. Missing or expired consent cannot authorize execution.
+This entry still cannot publish task events, declared skills or
 resident snapshot references. The legacy approval owner refuses execution
 without a trusted originating route. Never synthesize that route, approve by
 default or change the worker's authorization policy during migration.

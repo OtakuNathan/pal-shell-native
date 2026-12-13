@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from dataclasses import replace
 from pathlib import Path
 
 from pal.core.module_registry import ModuleHandle, MODULE_TIER_CORE_FOUNDATION, MODULE_TIER_DETACHABLE
@@ -17,6 +18,7 @@ from pal_shell_remote.plugin import RemoteHubClient
 from .capabilities import RemoteTargetProvider
 from .files import RemoteFiles
 from .local_engine import LocalEngine
+from .native_approval import ResidentApprovals, current_request
 from .runtime import NativeExecutionRuntime
 from .resident_state import FileCheckpoint
 
@@ -43,6 +45,7 @@ class ResidentShell:
         self.runtime = NativeExecutionRuntime(runtime_root=root)
         owner = self.runtime.shell_owner
         owner.defer_delivery = True
+        owner.approvals = ResidentApprovals(owner)
         owner.files = ResidentFiles(owner, self.checkpoint)
         self.hub = RemoteHubClient(root, owner)
         try:
@@ -99,9 +102,11 @@ class ResidentShell:
         runtime = self.runtime
         runtime.execution_sessions.begin_turn(runtime_root=self.root, turn_id=turn, scope_key=scope)
         invoke = runtime.invoke_direct_tool_async if context["mode"] == "direct" else runtime.invoke_indirect_tool_async
+        token = current_request.set((turn, context["request_approval"]))
         try:
             result = await invoke(call, turn_id=turn)
         finally:
+            current_request.reset(token)
             if call.call_id in runtime.shell_owner.files.calls:
                 self.persist_files()
         ok = result.kind == "complete"
@@ -150,7 +155,7 @@ def register_native_tools(register, runtime_root, set_approval_policy):
         for record in (*generation.direct_aliases.values(), *generation.indirect_aliases.values()):
             if record.alias in {"search_tools", "man_tool", "call_tool", "inspect_execution_state"}:
                 continue
-            register(facet_descriptor(record, generation), shell.handle)
+            register(replace(facet_descriptor(record, generation), consent="on_request"), shell.handle)
             search[record.alias] = generation.search_records[record.alias]
         return FacetToolSession(close=shell.close, search_records=search)
     except BaseException:
