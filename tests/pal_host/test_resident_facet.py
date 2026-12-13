@@ -1,0 +1,150 @@
+"""Exercise the selected plugin and its packaged worker on a private Unix socket."""
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from importlib.util import find_spec
+
+if find_spec("pal.execution.native_tool_facet") is None or find_spec("_pal_shell_runtime") is None:
+    raise unittest.SkipTest("Requires the resident tool facet and matching worker wheel")
+
+from pal.execution import native_tool_facet as facet
+from pal_shell_native.resident_state import FileCheckpoint
+from pal_shell_worker.worker import Worker, WorkerConfig
+
+
+class ResidentFacetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resident_delivery(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            root = Path(d)
+            (root / "config").mkdir()
+            key = Ed25519PrivateKey.generate()
+            identity = root / "identity"
+            identity.touch(mode=0o600)
+            identity.write_text(key.private_bytes_raw().hex())
+            sock = root / "test.sock"
+            worker = await Worker(WorkerConfig("test-worker", "pal", key.public_key().public_bytes_raw().hex(), sock)).start()
+            try:
+                (root / "config/remote.toml").write_text(f"""[[targets]]
+target = 1
+name = "test"
+worker_id = "test-worker"
+client_id = "pal"
+client_key = "{identity}"
+socket_path = "{sock}"
+""")
+                (root / "config/native_tool_providers.json").write_text(json.dumps({
+                    "modules": ["pal_shell_native.native_tools"],
+                }))
+                await asyncio.to_thread(self.exercise, d)
+            finally:
+                await worker.close()
+
+    def exercise(self, d):
+        self.assertEqual(facet.open_tool_facet(d), 0)
+        try:
+            tools = {t["alias"]: t for t in json.loads(facet.describe_tool_facet(d))["tools"]}
+            def call(alias, number, **args):
+                t = tools[alias]
+                result = facet.invoke_tool_generation(d, 1, (
+                    "turn", str(number), alias, t["canonical"], json.dumps(args), t["mode"], 0, 0, 1,
+                ))
+                if result[11]:
+                    for action in (1, 3):
+                        self.assertEqual(facet.settle_tool_delivery_facet(d, result[11], action), 0)
+                return result
+
+            self.assertFalse(call("run_shell", 0, cmd="true")[1])
+            self.assertEqual(facet.lifecycle_tool_facet(d, 1, "turn"), 0)
+            for target in (0, 1):
+                answer = call("run_shell", target + 1, cmd="printf hello", target=target)
+                self.assertTrue(answer[1], answer)
+                self.assertIn("hello", answer[3])
+            denied = call("run_shell", 3, cmd="true", target=1, sudo=True)
+            self.assertFalse(denied[1])
+            self.assertEqual(denied[13][1], "not_started")
+            path = Path(d) / "sample"
+            path.write_text("test content\n")
+            read = call("read_file", 4, target=1, file_path=str(path))
+            self.assertTrue(read[1], read)
+            self.assertIn("test content", read[3])
+            self.assertTrue(FileCheckpoint(Path(d)).load()["scopes"])
+            edit = call("edit_file", 5, target=1, file_path=str(path), edits=[{"old_string": "test", "new_string": "changed"}])
+            self.assertTrue(edit[1], edit)
+            self.assertEqual(path.read_text(), "changed content\n")
+            new = Path(d) / "new"
+            written = call("write_file", 6, target=1, file_path=str(new), content="delivered")
+            self.assertTrue(written[1], written)
+            self.assertEqual(new.read_text(), "delivered")
+            for target in (0, 1):
+                started = call("run_shell", 10 + target, cmd="sleep 0.2; printf finished", target=target, wait_ms=1)
+                self.assertTrue(started[1], started)
+                session_id = json.loads(started[4])["session_id"]
+                result = call("read_shell_session", 20 + target, session_id=session_id, wait_ms=5000)
+                self.assertTrue(result[1], result)
+                self.assertIn("finished", result[3])
+            self.assertEqual(facet.lifecycle_tool_facet(d, 3, "turn"), 0)
+        finally:
+            self.assertEqual(facet.close_tool_facet(d), 0)
+        self.assertEqual(facet.open_tool_facet(d), 0)
+        self.assertEqual(facet.close_tool_facet(d), 0)
+
+    def test_role_refused_before_construction(self):
+        from pal_shell_native.native_tools import register_native_tools
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "role_pack.json").touch()
+            with self.assertRaisesRegex(ValueError, "cannot be mounted"):
+                register_native_tools(None, root, None)
+            self.assertFalse((root / "data/local-shell").exists())
+
+    def test_protected_state_refuses_tampering_and_pending_work(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = FileCheckpoint(Path(d))
+            data = {"scopes": {}, "calls": {}}
+            store.save(data)
+            self.assertEqual(store.load(), data)
+            self.assertNotIn("scopes", store.path.read_text())
+            store.path.write_text("corrupt")
+            with self.assertRaises(ValueError):
+                store.load()
+            row = dict(target=1, revision=1, scope="a", epoch="e", binding="b", worker_id="w",
+                       lifetime="l", live={}, pending=["o"], unresolved={}, closed=False)
+            with self.assertRaisesRegex(ValueError, "Reconcile"):
+                store.validate_transfer({"scopes": {"a": row}, "calls": {}})
+
+    def test_offline_transfer_preserves_other_checkpoint_fields(self):
+        from pal.memory.persistence.mapped_journal import MappedJournalStore
+        from pal.packages.process import runtime_lease
+        from pal.packages.process import PackageError
+        from pal_shell_native.resident_state import transfer_offline_copy
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            remote = {"scopes": {}, "calls": {}}
+            state = {
+                "schema_version": "1", "logical_coroutine_id": "pal:resident",
+                "workflow_id": "test", "stage_key": "idle", "producer_fencing_token": 1,
+                "runtime_spec_hash": "fixture", "sequence": 0,
+                "modules": {"execution": {"schema_version": "2", "payload": {
+                    "remote_files": remote, "logical_execution": {"sessions": {}},
+                    "result_snapshots": {"refs": []}, "turn_contexts": {},
+                }}},
+            }
+            journal = MappedJournalStore(root)
+            self.assertTrue(journal.save(state))
+            before = journal.read()
+            with runtime_lease(root), self.assertRaises(PackageError):
+                transfer_offline_copy(root)
+            self.assertIsNone(FileCheckpoint(root).load())
+            transfer_offline_copy(root)
+            after = MappedJournalStore(root, read_only=True).read()
+            self.assertEqual(after["sequence"], before["sequence"] + 1)
+            after["sequence"] = before["sequence"]
+            payload = after["modules"]["execution"]["payload"]
+            self.assertNotIn("remote_files", payload)
+            payload["remote_files"] = FileCheckpoint(root).load()
+            self.assertEqual(before, after)

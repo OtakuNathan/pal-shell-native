@@ -1,0 +1,45 @@
+# Resident Shell candidate for 0.9.2
+
+The legacy extension still uses `pal_shell_native.plugin`. The optional resident
+entry is `pal_shell_native.native_tools`. It reuses the packaged local engine,
+the authenticated hub, worker and the provider's compiled schemas. Pin the
+artifact digest because the original 0.9.2 archive lacks this entry.
+
+## Staging
+
+Use an isolated host environment and a protected offline copy of the runtime.
+Keep the original root, interpreter and service configuration for rollback.
+Install the verified host package with its backend tree intact. Make that
+specific package importable by the resident interpreter. Keep role interpreters
+separate. Never add every community plugin directory to the import path.
+
+In the private root's `config/native_tool_providers.json`, replace just
+`pal.execution.native_tools` with `pal_shell_native.native_tools`. Both own
+the file and shell aliases. Preserve all other modules. This cold selection
+does not grant plugin management, channel control, or role permission.
+The resident owns `search_tools`, `man_tool` and `call_tool`.
+
+For an execution schema 2 journal containing `remote_files`, run
+`pal_shell_native.resident_state.transfer_offline_copy(root)` on the copy.
+The importer takes the offline lease, validates quiescence and writes
+`data/remote/files.v1` using the runtime's purpose-separated authenticated
+codec. It verifies the reconstituted journal with the sequence advance
+accounted for. If any step fails keep the original root and reconcile through
+the previous owner. Never remove pending work, a live read grant, or an
+unresolved operation to force a successful transfer.
+
+## Acceptance
+
+Run `tests/pal_host/test_resident_facet.py` with the installed Pal facet, the
+packaged plugin and matching worker wheel. The fixture uses a temporary key,
+a private Unix socket and disposable files. Exercise a second native start with
+the transferred journal, one skill reload and an actual shell invocation over
+the resident socket. Confirm the operator's configured target list separately.
+
+Keep the original host serving until human approval reaches the originating
+actor and route, and completion notifications and retained outputs are
+verified. The plain tool provider can read background sessions explicitly.
+It cannot publish human approval cards, task events, declared skills or
+resident snapshot references. The legacy approval owner refuses execution
+without a trusted originating route. Never synthesize that route, approve by
+default or change the worker's authorization policy during migration.
