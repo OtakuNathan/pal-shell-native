@@ -1,5 +1,6 @@
 """Exercise the selected plugin and its packaged worker on a private Unix socket."""
 import asyncio
+from concurrent.futures import Future
 import json
 import tempfile
 import unittest
@@ -47,14 +48,31 @@ socket_path = "{sock}"
         self.assertEqual(facet.open_tool_facet(d), 0)
         try:
             tools = {t["alias"]: t for t in json.loads(facet.describe_tool_facet(d))["tools"]}
+            def observe(submit, *args):
+                receipt = Future()
+
+                def receive(value):
+                    receipt.set_result(value)
+                    return True
+
+                self.assertEqual(submit(*args, receive), 0)
+                return receipt.result(timeout=15)
+
             def call(alias, number, **args):
                 t = tools[alias]
-                result = facet.invoke_tool_generation(d, 1, (
+                request = (
                     "turn", str(number), alias, t["canonical"], json.dumps(args), t["mode"], 0, 0, 1,
-                ))
+                )
+
+                def decide(required, mode, allowed):
+                    if required != t["requires_approval"] or mode != t["consent"] or required and not allowed:
+                        return None
+                    return mode
+
+                result = observe(facet.start_admitted_tool_generation, d, 1, (request, decide))
                 if result[11]:
                     for action in (1, 3):
-                        self.assertEqual(facet.settle_tool_delivery_facet(d, result[11], action), 0)
+                        self.assertEqual(observe(facet.start_tool_delivery, d, result[11], action), 0)
                 return result
 
             self.assertFalse(call("run_shell", 0, cmd="true")[1])
