@@ -1,3 +1,9 @@
+## 0.9.3 — Resident plugin for Pal Tool Facet v2
+
+- The host plugin now awaits invocation, delivery and shutdown on the facet loop.
+- Requires a Pal host with Tool Facet API 2. The packaged local engine
+  and worker remain at 0.9.2 with unchanged protocols and user-facing tools.
+
 ## 0.9.2 — Stable model-facing shell contract
 
 - The privileged-command field and guidance describe only user-visible

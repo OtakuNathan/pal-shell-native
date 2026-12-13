@@ -66,11 +66,10 @@ class ResidentShell:
             raise
 
     def close(self):
+        if self.loop is not None:
+            return self.shutdown()
         try:
-            if self.loop is None:
-                self.runtime.shutdown()
-            else:
-                asyncio.run_coroutine_threadsafe(self.shutdown(), self.loop).result()
+            self.runtime.shutdown()
         finally:
             self.hub.close()
 
@@ -78,19 +77,22 @@ class ResidentShell:
         try:
             await self.runtime.shutdown_async()
         finally:
-            self.persist_files()
+            try:
+                self.persist_files()
+            finally:
+                self.hub.close()
 
     def persist_files(self):
         files = self.runtime.shell_owner.files
         if files.scopes or files.calls:
             self.checkpoint.save(files.snapshot())
 
-    def handle(self, args, context):
+    async def handle(self, args, context):
         scope = turn_scope(str(self.root), context["turn_id"])
         if not scope or not context["call_id"]:
             return FacetToolOutcome(False, "Shell requires an active resident turn and call identity.",
                                     receipt=FacetReceipt("rejected", EffectOutcome.NOT_STARTED, RetryDirective.DO_NOT_RETRY))
-        return context["run_async"](self.invoke(args, context, scope))
+        return await self.invoke(args, context, scope)
 
     async def invoke(self, args, context, scope):
         loop = asyncio.get_running_loop()
@@ -131,17 +133,14 @@ class ResidentShell:
                 if delivery.get("remote"):
                     self.persist_files()
 
-        def settle(coro):
-            return asyncio.run_coroutine_threadsafe(coro, loop).result()
-
-        custody = FacetDeliveryHandle(
-            commit=lambda: settle(commit()), abort=lambda: settle(abort()),
-            acknowledge=lambda: settle(acknowledge()),
-        )
+        custody = FacetDeliveryHandle(commit=commit, abort=abort, acknowledge=acknowledge)
         return FacetToolOutcome(
             ok, result.llm_text, receipt=receipt, delivery=custody,
             structured=result.output if ok and isinstance(result.output, dict) else None,
         )
+
+
+PAL_TOOL_FACET_API = 2
 
 
 def register_native_tools(register, runtime_root, set_approval_policy):
