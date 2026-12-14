@@ -69,7 +69,7 @@ socket_path = "{sock}"
                         return None
                     return mode
 
-                result = observe(facet.start_admitted_tool_generation, d, 1, (request, decide))
+                result = observe(facet.start_tool_invocation_v2, d, 1, (request, decide))
                 if result[11]:
                     for action in (1, 3):
                         self.assertEqual(observe(facet.start_tool_delivery, d, result[11], action), 0)
@@ -86,6 +86,21 @@ socket_path = "{sock}"
             self.assertEqual(denied[13][1], "not_started")
             path = Path(d) / "sample"
             path.write_text("test content\n")
+            # Both workers see the same test path. Their evidence must remain separate.
+            self.assertTrue(call("read_file", 30, target=0, file_path=str(path))[1])
+            self.assertFalse(call("edit_file", 31, target=1, file_path=str(path),
+                                  edits=[{"old_string": "test", "new_string": "unauthorized"}])[1])
+            self.assertEqual(path.read_text(), "test content\n")
+            local = Path(d) / "local"
+            local.write_text("original\n")
+            self.assertTrue(call("read_file", 32, target=1, file_path=str(local))[1])
+            self.assertFalse(call("edit_file", 33, target=0, file_path=str(local),
+                                  edits=[{"old_string": "original", "new_string": "unauthorized"}])[1])
+            self.assertEqual(local.read_text(), "original\n")
+            self.assertTrue(call("read_file", 34, file_path=str(local))[1])
+            self.assertTrue(call("edit_file", 35, target=0, file_path=str(local),
+                                 edits=[{"old_string": "original", "new_string": "updated"}])[1])
+            self.assertEqual(local.read_text(), "updated\n")
             read = call("read_file", 4, target=1, file_path=str(path))
             self.assertTrue(read[1], read)
             self.assertIn("test content", read[3])

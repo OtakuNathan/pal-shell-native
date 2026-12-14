@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 from dataclasses import replace
 from pathlib import Path
 
 from pal.core.module_registry import ModuleHandle, MODULE_TIER_CORE_FOUNDATION, MODULE_TIER_DETACHABLE
 from pal.execution.capability_compiler import compile_provider_subtree
+from pal.execution.native_tools import bind_local_file_tools
 from pal.execution.native_tool_facet import (
     FacetDeliveryHandle, FacetReceipt, FacetToolOutcome, FacetToolSession, turn_scope,
 )
@@ -41,6 +43,8 @@ class ResidentShell:
     def __init__(self, root: Path):
         self.root = root
         self.loop = None
+        self.local_files = {}
+        self.file_session = None
         self.checkpoint = FileCheckpoint(root)
         self.runtime = NativeExecutionRuntime(runtime_root=root)
         owner = self.runtime.shell_owner
@@ -52,6 +56,7 @@ class ResidentShell:
             owner.local_engine = LocalEngine(package_root=Path(__file__).resolve().parents[1], runtime_root=root)
             self.hub.start()
             self.checkpoint.restore(owner.files)
+            self.file_session = bind_local_file_tools(self._bind_file, root)
             for name, provider, tier in (
                 ("execution", self.runtime.build_introspection_provider(), MODULE_TIER_CORE_FOUNDATION),
                 ("remote", RemoteTargetProvider(), MODULE_TIER_DETACHABLE),
@@ -65,13 +70,26 @@ class ResidentShell:
             self.close()
             raise
 
+    def _bind_file(self, descriptor, handler):
+        self.local_files[descriptor.alias] = (descriptor, handler)
+
+    def _close_files(self):
+        if self.file_session is not None:
+            session, self.file_session = self.file_session, None
+            self.local_files.clear()
+            if session.close is not None:
+                session.close()
+
     def close(self):
         if self.loop is not None:
             return self.shutdown()
         try:
             self.runtime.shutdown()
         finally:
-            self.hub.close()
+            try:
+                self._close_files()
+            finally:
+                self.hub.close()
 
     async def shutdown(self):
         try:
@@ -80,7 +98,10 @@ class ResidentShell:
             try:
                 self.persist_files()
             finally:
-                self.hub.close()
+                try:
+                    self._close_files()
+                finally:
+                    self.hub.close()
 
     def persist_files(self):
         files = self.runtime.shell_owner.files
@@ -106,6 +127,14 @@ class ResidentShell:
         invoke = runtime.invoke_direct_tool_async if context["mode"] == "direct" else runtime.invoke_indirect_tool_async
         token = current_request.set((turn, context["request_approval"]))
         try:
+            # Only host-local file operations share the resident's file authority.
+            # Remote targets retain their worker binding and checkpoint custody.
+            target = args.get("target", 0)
+            local = self.local_files.get(context["alias"])
+            if local is not None and type(target) is int and target == 0:
+                _, handler = local
+                outcome = handler(args, context)
+                return await outcome if inspect.isawaitable(outcome) else outcome
             result = await invoke(call, turn_id=turn)
         finally:
             current_request.reset(token)
@@ -154,7 +183,14 @@ def register_native_tools(register, runtime_root, set_approval_policy):
         for record in (*generation.direct_aliases.values(), *generation.indirect_aliases.values()):
             if record.alias in {"search_tools", "man_tool", "call_tool", "inspect_execution_state"}:
                 continue
-            register(replace(facet_descriptor(record, generation), consent="on_request"), shell.handle)
+            descriptor = facet_descriptor(record, generation)
+            local = shell.local_files.get(record.alias)
+            if local is not None:
+                expected, _ = local
+                if (expected.canonical, expected.mode, expected.input_schema) != (
+                        descriptor.canonical, descriptor.mode, descriptor.input_schema):
+                    raise ValueError(f"Local file contract mismatch for {record.alias}")
+            register(replace(descriptor, consent="on_request"), shell.handle)
             search[record.alias] = generation.search_records[record.alias]
         return FacetToolSession(close=shell.close, search_records=search)
     except BaseException:
