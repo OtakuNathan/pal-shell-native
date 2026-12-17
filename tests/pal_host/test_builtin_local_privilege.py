@@ -1,6 +1,7 @@
 """Built-in target 0 privilege through real worker tickets, output and release."""
 import asyncio
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -13,6 +14,9 @@ from pal_shell_native.router import ShellRouter
 from pal_shell_remote.hub import RemoteHub
 from pal_shell_worker.protocol import RemoteError
 from pal_shell_worker.worker import Worker, WorkerConfig
+
+if not sys.platform.startswith("linux"):
+    raise unittest.SkipTest("Built-in target 0 signed management is Linux-only")
 
 
 class DirectPort:
