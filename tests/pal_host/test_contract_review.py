@@ -13,9 +13,8 @@ from unittest.mock import AsyncMock, patch
 
 from jsonschema import Draft202012Validator
 
-from pal.core.runtime import PalCore
-from pal.core.main_context import MainContext
 from pal.execution import register_with_core
+from shell_host import ShellHost
 from pal.execution.contracts import ToolCallBudget
 from pal.execution.tool_facade import EffectOutcome, FailedResult, RetryDirective
 from pal.shared import IntrospectionCall
@@ -32,7 +31,7 @@ from pal_shell_worker.protocol import RemoteError
 class ContractReviewTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.runtime = NativeExecutionRuntime()
-        self.core = PalCore(context=MainContext(execution_runtime=self.runtime))
+        self.core = ShellHost(self.runtime)
         register_with_core(self.core.context)
         self.core.publish_module_capabilities('execution')
 

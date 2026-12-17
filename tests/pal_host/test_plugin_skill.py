@@ -6,18 +6,15 @@ import tomllib
 from types import SimpleNamespace
 import unittest
 
-from pal.core.main_context import MainContext
-from pal.execution.backend import build_execution_runtime
-from pal.skill.models import SkillModel
-from pal.core.runtime import PalCore
 from pal.execution import register_with_core
 from pal.foundation import PalV2Database
 from pal.plugins.capabilities import register_with_core as register_plugins
 from pal.skill import SkillService, SkillSearchTool, register_with_core as register_skill
+from pal.skill.models import SkillModel
 from pal_shell_native.guidance import RUN_GUIDANCE, REMOTE_RUN_GUIDANCE, RESIDENT_SESSION_GUIDANCE
 from pal_shell_native.plugin import NativePlugin
 from pal_shell_native.remote_setup_manual import PAL_REMOTE_SETUP_MANUAL
-from pal_shell_native.runtime import NativeExecutionRuntime
+from shell_host import ShellHost
 
 
 class NativeSkillTests(unittest.TestCase):
@@ -25,17 +22,16 @@ class NativeSkillTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             database = PalV2Database(Path(temporary) / 'skill.sqlite3')
             database.initialize([SkillModel])
-            runtime = NativeExecutionRuntime(runtime_root=Path(temporary))
-            core = PalCore(context=MainContext(execution_runtime=runtime))
+            host = ShellHost()
             try:
                 service = SkillService()
-                register_with_core(core.context)
-                register_skill(core.context, service)
-                register_plugins(core.context, SimpleNamespace())
+                register_with_core(host.context)
+                register_skill(host.context, service)
+                register_plugins(host.context, SimpleNamespace())
                 for module in ('execution', 'skill', 'plugins'):
-                    core.publish_module_capabilities(module)
-                core.context.register_module(NativePlugin(temporary).start(None))
-                core.publish_module_capabilities('remote')
+                    host.publish_module_capabilities(module)
+                host.context.register_module(NativePlugin(temporary).start(None))
+                host.publish_module_capabilities('remote')
                 published = service.inject_skill('pal.remote.setup')
                 references = set(published.capability_refs)
                 references.update(re.findall(r'`([a-z]+(?:_[a-z]+)+)(?:\(|`)', published.manual_text))
@@ -43,10 +39,10 @@ class NativeSkillTests(unittest.TestCase):
                     references.update(hint.name for hint in guidance.next_tool_hints)
                 for alias in sorted(references):
                     with self.subTest(alias=alias):
-                        self.assertIsNotNone(runtime.registry_generation.record_for_alias(alias), alias)
+                        self.assertIsNotNone(host.runtime.registry_generation.record_for_alias(alias), alias)
             finally:
-                runtime.shutdown()
-                core.close()
+                host.runtime.shutdown()
+                host.close()
                 database.close()
 
     def test_runtime_and_documented_artifacts_match_package_identity(self):
@@ -87,11 +83,9 @@ class NativeSkillTests(unittest.TestCase):
         from unittest.mock import patch
         from pal_shell_native.plugin import NativeExtension
         verify = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'pal_plugin/hooks.py'))['verify']
-        from pal.core.native_host import NativeCoreControlRuntime
-        from pal.core.control_runtime import CoreControlRuntime
-        for control in (CoreControlRuntime, NativeCoreControlRuntime):
-            with self.subTest(control=control), patch.object(control, 'offer_background_observation', None):
-                self.assertFalse(verify(None)['ok'])
+        from pal.control.runtime_contracts import ControlRuntimePort
+        with patch.object(ControlRuntimePort, 'offer_background_observation', None):
+            self.assertFalse(verify(None)['ok'])
 
     def test_package_verification_rejects_host_without_enum_field_discovery(self):
         import runpy
@@ -117,24 +111,24 @@ class NativeSkillTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             database = PalV2Database(Path(temporary) / 'skill.sqlite3')
             database.initialize([SkillModel])
-            core = PalCore(context=MainContext(execution_runtime=build_execution_runtime()))
+            host = ShellHost()
             try:
                 service = SkillService()
-                register_with_core(core.context)
-                register_skill(core.context, service)
-                core.publish_module_capabilities('skill')
+                register_with_core(host.context)
+                register_skill(host.context, service)
+                host.publish_module_capabilities('skill')
                 self.assertIsNone(service.inject_skill('pal.remote.setup'))
                 handle = NativePlugin(temporary).start(None)
-                core.context.register_module(handle)
-                core.publish_module_capabilities('remote')
+                host.context.register_module(handle)
+                host.publish_module_capabilities('remote')
                 for query in ('远端接入', '安装remote端', 'remote worker', '云主机升级',
                               'Upgrade and deploy pal-shell-native pal-shell-worker to a Linux x86_64 SSH server using the existing systemd user service'):
                     result = SkillSearchTool(service=service).invoke({'query': query, 'top_k': 3})
                     self.assertEqual(result.structured['hits'][0]['skill_id'], 'pal.remote.setup')
                 self.assertIn(f'plugin-remote-{NativePlugin.version}.palpkg', service.inject_skill('pal.remote.setup').manual_text)
-                core.withdraw_module_capabilities('remote')
+                host.withdraw_module_capabilities('remote')
                 self.assertIsNone(service.inject_skill('pal.remote.setup'))
             finally:
-                core.context.execution_runtime.shutdown()
-                core.close()
+                host.runtime.shutdown()
+                host.close()
                 database.close()

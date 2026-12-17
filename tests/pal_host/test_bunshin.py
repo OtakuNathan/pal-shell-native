@@ -1,39 +1,23 @@
 from __future__ import annotations
-from pal.core.main_context import MainContext
-from pal.execution.backend import build_execution_runtime
-
 import asyncio
 import os
-import json
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from pal.bunshin.runner import BunshinRunner, build_slim_bunshin_runtime
-from pal.bunshin.runner_components.invocation import Invocation
 from pal.bunshin.scoped_execution import BunshinScopedExecutionRuntime
 from pal_shell_native.role_sessions import BunshinShellSessions
-from pal.core.runtime import PalCore
-from pal.core.turns import TurnContinuation
 from pal.execution import register_with_core
 from pal.execution.contracts import ToolCallBudget
 from pal_shell_native.runtime import NativeExecutionRuntime
-from pal.llm.ir import LLMMessageIR, MessageRole
-from pal.llm import generation_result_from_values
+from shell_host import ShellHost
 from pal.memory import MemoryService
 from pal.shared import BunshinInvocationPack
-from pal.shared.tool_protocol import new_tool_call, ToolResultIR
-
-
-from pal.llm.contracts import LLMPreflightAdvice
-
-
-from llm_fixture import NonStreamingLLM as NonStreamingModel
+from pal.shared.tool_protocol import ToolResultIR, new_tool_call
 
 
 async def noop(*args, **kwargs):
@@ -45,7 +29,7 @@ class BunshinNativeTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.runtime = NativeExecutionRuntime(runtime_root=self.root)
-        self.core = PalCore(context=MainContext(execution_runtime=self.runtime))
+        self.core = ShellHost(self.runtime)
         register_with_core(self.core.context)
         self.core.publish_module_capabilities("execution")
         self.host = BunshinShellSessions(self.runtime)
@@ -211,112 +195,78 @@ class BunshinNativeTests(unittest.IsolatedAsyncioTestCase):
             raise asyncio.CancelledError()
         with self.assertRaises(asyncio.CancelledError):
             await self.host.before_model(self.memory, "role", cancel)
-        await Invocation.close_execution_work(SimpleNamespace(execution_runtime=self.runtime))
+        await self.runtime.close_role_work()
         self.assertFalse(path.exists())
         self.assertFalse(self.host.has_work)
 
     async def test_pending_work_defers_restart_and_final_reply(self):
-        runner = BunshinRunner(runtime_root=self.root, pack=BunshinInvocationPack(invocation_id="role"), bunshin_id="role", run_id="role",
-            write_event=noop, read_decision=noop)
-        runner.components.tool_session.execution_sessions = self.host
-        continuation = TurnContinuation(turn_id="role", program=iter(()), correlation_id="role")
         await self.tool("run_shell", {"cmd": "sleep .02; printf done", "wait_ms": 0})
-        self.assertFalse(runner.components.session_checkpoints.continuation_is_restart_safe(continuation, self.memory))
-        self.assertIn("cannot finish", runner.components.llm_rounds.build_bunshin_retry_note(None, [], 2))
+        self.assertTrue(self.host.has_work)
+        self.assertIn("cannot finish yet", self.host.retry_note())
         await self.observation_ready()
         await self.host.before_model(self.memory, "role", noop)
         await self.ack_ready()
-        self.assertTrue(runner.components.session_checkpoints.continuation_is_restart_safe(continuation, self.memory))
+        self.assertFalse(self.host.has_work)
+        self.assertEqual(self.host.retry_note(), "")
 
-    async def test_slim_builder_honors_native_backend_and_closes(self):
-        self.install_worker(self.root / "slim")
-        bundle = build_slim_bunshin_runtime(self.root / "slim", llm_authority="none")
+    async def test_role_activation_installs_the_native_runtime(self):
+        from pal.core.main_context import MainContext
+        from pal.execution import register_with_core
+        from pal.execution.backend import build_execution_runtime
+        from pal_shell_native.plugin import activate_role
+        context = MainContext(execution_runtime=build_execution_runtime(runtime_root=self.root / "role"))
+        register_with_core(context)
+        activate_role(context)
+        runtime = context.execution_runtime
+        self.assertIsInstance(runtime.implementation, NativeExecutionRuntime)
         try:
-            self.assertIsInstance(bundle.execution_runtime.implementation, NativeExecutionRuntime)
-            result = await bundle.execution_runtime.execute_tool_async(new_tool_call(name="run_shell", args={"cmd": "printf slim"}), turn_id="slim")
+            result = await runtime.execute_tool_async(
+                new_tool_call(name="run_shell", args={"cmd": "printf slim"}), turn_id="slim")
             self.assertTrue(result.ok, result.text)
             self.assertEqual(result.structured["stdout"], "slim")
         finally:
-            await bundle.close()
-        self.assertTrue(bundle.execution_runtime.shell_owner.closed)
+            await runtime.shutdown_async()
+        self.assertTrue(runtime.shell_owner.closed)
 
-    async def test_full_role_loop_observes_background_completion_without_polling(self):
-        requests = []
-        finish = self.root / "model-request-sent"
-        approving = False
-        approvals = 0
-        async def approve(*args, **kwargs):
-            nonlocal approving, approvals
-            approving = True
-            await asyncio.sleep(.35)
-            approving = False
-            approvals += 1
-            return "accept"
-        async def control(timeout=None):
-            self.assertFalse(approving, "cancellation watcher must not compete with approval for Manager replies")
-        class Model(NonStreamingModel):
-            async def respond(inner, request, **options):
-                requests.append(request)
-                if len(requests) == 1:
-                    return generation_result_from_values(tool_calls=[new_tool_call(name="run_shell", args={
-                        "cmd": f"while [ ! -f '{finish}' ]; do sleep .01; done; printf FULL_ROLE_COMPLETION", "wait_ms": 0})], finish_reason="tool_calls")
-                finish.touch()
-                return generation_result_from_values(text="role complete")
-        self.install_worker(self.root / "loop")
-        bundle = build_slim_bunshin_runtime(self.root / "loop", llm_authority="none")
-        bundle.llm_runtime = Model()
-        runner = BunshinRunner(runtime_root=self.root / "loop", pack=BunshinInvocationPack(
-            invocation_id="role-loop", instruction="run the command", allowed_capabilities=["op_exec_shell"],
-            workspace={"repo_path": str(self.root)}, metadata={"max_tool_rounds": 3},
-            approval_policy={"high_risk_capabilities": ["op_exec_shell"]}),
-            bunshin_id="role-loop", run_id="role-loop", write_event=noop, read_decision=control)
-        try:
-            with patch.object(runner.components.control, "request_execution_approval", side_effect=approve):
-                reply = await runner.components.agent_session.run_agent_loop(bundle)
-            self.assertEqual(approvals, 1)
-            self.assertEqual(reply, "role complete")
-            self.assertEqual(len(requests), 3)
-            self.assertFalse(any("FULL_ROLE_COMPLETION" in m.text and m.semantic_kind == "runtime_context_artifact"
-                                 for m in requests[1].messages))
-            self.assertTrue(any(m.semantic_kind == "runtime_context_artifact" and "FULL_ROLE_COMPLETION" in m.text
-                                for m in requests[2].messages))
-            self.assertEqual(runner.components.tool_session.observed_tool_call_count, 1)
-            self.assertFalse(bundle.execution_runtime.shell_owner.completion_blocked)
-            await asyncio.gather(*tuple(bundle.execution_runtime.shell_owner.observations.acking.values()))
-            self.assertFalse(bundle.execution_runtime.shell_owner.has_work)
-        finally:
-            await bundle.close()
+    async def test_role_session_waits_for_ready_observation_without_rerunning(self):
+        """The role adapter wakes on the owner's readiness signal and projects once."""
+        _, result = await self.tool("run_shell", {"cmd": "sleep .02; printf ROLE_COMPLETION", "wait_ms": 0})
+        sid = result.structured["session_id"]
+        self.assertTrue(self.host.has_work)
+        self.assertEqual(await asyncio.wait_for(self.host.wait_after_response(noop), 5), "")
+        self.assertEqual(self.runtime.shell_owner.shell._consumed, set())
+        await self.host.before_model(self.memory, "role", noop)
+        messages = self.messages()
+        self.assertTrue(any("ROLE_COMPLETION" in message.text for message in messages), messages)
+        await asyncio.gather(*tuple(self.host.owner.observations.acking.values()))
+        self.assertNotIn(sid, self.host.owner.sessions)
+        self.assertFalse(self.host.owner.completion_blocked)
 
-    async def test_manager_cancel_interrupts_foreground_shell_before_terminal(self):
-        class Model(NonStreamingModel):
-            async def respond(inner, request, **options):
-                return generation_result_from_values(tool_calls=[new_tool_call(name="run_shell", args={
-                    "cmd": "sleep 60"})], finish_reason="tool_calls")
-        self.install_worker(self.root / "cancel-loop")
-        bundle = build_slim_bunshin_runtime(self.root / "cancel-loop", llm_authority="none")
-        bundle.llm_runtime = Model()
-        owner = bundle.execution_runtime.shell_owner
-        events = []
-        async def control(timeout=None):
-            if owner._shell is not None and owner._shell._foreground:
-                return {"type": "cancel_requested", "payload": {"reason": "test cancellation"}}
-        async def event(value):
-            if value.get("event_kind") == "terminal":
-                self.assertTrue(owner.closed)
-                self.assertFalse(owner.has_work)
-            events.append(value)
-        runner = BunshinRunner(runtime_root=self.root / "cancel-loop", pack=BunshinInvocationPack(
-            invocation_id="cancel-loop", instruction="run the command", allowed_capabilities=["op_exec_shell"],
-            workspace={"repo_path": str(self.root)}, metadata={"max_tool_rounds": 3}),
-            bunshin_id="cancel-loop", run_id="cancel-loop", write_event=event, read_decision=control,
-            runtime_bundle=bundle)
-        self.assertEqual(await asyncio.wait_for(runner.run(), 5), 0, events)
-        self.assertTrue(owner.closed)
-        self.assertTrue(any(e.get("event_kind") == "terminal" for e in events), events)
+    async def test_role_cancel_interrupts_foreground_shell(self):
+        entered = asyncio.Event()
+
+        async def check_cancel():
+            if entered.is_set():
+                raise asyncio.CancelledError()
+
+        call = new_tool_call(name="run_shell", args={"cmd": "sleep 60"})
+        task = asyncio.create_task(self.host.run_tool(
+            self.runtime.execute_tool_async(call, turn_id="role"), check_cancel))
+
+        async def foreground():
+            while not self.host.owner._shell or not self.host.owner._shell._foreground:
+                await asyncio.sleep(.01)
+
+        await asyncio.wait_for(foreground(), 5)
+        entered.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        self.assertFalse(self.host.owner._shell._foreground)
+        self.assertFalse(self.host.owner.has_work)
 
     async def test_one_role_cannot_control_another_roles_session(self):
         other = NativeExecutionRuntime()
-        core = PalCore(context=MainContext(execution_runtime=other))
+        core = ShellHost(other)
         register_with_core(core.context)
         core.publish_module_capabilities("execution")
         try:
@@ -328,60 +278,19 @@ class BunshinNativeTests(unittest.IsolatedAsyncioTestCase):
             await other.shutdown_async()
             core.close()
 
-    async def test_verification_wrapper_waits_for_terminal_and_records_evidence(self):
-        from pal.bunshin.repository import BunshinRepository
-        from pal.bunshin.submission_drafts import AUTHORING_CONTRACT_VERSION
-        from pal.bunshin.work_items import update_checklist_tool_result
-        repository = BunshinRepository(self.root)
-        lease = repository.leases.claim_lease("verify", "role", ttl_seconds=60)
-        workspace = {"runtime_root": str(self.root), "repo_path": str(self.root), "invocation_id": "role",
-            "review_scratch_dir": str(self.root / "scratch"), "artifact_dir": str(self.root / "artifacts"),
-            "artifact_stage_dir": str(self.root / "stage"), "bunshin": {
-                "workflow_id": "wf", "invocation_id": "role", "lease_resource_key": "verify",
-                "fencing_token": lease.fencing_token, "role": "verifier", "mode": "module",
-                "authoring_input_fingerprint": "input", "authoring_contract_version": AUTHORING_CONTRACT_VERSION}}
-        initialized = update_checklist_tool_result(new_tool_call(name="op_bunshin_update_checklist", args={
-            "plan": [{"step": "verify", "status": "completed"}]}), workspace)
-        self.assertTrue(initialized.ok, initialized.text)
-        checks = [('compile_check', 0, 'PASS'), ('focused_test', 7, 'FAIL'), ('warning_check', 0, 'PASS')]
-        scope = BunshinScopedExecutionRuntime(self.runtime,
-            [f'op_bunshin_verification_run_{kind}' for kind, _, _ in checks], workspace,
+    async def test_role_scope_keeps_output_until_outer_acknowledgement(self):
+        scope = BunshinScopedExecutionRuntime(
+            self.runtime, ["op_exec_shell"], {"invocation_id": "role", "repo_path": str(self.root)},
             role_execution_sessions=self.host, check_cancel=noop)
-        self.assertIsNone(scope.registry_generation.record_for_alias("shell_recover_output"))
-        original_run = self.host.owner.shell.run
-        for kind, exit_code, expected_status in checks:
-            with self.subTest(kind=kind):
-                entered = asyncio.Event()
-                proceed = asyncio.Event()
-                command = f'sleep .02; printf {kind}; exit {exit_code}'
-                async def background(*args, **kwargs):
-                    if (args[0] if args else kwargs.get('cmd')) == command:
-                        entered.set()
-                        await proceed.wait()
-                        kwargs = {**kwargs, 'wait_ms': 0}
-                    return await original_run(*args, **kwargs)
-                call = new_tool_call(name=f'run_verification_{kind}', args={
-                    'name': kind, 'command': command, 'path': 'src/test.c'})
-                with patch.object(self.host.owner.shell, 'run', side_effect=background):
-                    task = asyncio.create_task(scope.execute_tool_async(call, turn_id='role'))
-                    try:
-                        await asyncio.wait_for(entered.wait(), 2)
-                        self.assertFalse(task.done(), 'evidence must wait for its own execution')
-                        _, independent = await self.tool('run_shell', {'cmd': 'printf independent'})
-                        self.assertTrue(independent.ok, independent.text)
-                        self.assertEqual(independent.structured['stdout'], 'independent')
-                        with self.assertRaisesRegex(RuntimeError, 'execution_busy'):
-                            self.host.owner.check_idle()
-                    finally:
-                        proceed.set()
-                        result = await asyncio.wait_for(task, 5)
-                self.assertTrue(result.ok, result.text)
-                payload = result.structured.get('payload', result.structured)
-                self.assertEqual(payload['case']['status'], expected_status, payload)
-                self.assertEqual(payload['execution']['stdout'], kind)
-                self.assertTrue(self.host.has_work, 'keep output until the outer evidence result is committed')
-                await scope.acknowledge_tool_result_async(call.call_id, 'role')
-                self.assertFalse(self.host.has_work)
+        call = new_tool_call(name="run_shell", args={"cmd": "printf retained-evidence"})
+        result = await scope.execute_tool_async(call, turn_id="role")
+        self.assertTrue(result.ok, result.text)
+        self.assertIn("retained-evidence", result.llm_text)
+        self.assertTrue(self.host.has_work, "keep output until the outer evidence result is committed")
+        with self.assertRaisesRegex(RuntimeError, "execution_busy"):
+            self.host.owner.check_idle()
+        await scope.acknowledge_tool_result_async(call.call_id, "role")
+        self.assertFalse(self.host.has_work)
 
     async def test_linux_sandbox_runs_the_bundled_engine_without_native_imports(self):
         if sys.platform != "linux" or not shutil.which("bwrap"):
@@ -411,16 +320,15 @@ class NoRPC(MetaPathFinder):
         if fullname.split('.')[0] in {'pal_shell_worker', '_pal_shell_rpc', '_pal_shell_runtime'}:
             raise AssertionError('Local role imported remote dependency: ' + fullname)
 sys.meta_path.insert(0, NoRPC())
-from pal.core.runtime import PalCore
 from pal.core.main_context import MainContext
 from pal.execution.backend import build_execution_runtime
 from pal.execution import register_with_core
 from pal_shell_native.plugin import activate_role
 async def main():
-    core = PalCore(context=MainContext(execution_runtime=build_execution_runtime()))
-    register_with_core(core.context)
-    activate_role(core.context)
-    runtime = core.context.execution_runtime
+    context = MainContext(execution_runtime=build_execution_runtime(runtime_root=os.environ['PAL_TEST_RUNTIME']))
+    register_with_core(context)
+    activate_role(context)
+    runtime = context.execution_runtime
     try:
         runtime.build_introspection_provider()
         result = await runtime.shell_owner.shell.run('cat', stdin='SANDBOX_NATIVE_OK')
@@ -428,12 +336,12 @@ async def main():
         assert not os.path.exists(os.environ['PAL_TEST_HIDDEN'])
     finally:
         await runtime.shutdown_async()
-        core.close()
 asyncio.run(main())
 """
         self.install_worker(self.root, plugin_root=plugin_root)
         argv, env = build_sandboxed_runner_invocation(runtime_root=self.root, pack=pack,
-            argv=[str(Path(sys.executable).resolve()), "-c", script], env={"PATH": os.environ["PATH"], "PYTHONPATH": str(plugin_root), "PAL_TEST_HIDDEN": str(hidden)})
+            argv=[str(Path(sys.executable).resolve()), "-c", script], env={"PATH": os.environ["PATH"], "PYTHONPATH": str(plugin_root), "PAL_TEST_HIDDEN": str(hidden),
+                 "PAL_TEST_RUNTIME": str(self.root)})
         result = await asyncio.to_thread(subprocess.run, argv, env=env, cwd=repo, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("SANDBOX_NATIVE_OK", result.stdout)

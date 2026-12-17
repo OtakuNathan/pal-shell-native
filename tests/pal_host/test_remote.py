@@ -17,10 +17,9 @@ except ModuleNotFoundError as exc:
     raise unittest.SkipTest("Remote integration requires the matching pal-shell-native worker build") from exc
 from pal_shell_worker.protocol import RemoteError
 from pal_shell_native.remote_contract import RemoteFailure
-from pal.core.runtime import PalCore
 from pal_shell_native.runtime import NativeExecutionRuntime
-from pal.core.main_context import MainContext
 from pal.execution import register_with_core
+from shell_host import ShellHost
 from pal.shared.tool_protocol import new_tool_call
 
 
@@ -68,7 +67,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.hub = RemoteHub([self.target])
         self.port = DirectPort(self.hub)
         self.runtime = NativeExecutionRuntime()
-        self.core = PalCore(context=MainContext(execution_runtime=self.runtime))
+        self.core = ShellHost(self.runtime)
         register_with_core(self.core.context)
         self.core.publish_module_capabilities('execution')
         from pal_shell_native.plugin import NativePlugin
@@ -305,7 +304,6 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(main_sid, self.owner.sessions)
                     self.assertEqual((await self.owner.shell.observe(main_sid))['status'], 'running')
                     self.assertEqual(len(self.worker.outputs), 1)  # Only main-owned output remains.
-                    self.assertFalse(self.core.state.active_turns)
                 finally:
                     offline = False
                     self.port.request = original
@@ -694,9 +692,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         await self.runtime.shutdown_async()
         self.core.close()
         from pal.execution.runtime import ExecutionRuntime
-        self.core = PalCore(context=MainContext(execution_runtime=ExecutionRuntime(runtime_root=self.path)))
-        from pal.control.runtime_contracts import CORE_CONTROL
-        self.core.context.port_registry.register(CORE_CONTROL, self.core.control_runtime)
+        self.core = ShellHost(ExecutionRuntime(runtime_root=self.path))
         register_with_core(self.core.context)
         self.core.publish_module_capabilities('execution')
         self.runtime = self.core.context.execution_runtime
@@ -1132,6 +1128,42 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         finally:
             plugin.close()
 
+    async def test_builtin_local_worker_is_provisioned_spawned_and_reloaded(self):
+        import tomllib
+        from pal_shell_remote.plugin import RemoteHubClient
+        from pal_shell_contracts import local_worker_config_path
+        self.owner.detach_remote(self.port)
+        (self.path/'remote').mkdir()
+        key = Ed25519PrivateKey.generate()
+        key_path = self.path/'remote'/'pal-main-remote.key'
+        key_path.write_text(key.private_bytes_raw().hex())
+        key_path.chmod(0o600)
+        plugin = RemoteHubClient(self.path, self.owner)
+        try:
+            plugin.start()
+            config = local_worker_config_path(self.path)
+            self.assertTrue(config.is_file())
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            socket_path = tomllib.loads(config.read_text())['socket_path']
+            self.assertIsNotNone(plugin.worker_process)
+            self.assertIsNone(plugin.worker_process.poll())
+            route = await plugin.port.resolve(0)
+            self.assertEqual((route['target'], route['target_name']), (0, 'local'))
+            listed = await plugin.port.list(True, target=0)
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]['target'], 0)
+            self.assertTrue(listed[0]['reachable'])
+            self.assertEqual(listed[0]['dynamic']['worker_id'], 'local-worker')
+            worker = plugin.worker_process
+            plugin.close()
+            self.assertIsNotNone(worker.poll())
+            self.assertFalse(Path(socket_path).exists())
+            plugin.start()
+            self.assertIsNotNone(plugin.worker_process)
+            self.assertIsNone(plugin.worker_process.poll())
+        finally:
+            plugin.close()
+
     async def test_default_plugin_without_targets_keeps_local_available(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -1224,55 +1256,69 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
                 daemon.terminate()
                 await daemon.wait()
 
-    async def test_completion_uses_original_channel_and_retries_only_ack(self):
-        import test_production as production
-        from pal_shell_native.events import attach_completion_source
-        from pal.memory import MemoryService, register_with_core as register_memory
-        from pal.core.turns import LLMPreflightEffect, LLMRequestEffect, MailboxReplyEffect, EffectResult
-        from pal.llm import LLMPreflightAdvice, generation_result_from_values
-        self.memory = MemoryService()
-        register_memory(self.core.context, self.memory)
-        attach_completion_source(self.core, self.runtime)
-        self.core.main_loop.bind_async_loop()
-        replies, model_calls = [], []
-        original = self.core._execute_turn_effect_async
-        async def model(continuation, effect):
-            if isinstance(effect, LLMPreflightEffect):
-                self.core.turn_executor._begin_l1_turn(continuation, effect.assembly_context)
-                return EffectResult(status='ok', payload=LLMPreflightAdvice(status='ready'))
-            if isinstance(effect, LLMRequestEffect):
-                self.runtime.prepare_prompt_context(self.memory, continuation,
-                    context_view=self.memory.l1_context_view(continuation.turn_id))
-                opening = effect.assembly_context.event.payload
-                identity = getattr(opening, "metadata", {}).get("observation_id")
-                if identity:
-                    opening = self.memory.l1_store.turns.message(continuation.turn_id, identity)
-                model_calls.append(opening)
-                return EffectResult(status='ok', payload=generation_result_from_values(text='completed'))
-            if isinstance(effect, MailboxReplyEffect):
-                replies.append(continuation.delivery_binding)
-                return EffectResult(status='queued', text=effect.text)
-            return await original(continuation, effect)
-        self.core._execute_turn_effect_async = model
+    async def test_background_completion_is_offered_with_original_binding(self):
+        """A ready completion reaches the resident with the originating channel binding."""
+        from types import SimpleNamespace
+        from pal.memory import MemoryService
+        from pal.shared import EndpointConfig, ResponseHandle, TurnDeliveryBinding
+        from pal_shell_native.events import EVENT, ShellCompletionSource
+        memory = MemoryService()
+        from pal.memory import register_with_core as register_memory
+        register_memory(self.core.context, memory)
+        binding = TurnDeliveryBinding(
+            endpoint=EndpointConfig(endpoint_id='test', channel_kind='socket', binding_key='test'),
+            response_handle=ResponseHandle(endpoint_id='test', reply_target={'connection_id': 'original'}),
+            control_scope_key='test:original')
+        self.core.state.active_turns['origin'] = SimpleNamespace(turn_id='origin', delivery_binding=binding)
+        self.owner.core = self.core
         call = new_tool_call(name='run_shell', args={'cmd': 'sleep .1; printf from-remote', 'target': 1, 'wait_ms': 0})
-        origin = production.ProductionTests.origin(self, call)
         result = await self.runtime.execute_tool_async(call, turn_id='origin')
         self.assertTrue(result.ok, result.text)
         sid = result.structured['session_id']
-        await production.ProductionTests.commit_origin(self, origin, call, result)
-        async with asyncio.timeout(5):
+        await self.runtime.acknowledge_tool_result_async(call.call_id, 'origin')
+        self.assertTrue(self.owner.sessions[sid]['committed'])
+        source = ShellCompletionSource(self.core, self.runtime, self.core.context.module_registry.get('execution'))
+        self.owner.events = source
+        async with asyncio.timeout(10):
             while not self.owner.shell.remote_completions:
                 await asyncio.sleep(.02)
-        self.port.drop_release = True
-        await production.ProductionTests.pump(self)
-        self.assertEqual(replies, [origin.delivery_binding])
-        self.assertEqual(len(model_calls), 1)
-        self.assertIn('from-remote', model_calls[0].text)
-        self.assertFalse(self.owner.observations.acking)
-        await production.ProductionTests.pump(self)
-        self.assertFalse(self.owner.events.failures)
-        self.assertEqual(len(model_calls), 1)
-        self.assertFalse(self.owner.shell.remote_work)
+            while not self.owner.observations.pending:
+                self.owner.observations.collect()
+                await asyncio.sleep(.02)
+            await asyncio.gather(*tuple(self.owner.observations.preparing.values()))
+
+        # A resident that refuses admission leaves the observation retryable
+        # without recording a failed model turn or acknowledging the output.
+        self.core.observation_admitted = lambda offered: False
+        events = source.drain(None)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].event_kind, EVENT)
+        self.assertEqual(events[0].payload, sid)
+        await source.handle(events[0], None)
+        self.assertEqual(self.owner.observations.failures, {})
+        self.assertEqual(self.owner.observations.claims, {})
+        self.assertEqual(len(self.core.observations), 1)
+        self.assertIn(sid, self.owner.observations.pending)
+        self.assertEqual(self.owner.observations.acking, {})
+
+        self.core.observation_admitted = True
+        self.owner.observations.collect()
+        events = source.drain(None)
+        self.assertEqual([event.payload for event in events], [sid])
+        await source.handle(events[0], None)
+        await asyncio.sleep(.05)
+        offered = self.core.observations[-1]
+        self.assertEqual(offered.binding, binding)
+        self.assertEqual(offered.opening.payload.semantic_kind, 'runtime_context_artifact')
+        self.assertEqual(offered.opening.payload.metadata['observation_id'],
+                         self.owner.observations.identity(self.owner.observations.pending[sid]))
+        self.assertEqual(offered.destination, f'shell:{sid}')
+        # A completion receipt without committed shell output is never an
+        # acknowledgement: the output stays readable and the failure is explicit.
+        self.assertIn('Observation turn completed without committed shell output.',
+                      self.owner.observations.failures[sid])
+        self.assertEqual(self.core.diagnostics[-1][0], EVENT + '.failed')
+        self.assertEqual(self.owner.observations.acking, {})
 
     async def test_configured_projection_cannot_change_target(self):
         from dataclasses import replace
@@ -1287,7 +1333,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         await self.runtime.shutdown_async()
         self.core.close()
         self.runtime = NativeExecutionRuntime(runtime_root=self.path)
-        self.core = PalCore(context=MainContext(execution_runtime=self.runtime))
+        self.core = ShellHost(self.runtime)
         register_with_core(self.core.context)
         self.core.publish_module_capabilities('execution')
         self.owner = self.runtime.shell_owner

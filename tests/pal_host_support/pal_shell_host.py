@@ -4,8 +4,8 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, replace
 import json
+from types import SimpleNamespace
 
-from pal.core.runtime import PalCore
 from pal.core.main_context import MainContext
 from pal.core.module_registry import ModuleHandle, MODULE_TIER_CORE_FOUNDATION
 from pal.execution import register_with_core
@@ -167,6 +167,24 @@ class ShellProvider:
         return raw
 
 
+class PrototypeCore:
+    """Module context plus the ready notification the prototype host raises."""
+
+    def __init__(self, context):
+        self.context = context
+        self.state = SimpleNamespace(active_turns={}, active_turn_id=None)
+        self.ready = 0
+
+    def publish_module_capabilities(self, module_id):
+        return self.context.publish_module_capabilities(self.context.module_registry.require(module_id))
+
+    def notify_ready(self):
+        self.ready += 1
+
+    def close(self):
+        self.ready = 0
+
+
 class PrototypeHost:
     source_id = "prototype.shell.events"
 
@@ -174,9 +192,8 @@ class PrototypeHost:
         self.completion_budget = completion_budget
         self.shell = ShellRuntime(on_ready=self._notify)
         runtime = PrototypeExecutionRuntime(self.shell)
-        self.core = PalCore(context=MainContext(execution_runtime=runtime))
+        self.core = PrototypeCore(MainContext(execution_runtime=runtime))
         self.memory = MemoryService()
-        self.core.context.port_registry["memory:memory"] = self.memory
         register_with_core(self.core.context)
         self.core.publish_module_capabilities("execution")
         self.core.context.register_module(ModuleHandle(
@@ -191,7 +208,6 @@ class PrototypeHost:
         self.in_flight: set[int] = set()
         self.observed: set[int] = set()
         self.failures: dict[int, str] = {}
-        self.core.main_loop.bind_async_loop()
 
     def _notify(self):
         self.core.notify_ready()
@@ -207,7 +223,7 @@ class PrototypeHost:
             self.failures.pop(sid, None)
             self.in_flight.discard(sid)
         # Conservative safe boundary: do not preempt a user/role turn.
-        return self.core.turn_manager.latest_active_turn_id() is None and any(
+        return self.core.state.active_turn_id is None and any(
             event.session_id not in self.in_flight and event.session_id not in self.failures
             for event in self.pending
         )
@@ -276,9 +292,8 @@ class PrototypeHost:
         self._notify()
 
     async def pump(self):
-        self.core.main_loop.drain_ready_sources(self.core.context)
-        while event := self.core.main_loop.pop():
-            await self.core.main_loop.dispatcher.dispatch_async(event, self.core.context)
+        for event in self.drain(self.core.context):
+            await self.handle(event, self.core.context)
 
     async def close(self):
         await self.shell.close()

@@ -12,6 +12,13 @@ from importlib.util import find_spec
 if find_spec("pal.execution.native_tool_facet") is None or find_spec("_pal_shell_runtime") is None:
     raise unittest.SkipTest("Requires the resident tool facet and matching worker wheel")
 
+try:
+    from pal.execution.facet_logical import execution_image
+
+    execution_image("logical")
+except ImportError:
+    raise unittest.SkipTest("Pal resident execution images not built")
+
 from pal.execution import native_tool_facet as facet
 from pal_shell_native.resident_state import FileCheckpoint
 from pal_shell_worker.worker import Worker, WorkerConfig
@@ -194,7 +201,7 @@ class ConsentTests(unittest.IsolatedAsyncioTestCase):
 
         ticket = SimpleNamespace(origin_turn="turn", target=1, epoch="epoch")
         port = ResidentApprovals(SimpleNamespace(shell=SimpleNamespace(operations={"op": ticket})))
-        args = {"target": 1, "test": "fixture"}
+        args = {"action": "sudo", "target": 1, "cmd": "fixture"}
         digest = hashlib.sha256(json.dumps(["privileged", args], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         approval = dict(operation_id="op", target=1, worker_id="worker", runtime_epoch="epoch",
                         protocol="pal-shell-approval.v1", fingerprint=digest, expires_at=time.time()+60)
@@ -218,6 +225,7 @@ class ConsentTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(prompts)
             await refused("approval_rejected", approval)
             self.assertIn("fixture", prompts[0].text)
+            self.assertIn("Command:", prompts[0].text)
             await port.request("turn", 1, args, approval)
             await refused("approval_invalid", approval)
         finally:

@@ -11,9 +11,8 @@ from unittest.mock import patch
 from jsonschema import Draft202012Validator
 
 from pal.bunshin.scoped_execution import BunshinScopedExecutionRuntime
-from pal.core.runtime import PalCore
-from pal.core.main_context import MainContext
 from pal.execution import register_with_core
+from shell_host import ShellHost
 from pal.shared.tool_protocol import new_tool_call
 from pal_shell_native.capabilities import SESSION_ACTIONS, SESSION_CAPABILITIES
 from pal_shell_native.runtime import NativeExecutionRuntime
@@ -22,7 +21,7 @@ from pal_shell_native.runtime import NativeExecutionRuntime
 class SessionActionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.runtime = NativeExecutionRuntime()
-        self.core = PalCore(context=MainContext(execution_runtime=self.runtime))
+        self.core = ShellHost(self.runtime)
         register_with_core(self.core.context)
         self.core.publish_module_capabilities('execution')
 
@@ -148,7 +147,7 @@ class SessionActionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(with_shell.registry_generation.record_for_alias(alias))
         result = await self.tool('run_shell', {'cmd': 'sleep 60', 'wait_ms': 0})
         other = NativeExecutionRuntime()
-        core = PalCore(context=MainContext(execution_runtime=other))
+        core = ShellHost(other)
         register_with_core(core.context)
         core.publish_module_capabilities('execution')
         try:
