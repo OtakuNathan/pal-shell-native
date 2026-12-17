@@ -1,8 +1,32 @@
 ## 0.9.3 — Resident plugin for Pal Tool Facet v2
 
-- The host plugin now awaits invocation, delivery and shutdown on the facet loop.
-- Requires a Pal host with Tool Facet API 2. The packaged local engine
-  and worker remain at 0.9.2 with unchanged protocols and user-facing tools.
+- The host plugin awaits invocation, delivery and shutdown on the facet loop.
+  The packaged provider registers `run_shell`, the session actions and the
+  remote file tools through the Pal resident tool facet.
+- Local privilege uses the built-in target 0 worker. The plugin provisions
+  the unprivileged `config/local-worker.toml` identity and runs that worker;
+  no `remote.toml` entry or `local_privilege_target` setting is required.
+  Installing the root-owned helper stays an explicit one-time administrator
+  step using target 0. Ordinary target 0 execution remains the direct native
+  engine and the target 0 worker keeps its own session and receipt identity.
+- Interaction approvals and resident execution consent share one text: the
+  exact command or script in a shell code block, optional working directory
+  and standard input, and single-use wording. Telegram renders that text
+  through its shared segment delivery and falls back to an attached document
+  when it cannot be one message.
+- The bundled file engine is re-exported from the current Pal revision, and
+  the package acceptance check validates the current host contract: module
+  capability publication, the resident control port, the resident tool facet
+  and single-use consent interface, diagnostics, file delivery and Bunshin
+  shell evidence.
+- Acceptance tests target the current Pal contracts: an isolated
+  `MainContext` host context, the declared resident control contract and a
+  fake resident for background observation admission. Tests that drove the
+  retired Python turn loop were removed together with that host. Facet tests
+  run when the Pal resident execution images are available.
+- Requires a Pal host with Tool Facet API 2 and the current module, control
+  and file-delivery contracts. The packaged local engine and worker remain
+  at 0.9.2 with unchanged protocols and user-facing tools.
 
 ## 0.9.2 — Stable model-facing shell contract
 
