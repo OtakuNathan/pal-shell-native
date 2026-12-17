@@ -87,6 +87,7 @@ class BuiltinLocalPrivilegeTests(unittest.IsolatedAsyncioTestCase):
 
         status = {'ok': True, 'allowed_actions': ['shell_command'], 'stdin_version': 1}
         with patch.object(privilege, 'management_status', AsyncMock(return_value=status)), \
+             patch.object(privilege, 'trusted_executable', side_effect=lambda path: path == '/usr/bin/true'), \
              patch.object(privilege, 'execute_management', side_effect=fake_execute):
             async def approve(turn, target, args, grant):
                 self.assertEqual((turn, target), ('turn', 0))
