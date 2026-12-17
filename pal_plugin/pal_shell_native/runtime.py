@@ -166,9 +166,9 @@ class NativeShellOwner:
                                 borrowed=borrowed)
         self.pending[tool_call.call_id] = pending
         try:
-            if result.get("target") and raw is None:
+            if result.get("operation_id") and raw is None:
                 retained = sum(item.result.get("stdout_total", 0) + item.result.get("stderr_total", 0)
-                               for item in self.pending.values() if item.result.get("target") and item.raw is not None)
+                               for item in self.pending.values() if item.result.get("operation_id") and item.raw is not None)
                 incoming = result.get("stdout_total", 0) + result.get("stderr_total", 0)
                 if retained + incoming > REMOTE_PENDING_BYTES:
                     raise RemoteFailure("output_capacity", "Local output retention capacity is exhausted", effect="applied")
@@ -253,7 +253,7 @@ class NativeShellOwner:
             if pending.turn_id == turn_id and pending.borrowed:
                 self.pending.pop(call_id, None)
                 continue
-            if pending.result.get("target"):
+            if pending.result.get("operation_id"):
                 continue
             if pending.turn_id == turn_id and pending.result["session_id"] not in self.sessions:
                 with suppress(ShellRejected):

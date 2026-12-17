@@ -42,10 +42,11 @@ def protected(path):
             raise ValueError('Unprotected destination: ' + str(item))
 
 
-def check_pending(state):
+def check_pending(state, ignore_operation=''):
     for path in state.glob('*.json'):
         protected(path)
-        if json.loads(path.read_text()).get('state') == 'pending':
+        record = json.loads(path.read_text())
+        if record.get('state') == 'pending' and record.get('operation_id') != ignore_operation:
             raise ValueError('Reconcile pending management operation before installation: ' + path.name)
 
 
@@ -123,7 +124,7 @@ def install(setup):
     lock = os.open(state / '.install.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
     with os.fdopen(lock, 'w') as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        check_pending(state)
+        check_pending(state, os.environ.get('PAL_SHELL_INSTALL_IGNORE_OPERATION', ''))
         with tempfile.TemporaryDirectory(prefix='.pal-install-', dir=destination.parent) as temporary:
             staged = Path(temporary)
             bundle = stage_bundle(setup, staged, manifest, paths)

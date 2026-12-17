@@ -19,6 +19,26 @@ def _code_block(text, language=''):
     return f'{fence}{language}\n{text}\n{fence}'
 
 
+def approval_title(target, args):
+    return f"{'Local' if target == 0 else 'Remote'} {args['action']} on target {target}"
+
+
+def approval_impact(args, approval):
+    return f"Execute exactly this {args['action']} request once on {approval['worker_id']}."
+
+
+def approval_card_text(target, args, approval):
+    """Human-readable operation card shared by the interaction and native consent paths."""
+    management = args.get('management')
+    approved_command = (str(management['action']) + ' ' + ' '.join(management.get('packages', []))) if management and management['action'] != 'shell_command' else args.get('cmd', 'shutdown')
+    directory = management.get('cwd') if management and management['action'] == 'shell_command' else args.get('cwd')
+    stdin = args.get('stdin')
+    input_text = '' if stdin is None else f"\n\nStandard input ({len(stdin.encode('utf-8'))} UTF-8 bytes, then EOF):\n{_code_block(stdin)}"
+    return (f"{approval_title(target, args)}\n{approval_impact(args, approval)}\nRuntime: {approval['runtime_epoch']}\n"
+            f"Directory: {directory or '(worker default)'}\n\nCommand:\n{_code_block(approved_command, 'sh')}{input_text}\n\n"
+            "Approval applies to this request only. Execution results are reported separately.")
+
+
 @dataclass
 class PendingApproval:
     route: ControlRoute
@@ -44,8 +64,8 @@ class ShellApprovals:
             raise RemoteFailure('approval_unavailable', 'Channel does not provide a verified human identity')
         route = ControlRoute(binding.endpoint.endpoint_id, binding.endpoint.channel_kind, reply,
                              binding.control_scope_key, binding.correlation_id)
-        request = ExecutionApprovalRequest(title=f"{'Local' if target == 0 else 'Remote'} {args['action']} on target {target}", risk='high',
-            impact=f"Execute exactly this {args['action']} request once on {approval['worker_id']}.",
+        request = ExecutionApprovalRequest(title=approval_title(target, args), risk='high',
+            impact=approval_impact(args, approval),
             approval_kind='local_privilege' if target == 0 else 'remote_privilege', metadata={'target': target, 'operation_id': approval['operation_id']})
         identifier = uuid4().hex
         future = asyncio.get_running_loop().create_future()
@@ -53,14 +73,7 @@ class ShellApprovals:
         def button(label, decision):
             return InteractionButtonSpec(label, 'control.action.dispatch', {'action_kind': 'shell_privilege_decision',
                 'target_scope': 'execution', 'target_id': identifier, 'args': {'decision': decision}})
-        management = args.get('management')
-        approved_command = (str(management['action']) + ' ' + ' '.join(management.get('packages', []))) if management and management['action'] != 'shell_command' else args.get('cmd', 'shutdown')
-        directory = management.get('cwd') if management and management['action'] == 'shell_command' else args.get('cwd')
-        stdin = args.get('stdin')
-        input_text = '' if stdin is None else f"\n\nStandard input ({len(stdin.encode('utf-8'))} UTF-8 bytes, then EOF):\n{_code_block(stdin)}"
-        text = (f"{request.title}\n{request.impact}\nRuntime: {approval['runtime_epoch']}\n"
-                f"Directory: {directory or '(worker default)'}\n\nCommand:\n{_code_block(approved_command, 'sh')}{input_text}\n\n"
-                "Approval applies to this request only. Execution results are reported separately.")
+        text = approval_card_text(target, args, approval)
         interaction = InteractionMessageSpec(identifier, 'approval_request', route, text,
             ((button('Approve once', 'accept'), button('Reject', 'reject')),),
             datetime.fromtimestamp(approval['expires_at'], timezone.utc).isoformat())

@@ -308,7 +308,7 @@ class ShellRouter(ShellRuntime):
                 'Update this worker and, for sudo, its protected helper to support stdin')
 
     async def local_privileged(self, cmd, *, delivery_context=None, **kwargs):
-        """Reuse the worker's existing privilege admission, never execute direct sudo."""
+        """Use the built-in target 0 worker and its existing privilege admission, never direct sudo."""
         if kwargs.get('tty'):
             raise ShellRejected('privilege_pty_unsupported: an approved command cannot open a privileged PTY')
         self._check_stdin(kwargs.get('stdin'))
@@ -316,18 +316,25 @@ class ShellRouter(ShellRuntime):
             raise ShellRejected('shell runtime is closed')
         port = self._port()
         try:
-            route = await port.call('resolve_local_privilege', {})
+            try:
+                route = await port.resolve(0)
+            except RemoteFailure as exc:
+                if exc.code == 'invalid_target':
+                    raise RemoteFailure('privilege_unconfigured',
+                        'Local privilege requires the configured built-in target 0 worker') from exc
+                raise
         except asyncio.CancelledError:
             self._release_unsubmitted_input(delivery_context)
             raise
         if port is not self.owner.remote_port:
             raise RemoteFailure('backend_unavailable', 'Local privilege worker generation changed')
+        if route.get('target') != 0:
+            raise RemoteFailure('privilege_unconfigured', 'Local privilege must resolve to target 0')
         cwd = os.path.abspath(os.path.expanduser(kwargs.get('cwd') or os.getcwd()))
         result = await self.privileged(route['target'], 'sudo', cmd=cmd,
             delivery_context=delivery_context, target_route=route, local_privilege=True,
             **{**kwargs, 'cwd': cwd})
-        # The actual worker target owns all session/output/recovery receipts.
-        # Never relabel its remote ticket as a direct local engine session.
+        # The built-in target 0 worker owns all session/output/recovery receipts.
         return {**result, 'target_name': route['target_name']}
 
     def _release_unsubmitted_input(self, context):
@@ -552,7 +559,7 @@ class ShellRouter(ShellRuntime):
             raise
 
     async def materialize(self, event, *, load_output=True):
-        if not event.get('target'):
+        if not event.get('operation_id'):
             return await super().materialize(event, load_output=load_output)
         ticket = self.operations[event['operation_id']]
         async with self.materialize_locks.setdefault(event['output_id'], asyncio.Lock()):
@@ -594,7 +601,7 @@ class ShellRouter(ShellRuntime):
             return result
 
     async def release_output(self, result):
-        if not result.get('target'):
+        if not result.get('operation_id'):
             return await super().release_output(result)
         ticket = self.operations.get(result['operation_id'])
         if ticket is None:
@@ -603,7 +610,7 @@ class ShellRouter(ShellRuntime):
         self.forget_output(result)
 
     def forget_output(self, result):
-        if not result.get('target'):
+        if not result.get('operation_id'):
             return super().forget_output(result)
         ticket = self.operations.get(result['operation_id'])
         if ticket is None:

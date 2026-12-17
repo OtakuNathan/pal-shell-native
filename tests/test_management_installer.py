@@ -29,10 +29,12 @@ class InstallerTests(unittest.TestCase):
 
     def test_pending_journal_blocks_without_removing_records(self):
         record = self.root/'execution.json'
-        record.write_text(json.dumps({'state':'pending'}))
+        record.write_text(json.dumps({'state':'pending', 'operation_id':'installer-owner'}))
         with patch.dict(self.code, protected=lambda p: None):
             with self.assertRaisesRegex(ValueError, 'Reconcile'):
                 self.code['check_pending'](self.root)
+            self.assertTrue(record.exists())
+            self.code['check_pending'](self.root, 'installer-owner')
             self.assertTrue(record.exists())
             record.write_text(json.dumps({'state':'complete'}))
             self.code['check_pending'](self.root)

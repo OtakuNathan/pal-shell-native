@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import tomllib
 from typing import Protocol
 
 
@@ -30,8 +31,10 @@ class Target:
     worker_port: int = 0
 
     def __post_init__(self):
-        if type(self.target) is not int or self.target <= 0:
+        if type(self.target) is not int or self.target < 0:
             raise ValueError('Remote targets must be positive integers; zero is always local')
+        if self.target == 0 and (self.name != 'local' or self.shortcut or self.ssh_host or self.worker_port):
+            raise ValueError('Built-in local target 0 requires name local, no shortcut and a direct local Unix socket')
         if self.shortcut and not re.fullmatch(r'[A-Za-z0-9_-]{1,54}', self.shortcut):
             raise ValueError('Shortcut must be 1–54 letters, digits, underscores or hyphens')
         if type(self.ssh_port) is not int or not 1 <= self.ssh_port <= 65535:
@@ -56,6 +59,43 @@ class RemoteFailure(RuntimeError):
     def __init__(self, code, message, *, effect='not_started', operation_id=''):
         super().__init__(message)
         self.code, self.effect, self.operation_id = code, effect, operation_id
+
+
+def parse_remote_targets(items):
+    """Validate configured remote entries; target 0 is reserved for the built-in local target."""
+    if not isinstance(items, list):
+        raise ValueError('remote.toml targets must be an array of tables')
+    targets = []
+    for item in items:
+        if not isinstance(item, dict) or type(item.get('target')) is not int or item['target'] <= 0:
+            raise ValueError('Remote targets must be positive integers; zero is always local')
+        targets.append(Target(**item))
+    return targets
+
+
+LOCAL_WORKER_CONFIG = 'local-worker.toml'
+
+
+def local_worker_config_path(runtime_root):
+    return Path(runtime_root) / 'config' / LOCAL_WORKER_CONFIG
+
+
+def load_local_target(runtime_root):
+    """Build the built-in target 0 entry from the local worker's own configuration."""
+    path = local_worker_config_path(runtime_root)
+    if not path.is_file():
+        return None
+    data = tomllib.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError('Local worker configuration must be a table')
+    worker_id, client_id, socket_path = data.get('worker_id'), data.get('client_id'), data.get('socket_path')
+    public_key = data.get('client_public_key')
+    if (not all(isinstance(value, str) and value for value in (worker_id, client_id, socket_path))
+            or not isinstance(public_key, str) or not re.fullmatch(r'[0-9A-Fa-f]{64}', public_key)):
+        raise ValueError('Local worker configuration requires worker_id, client_id, client_public_key and socket_path')
+    socket_path = str(Path(socket_path).expanduser())
+    client_key = str(Path(runtime_root) / 'remote' / f'{client_id}-remote.key')
+    return Target(0, 'local', worker_id, client_id, client_key, socket_path)
 
 
 def resolve_target(targets, value):

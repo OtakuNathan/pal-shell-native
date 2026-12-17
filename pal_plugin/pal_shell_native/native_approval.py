@@ -9,6 +9,8 @@ import json
 from pal.execution.native_approval import Decision, Prompt, Request
 from pal_shell_contracts import RemoteFailure
 
+from .approval import approval_card_text
+
 
 current_request: ContextVar[tuple[str, Request] | None] = ContextVar("shell_execution_consent", default=None)
 
@@ -31,10 +33,7 @@ class ResidentApprovals:
                 or hashlib.sha256(canonical).hexdigest() != approval["fingerprint"]):
             raise RemoteFailure("approval_invalid", "Prepared operation differs from the worker request")
         # Only the user sees the exact normalized operation. Signing material stays in the hub.
-        details = json.dumps({"target": target, "worker": approval["worker_id"],
-                              "runtime": ticket.epoch, "request": args},
-                             ensure_ascii=True, allow_nan=False, indent=2)
-        prompt = Prompt("Approve this operation once?\n" + details, approval["expires_at"])
+        prompt = Prompt(approval_card_text(target, args, approval), approval["expires_at"])
         answer = await binding[1](prompt)
         if answer is not Decision.APPROVED:
             code = "approval_rejected" if answer is Decision.DENIED else "approval_" + answer.value

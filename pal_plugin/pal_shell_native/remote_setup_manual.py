@@ -37,7 +37,7 @@ Inspect actual support and use the Windows prototype instructions in docs/remote
 
 On Pal's side verify the execution:extensions port and remote plugin discovery.
 Use `install_package` (or pal package install for offline preparation) with
-plugin-remote-0.9.2.palpkg. It contains the local engine and Hub RPC client.
+plugin-remote-0.9.3.palpkg. It contains the local engine and Hub RPC client.
 Check activation status and use an idle plugin reload if installation only
 prepared files. If the runtime still contains the retired managed
 plugins/_builtin/remote manifest, the first migration requires an offline CLI
@@ -136,6 +136,9 @@ path), ssh_host, ssh_port, ssh_identity and known_hosts (both local paths). Use
 explicit paths. Do not copy actual credential values into configuration examples,
 tool parameters, results, logs or checkpoints. One worker endpoint has one
 authenticated client identity; use separate endpoints for separate ownership.
+The built-in local target 0 is configured separately in
+<runtime-root>/config/local-worker.toml; the plugin provisions and runs that
+unprivileged worker. Never add target 0 to remote.toml.
 
 Leave start_actions absent unless the machine has an explicitly configured startup
 method. Reuse existing tested wake commands rather than implementing WOL again.
@@ -162,7 +165,8 @@ Ubuntu desktop; cloud, Windows and Mac power remain disabled.
 
 The machine owner runs
 `pal-shell-worker --config /absolute/worker.toml --setup-sudo`
-in their own remote terminal as the ordinary worker account. Linux selects target,
+in their own remote terminal as the ordinary worker account. Enter target 0 for
+the built-in local worker or the configured positive remote target ID. Linux selects target,
 optional shutdown and general root commands (both default disabled), protected bundle and output paths. It generates
 sudoers, a fixed no-argument root helper, policy and worker fragments. Never allow
 NOPASSWD for a shell, apt itself or the old arbitrary-command helper. An administrator

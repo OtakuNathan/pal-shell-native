@@ -21,8 +21,8 @@ def main(config):
     try:
         print('Linux signed management: no sudo password or keyring is used. Each action requires Pal approval.')
         print('To change an existing installation, rerun this wizard and install the new policy, then merge worker-sudo.toml.')
-        target = int(input('Pal target number [1]: ').strip() or '1')
-        if target<=0: raise ValueError('Target must be positive')
+        target = int(input('Pal target number [1; use 0 for the built-in local target]: ').strip() or '1')
+        if target < 0: raise ValueError('Target must be non-negative')
         shutdown = input('Allow approved shutdown on this machine? Type YES to enable [disabled]: ').strip()=='YES'
         shell_commands = input('Allow any exact root shell command after Pal approval? Type YES to enable [disabled]: ').strip()=='YES'
         default_bundle = str(Path(sys.executable).parent) if getattr(sys, 'frozen', False) else ''

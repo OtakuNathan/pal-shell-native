@@ -92,6 +92,23 @@ class SetupTests(unittest.TestCase):
             (path.parent/'bundle/pal-shell-worker').write_text('tampered')
             self.assertNotEqual(helpers['inventory'](path.parent/'bundle'), manifest['bundle'])
 
+    def test_builtin_local_target_zero_is_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)/'bundle'
+            (bundle/'_internal').mkdir(parents=True)
+            (bundle/'pal-shell-worker').write_text('fixture')
+            config = SimpleNamespace(worker_id='local-worker', client_id='pal-main', client_public_key='a'*64,
+                                     socket_path=Path('/home/test/worker.sock'), protected_machine_ids=())
+            with patch('os.getuid', return_value=1000), patch('os.geteuid', return_value=1000), \
+                 patch('pwd.getpwuid', return_value=SimpleNamespace(pw_name='test')), \
+                 patch('sys.stdin.isatty', return_value=True), patch('sys.stdout', io.StringIO()), \
+                 patch('builtins.input', side_effect=['0', '', '', str(bundle), '', directory]):
+                self.assertEqual(management_setup.main(config), 0)
+            path = next(Path(directory).glob('setup-*/install-root.py'))
+            policy = tomllib.loads((path.parent/'management.toml').read_text())
+            self.assertEqual(policy['target'], 0)
+            self.assertEqual(policy['worker_id'], 'local-worker')
+
     def test_noninteractive_setup_is_refused(self):
         with patch('os.getuid', return_value=1000), patch('os.geteuid', return_value=1000), \
              patch('sys.stdin.isatty', return_value=False), patch('sys.stderr', io.StringIO()):

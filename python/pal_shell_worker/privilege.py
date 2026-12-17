@@ -132,7 +132,7 @@ async def handle_privileged(worker, method, args):
         elif action != 'sudo':
             raise RemoteError('invalid_request', 'Shutdown does not accept stdin')
         from .protocol import integer
-        integer(params.get('target'), 'target', 1)
+        integer(params.get('target'), 'target', 0)
         if action == 'sudo':
             text(params.get('cmd'), 'cmd', limit=32768)
             text(params.get('cwd', ''), 'cwd', empty=True)

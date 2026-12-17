@@ -38,7 +38,8 @@ def stage_wheel(wheel, destination, version):
     with ZipFile(wheel) as archive:
         names = archive.namelist()
         rpc = [name for name in names if "/" not in name and name.startswith("_pal_shell_rpc.") and name.endswith(".so")]
-        if len(rpc) != 1 or not any(name.startswith("pal_shell_worker/") for name in names):
+        runtime = [name for name in names if "/" not in name and name.startswith("_pal_shell_runtime.") and name.endswith(".so")]
+        if len(rpc) != 1 or len(runtime) != 1 or not any(name.startswith("pal_shell_worker/") for name in names):
             raise ValueError(f"wheel lacks its Hub dependencies: {wheel.name}")
         executable = platform_root / "pal-shell-local-worker"
         engine_bytes = archive.read("libexec/pal-shell-local-worker")
@@ -53,7 +54,7 @@ def stage_wheel(wheel, destination, version):
                 continue
             if relative.parts[0] == "pal_shell_native_licenses":
                 path = destination / "backend" / name
-            elif (name in rpc or relative.parts[0] == "pal_shell_worker"
+            elif (name in rpc or name in runtime or relative.parts[0] == "pal_shell_worker"
                   or relative.parts[0].endswith((".libs", ".dylibs"))):
                 path = hub / name
             else:

@@ -15,9 +15,7 @@ class HubPort:
         if self.client is None:
             if method == 'list':
                 return {'targets': []}
-            if method == 'resolve_local_privilege':
-                raise RemoteFailure('privilege_unconfigured', 'Local privilege requires a configured same-machine worker')
-            raise RemoteFailure('invalid_target', 'No remote targets configured; add config/remote.toml and reload remote')
+            raise RemoteFailure('invalid_target', 'No remote targets or built-in local worker configured; add config/remote.toml or config/local-worker.toml and reload remote')
         try:
             response = await self.client.request(method, params)
         except Exception as exc:

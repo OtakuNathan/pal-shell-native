@@ -5,7 +5,7 @@ from pathlib import Path
 
 from pal.core.module_registry import ModuleHandle, MODULE_TIER_DETACHABLE
 from .runtime import NativeExecutionRuntime
-from .local_engine import LocalEngine, VERSION
+from .local_engine import LocalEngine
 
 
 class NativeExtension:
@@ -71,7 +71,7 @@ class NativeExtension:
 
 class NativePlugin:
     plugin_id = 'remote'  # Retain the installed package identity across the 0.4 upgrade.
-    version = VERSION
+    version = '0.9.3'
 
     def __init__(self, runtime_root):
         self.runtime_root = runtime_root

@@ -163,6 +163,20 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.query(oid))['result']['returncode'], 0)
 
     @unittest.skipUnless(__import__('sys').platform.startswith('linux'), 'Linux management')
+    async def test_privileged_preparation_accepts_builtin_target_zero(self):
+        from dataclasses import replace
+        from unittest.mock import patch, AsyncMock
+        self.worker.config = replace(self.worker.config, management_helper='/usr/bin/true',
+                                     management_actions=('apt_update',))
+        status = {'ok': True, 'allowed_actions': ['apt_update'], 'stdin_version': 1}
+        args = {'operation_id': uuid4().hex, 'action': 'sudo', 'target': 0,
+                'cmd': 'apt update', 'wait_ms': 0}
+        with patch('pal_shell_worker.privilege.management_status', AsyncMock(return_value=status)):
+            prepared = await self.client.request('prepare_privileged', args)
+        self.assertEqual(prepared['approval']['target'], 0)
+        self.worker.operations.pop(args['operation_id'], None)
+
+    @unittest.skipUnless(__import__('sys').platform.startswith('linux'), 'Linux management')
     async def test_privileged_stdin_capability_signature_and_launcher(self):
         import base64
         import json

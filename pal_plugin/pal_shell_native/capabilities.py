@@ -473,7 +473,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
                 for target in {t.target for t in owner.shell.operations.values()}:
                     await owner.shell.sync_target(target)
             targets.extend({'target': item['target'], 'execution': item.get('execution', {})}
-                           for item in await owner.remote_port.list(False))
+                           for item in await owner.remote_port.list(False) if item['target'] != 0)
         return _result({**payload, 'targets': targets})
 
 
@@ -503,19 +503,42 @@ class RemoteTargetProvider(NativePluginProvider):
         owner = call.meta["execution_runtime"].shell_owner
         import os
         import platform
-        items = [{"target": 0, "name": "local", "requires_start": False, "registered": True,
-                  "os": platform.system(), "arch": platform.machine(), "logical_cpus": os.cpu_count(),
-                  "shell": {"executable": "/bin/bash", "invocation": ["-lc"]}}]
+        from pal_shell_contracts import RemoteFailure
+        local = {"target": 0, "name": "local", "requires_start": False, "registered": True,
+                 "os": platform.system(), "arch": platform.machine(), "logical_cpus": os.cpu_count(),
+                 "shell": {"executable": "/bin/bash", "invocation": ["-lc"]}}
         target = call.args.get("target")
-        if target not in (None, 0):
-            items = []
-        if owner.remote_port is not None and target != 0:
+        refresh = call.args.get("refresh", False)
+        wait_ready_ms = call.args.get("wait_ready_ms", 0)
+        items = [local] if target in (None, 0) else []
+
+        async def listed_for(selected):
+            if owner.remote_port is None:
+                return []
             if owner._shell is not None:
-                items.extend(await owner.shell.list_targets(call.args.get("refresh", False), target=target,
-                                                           wait_ready_ms=call.args.get("wait_ready_ms", 0)))
-            else:
-                items.extend(await owner.remote_port.list(call.args.get("refresh", False), target=target,
-                                                         wait_ready_ms=call.args.get("wait_ready_ms", 0)))
+                return await owner.shell.list_targets(refresh, target=selected, wait_ready_ms=wait_ready_ms)
+            return await owner.remote_port.list(refresh, target=selected, wait_ready_ms=wait_ready_ms)
+
+        def merge_local(rows):
+            slot = next((row for row in rows if row.get('target') == 0), None)
+            if slot is not None:
+                local.update({key: value for key, value in slot.items()
+                              if key not in {'target', 'name', 'requires_start', 'registered'}})
+
+        if target is None:
+            listed = await listed_for(None)
+            merge_local(listed)
+            items.extend(row for row in listed if row.get('target') != 0)
+        elif target == 0:
+            try:
+                listed = await listed_for(0)
+            except RemoteFailure as exc:
+                if exc.code != 'invalid_target':
+                    raise
+                listed = []
+            merge_local(listed)
+        else:
+            items.extend(await listed_for(target))
         if target is not None and not items:
             raise ToolRejectedError("Target is not configured", error_code="invalid_target")
         view = call.args.get("view", "summary")
@@ -602,11 +625,11 @@ def build_provider(runtime):
     import tomllib
     from pathlib import Path
     from dataclasses import replace
-    from pal_shell_contracts import Target
+    from pal_shell_contracts import Target, parse_remote_targets
     if runtime.runtime_root is None:
         return NativeExecutionProvider(runtime=runtime)
     path = Path(runtime.runtime_root) / 'config' / 'remote.toml'
-    targets = [Target(**item) for item in tomllib.loads(path.read_text()).get('targets', [])] if path.exists() else []
+    targets = parse_remote_targets(tomllib.loads(path.read_text()).get('targets', [])) if path.exists() else []
     aliases = set()
     ids = set()
     methods = {}

@@ -15,12 +15,15 @@ def build_test_package(source, root, *, hub_dependencies=True):
     shutil.copyfile(_engine_source(None), executable)
     if hub_dependencies:
         import _pal_shell_rpc
+        import _pal_shell_runtime
         import pal_shell_worker
 
         hub = packaged_hub(staged)
         hub.mkdir()
         rpc = Path(_pal_shell_rpc.__file__)
         shutil.copyfile(rpc, hub / rpc.name)
+        runtime = Path(_pal_shell_runtime.__file__)
+        shutil.copyfile(runtime, hub / runtime.name)
         shutil.copytree(Path(pal_shell_worker.__file__).parent, hub / 'pal_shell_worker',
                         ignore=shutil.ignore_patterns('__pycache__'))
     manifest = staged / 'package.toml'
