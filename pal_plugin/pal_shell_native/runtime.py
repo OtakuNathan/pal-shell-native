@@ -454,14 +454,9 @@ class NativeExecutionRuntime(ExecutionRuntime):
                 "use_when": guidance.use_when + " wait_ms controls response waiting, not process lifetime; timeout_ms is an optional hard deadline."
                     " A nonzero session_id identifies retained execution. The next model request immediately reads prepared observations."
                     " A text-only response while work remains yields until an eligible event. Use tty=true for interactive input.",
-                "failure_next_steps": guidance.failure_next_steps + " Do not replay a live session or poll repeatedly."
-                    " Use write_shell_session for PTY input, terminate_shell_session to cancel, or read_shell_session for needed fresh output."
-                    " Success requires status=exited and returncode=0. Complete required execution before submission.",
             })
         if canonical == "op_exec_session":
             guidance = SESSION_GUIDANCE
-        if canonical == "op_exec_status":
-            guidance = guidance.model_copy(update={"failure_next_steps": "Report unavailable role execution through the role result; do not inspect or repair the resident runtime."})
         return replace(descriptor, guidance=guidance, metadata=metadata)
 
     def create_role_session_driver(self):

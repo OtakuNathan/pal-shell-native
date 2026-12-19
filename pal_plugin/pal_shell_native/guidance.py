@@ -58,14 +58,7 @@ RUN_GUIDANCE = ToolGuidance(
         " tests/builds through head, tail or grep to shorten output; result budgeting handles it. Do not rerun a command"
         " that returned a live session or repeatedly poll it just to wait for completion."
     ),
-    failure_next_steps=(
-        "Inspect status, returncode, stdout and stderr before deciding whether repetition is safe."
-        " Follow live-session affordances. If output is unavailable, inspect the reported execution state;"
-        " never repeat a command to retrieve output. A missing session does not prove it never ran."
-    ),
-    next_tool_hints=(
-        NextToolHint(name="read_shell_session", use_when="A fresh snapshot of a returned session or retained output recovery is needed."),
-    ),
+    # Only a live session or retained output warrants a read route (session_affordances).
 )
 
 SESSION_GUIDANCE = ToolGuidance(
@@ -95,11 +88,6 @@ SESSION_GUIDANCE = ToolGuidance(
         "Do not invent IDs or use zero. Do not write or resize a non-PTY session, or release a running one."
         " Large output is preserved in an immutable local snapshot; search its file or use read_file."
     ),
-    failure_next_steps=(
-        "For invalid_session, consult the previous result/output snapshot; reset or consumption"
-        " may have retired it. Do not rerun the command automatically. For live-session precondition errors,"
-        " read current status. After uncertain input delivery, inspect output before resending input."
-    ),
 )
 
 REMOTE_RUN_GUIDANCE = RUN_GUIDANCE.model_copy(update={
@@ -121,7 +109,6 @@ REMOTE_RUN_GUIDANCE = RUN_GUIDANCE.model_copy(update={
         " read_file, edit_file and write_file accept the same target IDs and exact aliases. Use the target shell "
         "only when the worker lacks the corresponding file capability."
     ),
-    "failure_next_steps": RUN_GUIDANCE.failure_next_steps,
     "next_tool_hints": RUN_GUIDANCE.next_tool_hints + (
         NextToolHint(name="write_shell_session", use_when="Send input to a live PTY; inspect output before resending uncertain input."),
         NextToolHint(name="terminate_shell_session", use_when="Cancellation is required; confirm terminal status afterwards."),
@@ -130,6 +117,4 @@ REMOTE_RUN_GUIDANCE = RUN_GUIDANCE.model_copy(update={
     ),
 })
 
-RESIDENT_SESSION_GUIDANCE = SESSION_GUIDANCE.model_copy(update={
-    "failure_next_steps": SESSION_GUIDANCE.failure_next_steps + " Use inspect_shell_status when the session ID or retained state is unknown.",
-})
+RESIDENT_SESSION_GUIDANCE = SESSION_GUIDANCE

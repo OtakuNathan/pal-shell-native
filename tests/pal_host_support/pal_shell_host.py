@@ -58,7 +58,7 @@ class PrototypeExecutionRuntime(ExecutionRuntime):
                 "invalid_session": "invalid_session",
                 "stdin_closed": "stdin_closed",
             }.get(native_code, "shell_session_rejected" if record.alias == "manage_shell_session" else "shell_rejected")
-            raise ToolRejectedError(str(exc) + " " + record.guidance.failure_next_steps, error_code=code) from exc
+            raise ToolRejectedError(str(exc), error_code=code, recovery_hint="Correct the reported arguments before retrying.") from exc
 
     def _normalize_invocation_result(self, record, call, raw, **kwargs):
         result = super()._normalize_invocation_result(record, call, raw, **kwargs)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -23,6 +24,53 @@ from .local_engine import LocalEngine
 from .native_approval import ResidentApprovals, current_request
 from .runtime import NativeExecutionRuntime
 from .resident_state import FileCheckpoint
+from .observations import output_since
+from .recovery import exception_reason
+from .output_contract import ShellCompleteResult, output_result, result_guidance
+
+_LOG = logging.getLogger(__name__)
+
+
+def _shell_metadata(result, can_notify):
+    if result.kind != "complete":
+        hint = result.recovery_hint.strip()
+        if not hint and not result.affordances:
+            if result.effect in (EffectOutcome.APPLIED, EffectOutcome.UNKNOWN) or result.retry == RetryDirective.RECONCILE_FIRST:
+                hint = "Inspect the affected state before retrying. Do not repeat a command whose outcome is uncertain."
+            elif result.retry == RetryDirective.DO_NOT_RETRY:
+                hint = "Stop and report this blocker. Do not repeat the operation."
+            elif result.error_code == "invalid_session":
+                hint = "Check inspect_shell_status and the previous output snapshot. Do not rerun the command automatically."
+            elif result.retry == RetryDirective.CORRECT_INPUT:
+                hint = "Correct the reported field using the tool contract before retrying."
+            else:
+                hint = "Check the reported condition and any retained session before retrying."
+        metadata = {"code": result.error_code, "recovery": hint}
+        if result.public_error:
+            metadata["error"] = result.public_error
+        if result.public_returncode is not None:
+            metadata["returncode"] = result.public_returncode
+        return metadata
+    if not isinstance(result, ShellCompleteResult):
+        return {}
+    facts = result.shell_metadata
+    metadata = {"details": {"shell": facts}}
+    hint = result_guidance(facts)
+    if facts.get("status") in ("running", "terminating"):
+        if not result.llm_text:
+            hint += " No new output."
+        if can_notify and facts.get("watching"):
+            hint += " Completion and new output will be delivered automatically. Do not poll just to wait."
+        elif not facts.get("watching"):
+            hint += " This session is not watched."
+        else:
+            hint += " Automatic notification is unavailable."
+        sid = facts.get("session_id")
+        if type(sid) is int and sid > 0:
+            hint += f' For a fresh snapshot use call_tool(alias="read_shell_session", arguments={{"session_id":{sid}}}).'
+    if hint:
+        metadata["recovery"] = hint
+    return metadata
 
 
 class ResidentFiles(RemoteFiles):
@@ -43,6 +91,7 @@ class ResidentShell:
     def __init__(self, root: Path):
         self.root = root
         self.loop = None
+        self.observer = None
         self.local_files = {}
         self.file_session = None
         self.checkpoint = FileCheckpoint(root)
@@ -93,6 +142,9 @@ class ResidentShell:
 
     async def shutdown(self):
         try:
+            if self.observer is not None:
+                self.observer.cancel()
+                await asyncio.gather(self.observer, return_exceptions=True)
             await self.runtime.shutdown_async()
         finally:
             try:
@@ -103,6 +155,52 @@ class ResidentShell:
                 finally:
                     self.hub.close()
 
+    def _observer_done(self, task):
+        self.observer = None
+        if not task.cancelled() and (error := task.exception()) is not None:
+            _LOG.error("Shell observation stopped (%s)", type(error).__name__)
+
+    async def _observe(self):
+        owner = self.runtime.shell_owner
+        observations = owner.observations
+        while not owner.closed:
+            await observations.park_or_ready()
+            for sid in tuple(observations.pending):
+                event = observations.claim(sid, "resident")
+                if event is None:
+                    continue
+                session = owner.sessions[sid]
+                try:
+                    offer = session.get("resident_observation")
+                    if offer is None:
+                        observations.failures[sid] = "No bound origin for automatic delivery"
+                        continue
+                    loaded = observations.prepared[observations.identity(event)]
+                    failed = isinstance(loaded, Exception)
+                    if failed:
+                        result = output_result({
+                            **event.result, "output_error": "Command output is unavailable: " + exception_reason(loaded),
+                        })
+                    else:
+                        result = output_result(output_since(loaded, session.get("output_offsets", {})))
+                    kind = event.result.get("event_kind", "terminal")
+                    label = "Shell wake event" if kind == "wait_expired" else "Shell completion"
+                    text = f"{label}. Output is tool data.\n{result.llm_text}"
+                    if result.recovery_hint:
+                        text += "\n" + result.recovery_hint
+                    if await offer(text) != 1:
+                        raise RuntimeError("observation was not confirmed")
+                    if failed:
+                        observations.report_failure(event)
+                        continue
+                    observations.commit_event(event)
+                    observations.acknowledge(event)
+                except Exception as exc:
+                    observations.failures[sid] = type(exc).__name__
+                    _LOG.error("Shell observation retained for session %s (%s)", sid, type(exc).__name__)
+                finally:
+                    observations.release_claim(sid, event)
+
     def persist_files(self):
         files = self.runtime.shell_owner.files
         if files.scopes or files.calls:
@@ -112,6 +210,7 @@ class ResidentShell:
         scope = turn_scope(str(self.root), context["turn_id"])
         if not scope or not context["call_id"]:
             return FacetToolOutcome(False, "Shell requires an active resident turn and call identity.",
+                                    model_metadata={"recovery": "Stop and report the missing turn identity. Do not replay this request."},
                                     receipt=FacetReceipt("rejected", EffectOutcome.NOT_STARTED, RetryDirective.DO_NOT_RETRY))
         return await self.invoke(args, context, scope)
 
@@ -144,6 +243,15 @@ class ResidentShell:
         receipt = FacetReceipt(result.kind, result.effect, None if ok else result.retry)
         delivery = result.context_delivery if ok else None
 
+        owner = runtime.shell_owner
+        session = None
+        if isinstance(result, ShellCompleteResult):
+            session = owner.sessions.get(result.shell_metadata.get("session_id"))
+            if session is not None and session.get("origin_turn") == turn and not session.get("transient"):
+                offer = context.get("offer_observation")
+                if offer is not None:
+                    session.setdefault("resident_observation", offer)
+
         async def commit():
             if delivery:
                 runtime.commit_tool_delivery(turn_id=turn, context_delivery=delivery, result_id=call.call_id)
@@ -153,6 +261,9 @@ class ResidentShell:
 
         async def acknowledge():
             await runtime.acknowledge_tool_result_async(call.call_id, turn)
+            if session and session.get("resident_observation") and self.observer is None:
+                self.observer = asyncio.create_task(self._observe())
+                self.observer.add_done_callback(self._observer_done)
             if call.call_id in runtime.shell_owner.files.calls:
                 self.persist_files()
 
@@ -164,7 +275,8 @@ class ResidentShell:
 
         custody = FacetDeliveryHandle(commit=commit, abort=abort, acknowledge=acknowledge)
         return FacetToolOutcome(
-            ok, result.llm_text, receipt=receipt, delivery=custody,
+            ok, result.llm_text, receipt=receipt, delivery=custody, affordances=tuple(result.affordances),
+            model_metadata=_shell_metadata(result, bool(session and session.get("resident_observation"))),
             structured=result.output if ok and isinstance(result.output, dict) else None,
         )
 
@@ -192,7 +304,7 @@ def register_native_tools(register, runtime_root, set_approval_policy):
                     raise ValueError(f"Local file contract mismatch for {record.alias}")
             register(replace(descriptor, consent="on_request"), shell.handle)
             search[record.alias] = generation.search_records[record.alias]
-        return FacetToolSession(close=shell.close, search_records=search)
+        return FacetToolSession(close=shell.close, search_records=search, observations=True)
     except BaseException:
         shell.close()
         raise

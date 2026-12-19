@@ -158,7 +158,6 @@ STATUS_GUIDANCE = ToolGuidance(
     purpose="Show current shell sessions, last observed execution states, and retained output references awaiting export recovery.",
     use_when="A session ID, execution state or lost output_ref is needed, including after context compaction. retained_outputs lists delivered export failures only; read_shell_session with its output_ref retries exporting retained output without rerunning the command.",
     do_not_use_when="The returned result already contains the session and next operation you need.",
-    failure_next_steps="Use inspect_execution_state and observe_core if the execution backend itself is unavailable.",
     next_tool_hints=(
         NextToolHint(name="read_shell_session", use_when="Retry export with a listed retained output_ref after resolving output storage availability."),
     ),
@@ -278,7 +277,6 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
             search_objects=('session', 'sessions', 'output'),
             purpose='Read an existing shell session or retry export of retained output.', use_when='Use a returned identifier for a needed fresh snapshot or retained-output recovery. Delivery in the owning conversation updates output acknowledgement; do not poll repeatedly or rerun the command.',
             do_not_use_when="Do not invent identifiers or replay the original command to retrieve output.",
-            failure_next_steps="Inspect previously delivered output or inspect_shell_status. A missing session does not prove the command never ran; reconcile uncertain controls before repeating them.",
         ),
     )
     def session_read(self, call):
@@ -300,7 +298,6 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
             search_objects=('session', 'sessions', 'output'),
             purpose='Send exact input to a live PTY shell session.', use_when='Requires a live PTY with open stdin. Acceptance only confirms queued input; inspect output before repeating uncertain input.',
             do_not_use_when="Do not invent identifiers or replay the original command to retrieve output.",
-            failure_next_steps="Inspect previously delivered output or inspect_shell_status. A missing session does not prove the command never ran; reconcile uncertain controls before repeating them.",
         ),
     )
     def session_write(self, call):
@@ -322,7 +319,6 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
             search_objects=('session', 'sessions', 'output'),
             purpose='Resize a live PTY shell session.', use_when='Requires a live PTY; rows and columns are terminal dimensions.',
             do_not_use_when="Do not invent identifiers or replay the original command to retrieve output.",
-            failure_next_steps="Inspect previously delivered output or inspect_shell_status. A missing session does not prove the command never ran; reconcile uncertain controls before repeating them.",
         ),
     )
     def session_resize(self, call):
@@ -344,7 +340,6 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
             search_objects=('session', 'sessions', 'output'),
             purpose='Request cancellation of an existing shell session.', use_when='Cancellation acceptance does not establish exit; read terminal status to confirm.',
             do_not_use_when="Do not invent identifiers or replay the original command to retrieve output.",
-            failure_next_steps="Inspect previously delivered output or inspect_shell_status. A missing session does not prove the command never ran; reconcile uncertain controls before repeating them.",
         ),
     )
     def session_terminate(self, call):
@@ -366,7 +361,6 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
             search_objects=('session', 'sessions', 'output'),
             purpose='Discard completed shell session output or retained failed export.', use_when='Release only when output is no longer needed. A running session cannot be released.',
             do_not_use_when="Do not invent identifiers or replay the original command to retrieve output.",
-            failure_next_steps="Inspect previously delivered output or inspect_shell_status. A missing session does not prove the command never ran; reconcile uncertain controls before repeating them.",
         ),
     )
     def session_release(self, call):
@@ -388,7 +382,6 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
             search_objects=('session', 'sessions', 'output'),
             purpose='Arm one background shell session decision event.', use_when='Returns immediately without stopping execution; optional extension applies only to an unexpired extendable finite deadline.',
             do_not_use_when="Do not invent identifiers or replay the original command to retrieve output.",
-            failure_next_steps="Inspect previously delivered output or inspect_shell_status. A missing session does not prove the command never ran; reconcile uncertain controls before repeating them.",
         ),
     )
     def session_watch(self, call):
@@ -410,7 +403,6 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
             search_objects=('session', 'sessions', 'output', 'deadline', 'deadlines'),
             purpose='Extend an existing finite shell session deadline.', use_when='Requires an unexpired extendable finite deadline. No deadline needs no extension.',
             do_not_use_when="Do not invent identifiers or replay the original command to retrieve output.",
-            failure_next_steps="Inspect previously delivered output or inspect_shell_status. A missing session does not prove the command never ran; reconcile uncertain controls before repeating them.",
         ),
     )
     def session_extend(self, call):
@@ -432,7 +424,6 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
             search_objects=('session', 'sessions', 'output'),
             purpose='Disable unsolicited notifications from a shell session.', use_when='Does not stop the process or discard output; watch_shell_session restores attention.',
             do_not_use_when="Do not invent identifiers or replay the original command to retrieve output.",
-            failure_next_steps="Inspect previously delivered output or inspect_shell_status. A missing session does not prove the command never ran; reconcile uncertain controls before repeating them.",
         ),
     )
     def session_unwatch(self, call):
@@ -493,7 +484,6 @@ class RemoteTargetProvider(NativePluginProvider):
             purpose="List the local host (target 0) and configured remote execution targets, with their readiness.",
             use_when="Find a target or inspect readiness. Summary includes configured/last-known privilege and management facts with source/time; these do not establish current availability. Use refresh=true to verify, optionally with wait_ready_ms for a booting target. Limit refresh to a known target. Choose view=detail for resources/protocol diagnostics. Inspect probe_error; failure alone does not establish a need to wake the machine.",
             do_not_use_when="A returned session already fixes its target.",
-            failure_next_steps="Unreachable entries remain valid targets. Inspect probe_error; connection or authentication failure does not prove a startup action is needed. For deeper diagnosis, repeat with the target ID and view=detail.",
         ),
     )
     def list_targets(self, call):
@@ -569,7 +559,6 @@ class RemoteTargetProvider(NativePluginProvider):
             purpose="Invoke one preconfigured target startup action (wake or service start). Optionally wait_ready_ms for the authenticated worker and shell; action completion alone does not prove readiness.",
             use_when="list_targets reports a configured wake or user-service start action that is needed.",
             do_not_use_when="A target is already available; this is not command replay or worker restart.",
-            failure_next_steps="Inspect the startup action's returncode separately from readiness. If not ready, use list_targets(refresh=true, wait_ready_ms=...) on this target; do not repeat the startup action just to probe.",
         ),
     )
     def remote_start(self, call):
@@ -599,7 +588,6 @@ class RemoteTargetProvider(NativePluginProvider):
             purpose="Request target shutdown after a single human approval and atomic worker busy check. Accepted does not prove power-off; unknown is an unconfirmed outcome, not success.",
             use_when="list_targets reports management.shutdown.supported=true and the target owner authorizes shutdown.",
             do_not_use_when="Only disconnecting the plugin or stopping one command is intended; never shut down this Pal host.",
-            failure_next_steps="Accepted does not prove power-off. An unknown outcome must not be treated as success; busy rejects without scheduling later shutdown.",
         ),
     )
     def remote_power(self, call):
