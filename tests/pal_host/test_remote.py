@@ -696,6 +696,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         register_with_core(self.core.context)
         self.core.publish_module_capabilities('execution')
         self.runtime = self.core.context.execution_runtime
+        builtin_schema = self.runtime.registry_generation.record_for_alias('run_shell').input_schema
         (self.path/'config').mkdir()
         c = self.target
         (self.path/'config/remote.toml').write_text('[[targets]]\n' + '\n'.join(
@@ -743,8 +744,12 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*tuple(self.runtime.shell_owner.observations.acking.values()))
             disabled = await self.tool('call_tool', name='manage_plugin', args={'name': 'remote', 'operation': 'disable'})
             self.assertTrue(disabled.ok, disabled.text)
-            self.assertNotIn('wait_ms', self.runtime.registry_generation.record_for_alias('run_shell').input_schema['properties'])
-            self.assertNotIn('manage_shell_session', self.runtime.registry_generation.indirect_aliases)
+            # Built-in and remote shells share wait_ms. Verify the original
+            # contract and actual withdrawal of the plugin's session routes.
+            self.assertEqual(self.runtime.registry_generation.record_for_alias('run_shell').input_schema, builtin_schema)
+            self.assertNotIn('remote', host.generations)
+            for action in ('read', 'write', 'resize', 'terminate', 'release', 'watch', 'extend', 'unwatch'):
+                self.assertIsNone(self.runtime.registry_generation.record_for_alias(f'{action}_shell_session'))
             host.rescan()
             self.assertFalse(host.third_party_repository.get('remote').enabled)
             local = await self.tool('run_shell', cmd='printf local')
