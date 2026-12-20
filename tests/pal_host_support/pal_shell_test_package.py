@@ -29,3 +29,12 @@ def build_test_package(source, root, *, hub_dependencies=True):
     manifest = staged / 'package.toml'
     manifest.write_text(manifest.read_text().replace('host_files = [', 'host_files = ["backend", ', 1))
     return build(staged, root / 'dist')
+
+
+def open_installed_shell(root):
+    import tomllib
+    from pal.execution import native_tool_facet as facet
+
+    manifest = Path(root) / "plugins/community/remote/plugin.toml"
+    version = tomllib.loads(manifest.read_text())["version"]
+    return facet.open_installed_tool_facet(str(root), "", (("remote", version, True, (), False, False, True),))

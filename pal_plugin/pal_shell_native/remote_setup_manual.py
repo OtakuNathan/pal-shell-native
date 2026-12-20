@@ -10,6 +10,12 @@ a prerequisite. For implementation and package details consult docs/remote-shell
 This manual is contributed while the optional shell plugin is attached.
 Its availability does not prove that this Pal process supports remote execution.
 
+Before inspecting configuration, identify the selected runtime and plugin host.
+For pal.sidecar.v1 the Shell state root is <runtime-root>/sidecars/remote.
+For older in-process installations it is <runtime-root>. Use only the matching
+<shell-root> below. If the host plan is unclear, ask the operator before editing.
+Never duplicate identities or copy the resident master key into plugin storage.
+
 ## Establish the host and authorized scope
 
 A newly reachable SSH host is not automatically a remote target. Offer enrollment
@@ -129,7 +135,7 @@ a system daemon. An isolated test worker need not become an auto-start service.
 
 ## Connect Pal and expose only supported operations
 
-Preserve existing entries in <runtime-root>/config/remote.toml. Allocate an unused
+Preserve existing entries in <shell-root>/config/remote.toml. Allocate an unused
 positive target ID; 0 is permanently local. Add a [[targets]] entry with target,
 name, worker_id, client_id, client_key (local private-key path), socket_path (remote
 path), ssh_host, ssh_port, ssh_identity and known_hosts (both local paths). Use
@@ -137,7 +143,7 @@ explicit paths. Do not copy actual credential values into configuration examples
 tool parameters, results, logs or checkpoints. One worker endpoint has one
 authenticated client identity; use separate endpoints for separate ownership.
 The built-in local target 0 is configured separately in
-<runtime-root>/config/local-worker.toml; the plugin provisions and runs that
+<shell-root>/config/local-worker.toml. The plugin provisions and runs that
 unprivileged worker. Never add target 0 to remote.toml.
 
 Leave start_actions absent unless the machine has an explicitly configured startup

@@ -2,5 +2,5 @@ kind = "plugin"
 id = "remote"
 version = "0.9.3"
 python = "host"
-host_files = ["plugin.toml", "pal_shell_native", "pal_shell_remote", "pal_shell_contracts", "LICENSE"]
+host_files = ["plugin.toml", "sidecar.py", "sidecar.json", "pal_shell_native", "pal_shell_remote", "pal_shell_contracts", "LICENSE"]
 hooks = "hooks.py"

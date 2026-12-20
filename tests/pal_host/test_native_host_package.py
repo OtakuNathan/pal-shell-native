@@ -11,7 +11,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from pal_shell_test_package import build_test_package
+from pal_shell_test_package import build_test_package, open_installed_shell
 
 if importlib.util.find_spec("_pal_shell_runtime") is None:
     raise unittest.SkipTest("matching worker wheel not built")
@@ -56,8 +56,7 @@ class InstalledResidentPackageTests(unittest.IsolatedAsyncioTestCase):
                 (root / "config" / "native_tool_providers.json").write_text(json.dumps({
                     "modules": ["pal_shell_native.native_tools"],
                 }))
-                sys.path.insert(0, str(installed))
-                assert facet.open_tool_facet(str(root)) == 0
+                assert open_installed_shell(root) == 0
                 try:
                     assert facet.lifecycle_tool_facet(str(root), 1, "turn") == 0
                     tools = {tool["alias"]: tool
@@ -112,8 +111,6 @@ class InstalledResidentPackageTests(unittest.IsolatedAsyncioTestCase):
                     assert facet.close_tool_facet(str(root)) == 0
             finally:
                 await worker.close()
-                if str(installed) in sys.path:
-                    sys.path.remove(str(installed))
                 for name in list(sys.modules):
                     if name.startswith(("pal_shell_native", "pal_shell_remote", "pal_shell_contracts")):
                         sys.modules.pop(name)

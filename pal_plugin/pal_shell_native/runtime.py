@@ -281,20 +281,25 @@ class NativeShellOwner:
             if pending.result["session_id"] == session_id:
                 self.pending.pop(call_id, None)
 
-    def check_idle(self):
+    def idle_blocker(self) -> str | None:
         if self.transient_retirement_tasks:
-            raise ShellRejected("execution_busy: temporary shell cleanup is still active")
+            return "execution_busy: temporary shell cleanup is still active"
         if any(self.observations.acking.values()) or any(
             not task.done() for store in (self.observations.refreshing, self.observations.preparing)
             for task in store.values()
         ):
-            raise ShellRejected("execution_busy: background observation or acknowledgement is still active")
+            return "execution_busy: background observation or acknowledgement is still active"
         if self.has_work or self.active_calls:
-            raise ShellRejected("execution_busy: finish or reconcile native work before detaching")
+            return "execution_busy: finish or reconcile native work before detaching"
         if self.events and any(not task.done() for task in self.events.tasks):
-            raise ShellRejected("execution_busy: observation delivery is still running")
+            return "execution_busy: observation delivery is still running"
         if self._shell and (self._shell.remote_foreground or self._shell._pending):
-            raise ShellRejected("execution_busy: shell requests are still active")
+            return "execution_busy: shell requests are still active"
+        return None
+
+    def check_idle(self):
+        if blocker := self.idle_blocker():
+            raise ShellRejected(blocker)
 
     def close_idle(self):
         self.check_idle()

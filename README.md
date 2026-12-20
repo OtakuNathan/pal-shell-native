@@ -99,6 +99,13 @@ offline preparation:
 pal package install /absolute/path/to/plugin-remote-0.9.3.palpkg --runtime-root <runtime-root>
 ```
 
+For a host using `pal.sidecar.v1`, verify that this build includes
+`sidecar.py`, `sidecar.json` and the per-platform backend. Existing archives
+with the same version can predate this interface. Match the archive digest
+and check [the Portal host contract](docs/resident-facet.md). Shell state
+and the `config/` paths below live under `<runtime-root>/sidecars/remote/`.
+Keep `--runtime-root` pointed at the Pal runtime itself.
+
 The package retains the `remote` plugin ID for upgrades from 0.4.0. Its entrypoint
 is now `pal_shell_native.plugin`; `execution:extensions` is the required Pal port.
 `PAL_SHELL_BACKEND` no longer selects an implementation. Preserve other launch

@@ -47,10 +47,24 @@ def verify(context):
         return {"ok": False, "detail": "remote package is missing its bundled engine and Hub dependencies"}
     program = """
 from pathlib import Path
+from importlib.resources import files
+import json
 import sys
 from pal_shell_contracts.package_layout import hub_dependency_root
 from pal_shell_native.local_engine import LocalEngine
 root = Path(sys.argv[1])
+# Older hosts have no replaceable surface. Keep the old protocol check for
+# them, but never accept an incompatible declaration on a slot-aware host.
+frozen = files("pal.execution").joinpath("native_direct.json")
+if frozen.is_file():
+    from pal.plugins_builtin.provider_surface import direct_surface
+    from pal_shell_native.capabilities import NativeExecutionProvider
+    expected = frozen.read_bytes()
+    packaged = (root / "pal_shell_native/native_direct.json").read_bytes()
+    names = ("read_file", "edit_file", "write_file", "run_shell")
+    rows = direct_surface(NativeExecutionProvider(runtime=None), names)
+    if packaged != expected or rows != json.loads(expected):
+        raise RuntimeError("Shell direct contract differs from the installed host")
 engine = LocalEngine(package_root=root)
 try:
     dependency = hub_dependency_root(root)

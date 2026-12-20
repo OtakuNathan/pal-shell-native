@@ -52,9 +52,34 @@ socket_path = "{sock}"
                 await worker.close()
 
     def exercise(self, d):
-        self.assertEqual(facet.open_tool_facet(d), 0)
+        from pal.packages.service import PackageService
+        from pal_shell_test_package import build_test_package, open_installed_shell
+
+        import sys
+
+        prefixes = ("pal_shell_native", "pal_shell_remote", "pal_shell_contracts")
+        original = {key: mod for key, mod in sys.modules.items() if key.partition(".")[0] in prefixes}
+
+        def restore_modules():
+            for key in tuple(sys.modules):
+                if key.partition(".")[0] in prefixes:
+                    sys.modules.pop(key)
+            sys.modules.update(original)
+
+        self.addCleanup(restore_modules)
+        artifact = build_test_package(Path(__file__).resolve().parents[2] / "pal_plugin", Path(d))
+        self.assertEqual(PackageService(Path(d)).install(artifact)["status"], "ready")
+        self.assertEqual(open_installed_shell(d), 0)
         try:
             tools = {t["alias"]: t for t in json.loads(facet.describe_tool_facet(d))["tools"]}
+            surface = Path(__file__).resolve().parents[2] / "pal_plugin/pal_shell_native/native_direct.json"
+            for row in json.loads(surface.read_text(encoding="utf-8")):
+                bound = tools[row["alias"]]
+                self.assertEqual(bound["mode"], "direct")
+                self.assertEqual(bound["canonical"], row["canonical"])
+                self.assertEqual(bound["description"], row["description"])
+                self.assertEqual(bound["provider_schema"], row["input_schema"])
+
             def observe(submit, *args):
                 receipt = Future()
 
@@ -82,6 +107,11 @@ socket_path = "{sock}"
                         self.assertEqual(observe(facet.start_tool_delivery, d, result[11], action), 0)
                 return result
 
+            def probe():
+                return observe(facet.start_probe_tool_idle, d, 1, "pal.community.remote.native_tools")
+
+            self.assertEqual(probe(), 0)
+            self.assertEqual(facet.start_probe_tool_idle(d, 2, "pal.community.remote.native_tools", self.fail), 1)
             self.assertFalse(call("run_shell", 0, cmd="true")[1])
             self.assertEqual(facet.lifecycle_tool_facet(d, 1, "turn"), 0)
             for target in (0, 1):
@@ -123,13 +153,14 @@ socket_path = "{sock}"
                 started = call("run_shell", 10 + target, cmd="sleep 0.2; printf finished", target=target, wait_ms=1)
                 self.assertTrue(started[1], started)
                 session_id = json.loads(started[4])["session_id"]
+                self.assertEqual(probe(), 1)
                 result = call("read_shell_session", 20 + target, session_id=session_id, wait_ms=5000)
                 self.assertTrue(result[1], result)
                 self.assertIn("finished", result[3])
             self.assertEqual(facet.lifecycle_tool_facet(d, 3, "turn"), 0)
         finally:
             self.assertEqual(facet.close_tool_facet(d), 0)
-        self.assertEqual(facet.open_tool_facet(d), 0)
+        self.assertEqual(open_installed_shell(d), 0)
         self.assertEqual(facet.close_tool_facet(d), 0)
 
     def test_role_refused_before_construction(self):

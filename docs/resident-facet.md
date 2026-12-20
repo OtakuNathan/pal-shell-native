@@ -1,11 +1,36 @@
-# Resident Shell candidate for 0.9.2
+# Resident Shell via Portal
+
+The candidate 0.9.3 archive includes the transport entry `sidecar.py`.
+The host checks `sidecar.json` against live Describe and keeps the
+host's direct tool surface fixed. The plugin owns worker selection,
+sessions and operation evidence. Each reload creates a new attachment.
+Inspect the actual package contents and checksum before selecting it.
+
+Use `execution: true` and `management: true` with the `remote` provider in
+a reviewed `pal.sidecar.v1` host plan. The private Shell root is
+`<runtime-root>/sidecars/remote`. Configuration, local session numbering
+and settled file receipts move there during Pal's offline copy. The
+migration reseals the receipts under a different key. Retain the
+predecessor and use Pal's reverse migration to a fresh path for rollback.
+
+When Skill is present, the link
+`{"consumer":"skill","provider":"remote","service":"pal.declared-skills.v1"}`
+lets Skill read the current `pal.remote.setup` declaration. Detaching Shell
+withdraws the manual. No direct tools are added, and the link carries no
+worker credentials. Only the Portal entry publishes the manual. The old
+in-process tool entry has no service port and remains usable for rollback.
+Validate the lifecycle with Pal's
+`tests/test_native_shell_switch.py` using an isolated installation.
+The approval port remains specific to the originating actor and operation.
+
+## Historical in-process candidate for 0.9.2
 
 The legacy extension still uses `pal_shell_native.plugin`. The optional resident
 entry is `pal_shell_native.native_tools`. It reuses the packaged local engine,
 the authenticated hub, worker and the provider's compiled schemas. Pin the
 artifact digest because the original 0.9.2 archive lacks this entry.
 
-## Staging
+### Historical staging
 
 Use an isolated host environment and a protected offline copy of the runtime.
 Keep the original root, interpreter and service configuration for rollback.

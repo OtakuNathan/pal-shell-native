@@ -121,12 +121,16 @@ class LocalEngine:
             executable.chmod(0o700)
             self.socket, child = socket.socketpair()
             with child:
-                self.process = subprocess.Popen(
-                    [str(executable), str(child.fileno()), self.epoch, str(capacity),
-                     str(self.first), str(self.end), self.directory.name, "role" if role else "resident"],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, pass_fds=(child.fileno(),),
-                    start_new_session=True,
-                )
+                args = [str(executable), self.epoch, str(capacity), str(self.first), str(self.end),
+                        self.directory.name, "role" if role else "resident"]
+                if not role:
+                    from pal.foundation.manager_process import launch_private_manager
+                    self.process = launch_private_manager(args, child.fileno())
+                else:
+                    self.process = subprocess.Popen(
+                        [args[0], str(child.fileno()), *args[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        pass_fds=(child.fileno(),), start_new_session=True,
+                    )
             self.socket.settimeout(5)
             self.socket.sendall(local_wire.request("Hello", 1))
             packet = _sync_read(self.socket, _header(_sync_read(self.socket, 4)))
@@ -135,6 +139,9 @@ class LocalEngine:
             hello = local_wire.response("Hello", packet[8:])
             if hello != {"pid": self.process.pid, "epoch": self.epoch.encode(), "version": VERSION.encode()}:
                 raise RuntimeError("local engine handshake did not match the installed package")
+            if not role:
+                from pal.foundation.manager_process import confirm_manager
+                confirm_manager(self.process, hello["pid"])
             self.socket.setblocking(False)
         except BaseException:
             self.close()

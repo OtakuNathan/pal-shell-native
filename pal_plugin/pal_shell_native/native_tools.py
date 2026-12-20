@@ -85,10 +85,39 @@ class ResidentFiles(RemoteFiles):
         return await super()._request(state, method, params)
 
 
+def _mount(runtime):
+    for name, provider, tier in (
+        ("execution", runtime.build_introspection_provider(), MODULE_TIER_CORE_FOUNDATION),
+        ("remote", RemoteTargetProvider(), MODULE_TIER_DETACHABLE),
+    ):
+        handle = ModuleHandle(name, tier)
+        handle.mounted_subtree = compile_provider_subtree(
+            provider, module_id=name, lifecycle_scope=tier, detachable=name == "remote",
+        )
+        runtime.mount_subtree(handle)
+
+
+def describe_tools(register, root, policy):
+    """Build the same tool contract without launching workers or loading targets."""
+    runtime = NativeExecutionRuntime(runtime_root=Path(root))
+    _mount(runtime)
+    generation = runtime.registry_generation
+    records = {}
+    for record in (*generation.direct_aliases.values(), *generation.indirect_aliases.values()):
+        if record.alias not in {"search_tools", "man_tool", "call_tool", "inspect_execution_state"}:
+            register(replace(facet_descriptor(record, generation), consent="on_request"), _unavailable)
+            records[record.alias] = generation.search_records[record.alias]
+    return FacetToolSession(search_records=records, observations=True)
+
+
+def _unavailable(*args):
+    raise RuntimeError("Only a live attachment may execute")
+
+
 class ResidentShell:
     """One plugin instance per resident tool session, using the facet's loop."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, local_files=None):
         self.root = root
         self.loop = None
         self.observer = None
@@ -105,16 +134,11 @@ class ResidentShell:
             owner.local_engine = LocalEngine(package_root=Path(__file__).resolve().parents[1], runtime_root=root)
             self.hub.start()
             self.checkpoint.restore(owner.files)
-            self.file_session = bind_local_file_tools(self._bind_file, root)
-            for name, provider, tier in (
-                ("execution", self.runtime.build_introspection_provider(), MODULE_TIER_CORE_FOUNDATION),
-                ("remote", RemoteTargetProvider(), MODULE_TIER_DETACHABLE),
-            ):
-                handle = ModuleHandle(name, tier)
-                handle.mounted_subtree = compile_provider_subtree(
-                    provider, module_id=name, lifecycle_scope=tier, detachable=name == "remote",
-                )
-                self.runtime.mount_subtree(handle)
+            if local_files is None:
+                self.file_session = bind_local_file_tools(self._bind_file, root)
+            else:
+                self.local_files.update(local_files)
+            _mount(self.runtime)
         except BaseException:
             self.close()
             raise
@@ -128,6 +152,11 @@ class ResidentShell:
             self.local_files.clear()
             if session.close is not None:
                 session.close()
+
+    def probe_idle(self):
+        if self.loop is not None and self.loop is not asyncio.get_running_loop():
+            raise RuntimeError("Shell idle probe is on the wrong loop")
+        return self.runtime.shell_owner.idle_blocker() is None
 
     def close(self):
         if self.loop is not None:
@@ -284,11 +313,11 @@ class ResidentShell:
 PAL_TOOL_FACET_API = 2
 
 
-def register_native_tools(register, runtime_root, set_approval_policy):
+def register_native_tools(register, runtime_root, set_approval_policy, *, local_files=None):
     root = Path(runtime_root)
     if "PAL_BUNSHIN_ROLE_ASSIGNMENT_TOKEN" in os.environ or os.path.lexists(root / "role_pack.json"):
         raise ValueError("The resident Shell provider cannot be mounted in a role")
-    shell = ResidentShell(root)
+    shell = ResidentShell(root, local_files=local_files)
     try:
         generation = shell.runtime.registry_generation
         search = {}
@@ -304,7 +333,9 @@ def register_native_tools(register, runtime_root, set_approval_policy):
                     raise ValueError(f"Local file contract mismatch for {record.alias}")
             register(replace(descriptor, consent="on_request"), shell.handle)
             search[record.alias] = generation.search_records[record.alias]
-        return FacetToolSession(close=shell.close, search_records=search, observations=True)
+        return FacetToolSession(close=shell.close, search_records=search, observations=True, probe_idle=shell.probe_idle,
+                                manager_exit=getattr(shell.runtime.shell_owner.local_engine.process, "wait_exit", None),
+                                manager_pid=shell.runtime.shell_owner.local_engine.process.pid if local_files is not None else None)
     except BaseException:
         shell.close()
         raise

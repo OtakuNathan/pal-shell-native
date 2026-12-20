@@ -232,9 +232,12 @@ available. With no `config/remote.toml` or an empty target list, it attaches an 
 port without starting a Hub process or importing worker/RPC dependencies; local
 shell remains available. Python execution does not expose the required native port.
 Explicit persisted plugin enable/disable preferences remain authoritative.
-Create `<runtime-root>/config/remote.toml` and use `reload_plugin(name="remote")`
-to load the changed targets into an enabled plugin. `attach_plugin` preserves an
-already attached instance; `rescan_plugins` discovers metadata without reloading it.
+Select the Shell state root for the active host. On `pal.sidecar.v1` this
+is `<runtime-root>/sidecars/remote`. Earlier in-process hosts use
+`<runtime-root>`. Resolve `config/remote.toml` and `config/local-worker.toml`
+under that state root. Use `manage_plugin(name="remote", operation="reload")`
+to load changed settings on the enabled plugin. The `attach` operation
+preserves an attached instance. `rescan_plugins` refreshes metadata.
 Example (paths are target-specific installation choices):
 
 ```toml
