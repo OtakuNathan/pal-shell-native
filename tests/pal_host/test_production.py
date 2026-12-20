@@ -64,10 +64,14 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
         generation = self.runtime.registry_generation
         self.assertIn("wait_ms", generation.record_for_alias("run_shell").input_schema["properties"])
         self.assertIsNone(generation.record_for_alias("manage_shell_session"))
-        self.assertIn('`read_shell_session` (indirect)', generation.record_for_alias("run_shell").compiled_description)
+        self.assertNotIn('`read_shell_session` (indirect)', generation.record_for_alias("run_shell").compiled_description)
+        self.assertIsNotNone(generation.record_for_alias("read_shell_session"))
         started = await self.tool("run_shell", {"cmd": "read -r line; printf '%s' \"$line\"", "tty": True, "wait_ms": 0})
         self.assertTrue(started.ok, started.text)
         sid = started.structured["session_id"]
+        hint, = started.invocation_result.affordances
+        self.assertEqual(hint.tool, "call_tool")
+        self.assertEqual(hint.arguments, {"name": "read_shell_session", "args": {"session_id": sid, "wait_ms": 1000}})
         write = await self.session(sid, action="write", text="hello\n")
         self.assertTrue(write.ok, write.text)
         final = await self.session(sid, wait_ms=5000)
