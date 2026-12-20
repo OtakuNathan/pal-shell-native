@@ -14,6 +14,10 @@
 #include <vector>
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#if __has_include(<linux/close_range.h>)
+#include <linux/close_range.h>
+#endif
 #endif
 #ifdef __APPLE__
 #include <util.h>
@@ -38,7 +42,11 @@ struct Fds {
             throw std::system_error(errno, std::generic_category());
     }
     void pipe(int (&pair)[2]) {
+#ifdef __linux__
+        if (::pipe2(pair, O_CLOEXEC)) throw std::system_error(errno, std::generic_category());
+#else
         if (::pipe(pair)) throw std::system_error(errno, std::generic_category());
+#endif
         this->pair(pair[0], pair[1]);
     }
 };
@@ -64,7 +72,7 @@ std::vector<int> inherited_fds() {
 
 Child spawn_child(const std::string& shell, const std::string& command,
                   const std::string& cwd, bool tty, int stdout_fd, int stderr_fd,
-                  bool capture, bool allow_privilege, int stdin_fd) {
+                  bool capture, bool allow_privilege, int stdin_fd, int startup_fd, int image_fd) {
     Fds owned;
     int output[2] = {-1, stdout_fd}, exec_error[2];
     int errors[2] = {-1, stderr_fd};
@@ -112,8 +120,22 @@ Child spawn_child(const std::string& shell, const std::string& command,
             fail_child(exec_error[1]);
         if (tty && ioctl(0, TIOCSCTTY, 0) < 0) fail_child(exec_error[1]);
         if (*directory && chdir(directory) < 0) fail_child(exec_error[1]);
+        if (startup_fd >= 0) {
+            // Concurrent PTY opens on the reactor may postdate inherited_fds().
+            // Protect even those descriptors before exposing a warm shell.
+#if defined(__linux__) && defined(SYS_close_range) && defined(CLOSE_RANGE_CLOEXEC)
+            if (syscall(SYS_close_range, 3u, ~0u, CLOSE_RANGE_CLOEXEC) < 0 ||
+                (image_fd >= 0 && fcntl(image_fd, F_SETFD, 0) < 0) ||
+                fcntl(startup_fd, F_SETFD, 0) < 0) fail_child(exec_error[1]);
+#elif defined(__APPLE__)
+            if (fcntl(startup_fd, F_SETFD, 0) < 0) fail_child(exec_error[1]);
+#else
+            errno = ENOTSUP;
+            fail_child(exec_error[1]);
+#endif
+        }
         for (std::size_t i = 0; i < close_count; ++i)
-            if (close_list[i] != exec_error[1]) ::close(close_list[i]);
+            if (close_list[i] != exec_error[1] && close_list[i] != startup_fd && close_list[i] != image_fd) ::close(close_list[i]);
         execv(shell_path, argv);
         fail_child(exec_error[1]);
     }

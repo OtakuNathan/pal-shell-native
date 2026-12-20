@@ -1,5 +1,7 @@
 """Real native/RPC service acceptance without Pal, SSH, or privileged actions."""
 import asyncio
+import os
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -16,7 +18,10 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.path = Path(self.directory.name)
         self.key = Ed25519PrivateKey.generate()
-        self.worker = Worker(WorkerConfig('test-worker', 'test-client', self.key.public_key().public_bytes_raw().hex(), self.path/'worker.sock', output_limit=4096, retained_limit=8192))
+        shell = '/bin/bash'
+        if sys.platform == 'darwin' and os.getenv('PAL_TEST_FORK') == '1':
+            shell = os.environ['PAL_SHELL_BASH_ROOT'] + '/bash'
+        self.worker = Worker(WorkerConfig('test-worker', 'test-client', self.key.public_key().public_bytes_raw().hex(), self.path/'worker.sock', shell=shell, output_limit=4096, retained_limit=8192))
         await self.worker.start()
         from unittest.mock import AsyncMock, patch
         self.management_probe = patch('pal_shell_worker.privilege.management_status', new=AsyncMock(return_value={'ok':True,'allowed_actions':['shutdown'], 'shutdown_schedule_version': 1}))
@@ -350,6 +355,32 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(terminal['status'], 'exited')
         output = await self.client.request('output', {'snapshot': terminal['snapshot'], 'stream': 'stdout'})
         self.assertIn(b'got:hello', output['data'])
+
+    @unittest.skipUnless(os.environ.get('PAL_TEST_FORK') == '1', 'embedded Bash only')
+    async def test_capped_worker_reuses_template_and_isolates_jobs(self):
+        parents, jobs = set(), set()
+        if sys.platform == 'darwin':
+            cmd = 'ps -p "$PPID" -o ppid=; echo "$$ ${LEAK-none}"; export LEAK=1'
+        else:
+            cmd = 'echo "$PPID $$ ${LEAK-none}"; export LEAK=1; grep NoNewPrivs /proc/$$/status'
+        for tty in (False, True, False):
+            oid = uuid4().hex
+            await self.client.request('submit', {
+                'operation_id': oid, 'tty': tty, 'wait_ms': 3000,
+                'cmd': cmd
+            })
+            result = (await self.query(oid))['result']
+            self.assertEqual(result['returncode'], 0, result)
+            chunk = await self.client.request('output', {'snapshot': result['snapshot'], 'stream': 'stdout'})
+            parent, job, value, *flags = chunk['data'].split()
+            self.assertEqual(value, b'none')
+            if sys.platform != 'darwin':
+                self.assertEqual(flags, [b'NoNewPrivs:', b'1'])
+            self.assertNotEqual(int(parent), os.getpid())
+            parents.add(parent)
+            jobs.add(job)
+            await self.client.request('release', {'output_id': result['output_id']})
+        self.assertEqual((len(parents), len(jobs)), (1, 3))
 
     async def test_output_quota_and_release_retry(self):
         oid = await self.submit('yes abcdef', 1000)

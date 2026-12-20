@@ -24,3 +24,14 @@ those require the corresponding native and host regressions.
 
 The checked TLC jar is version 2.19 (08 August 2024, revision 5a47802), SHA256
 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`.
+
+## Bash job custody
+
+`bash_fork/job.inc` is the Jacquard source for the admitted job transitions.
+The runtime consumes its generated edges. Run
+`JACQUARD_ROOT=/path/to/jacquard scripts/check_bash_job.sh /path/to/tla2tools.jar`
+to check the generated relation and execute TLC on both BashJob and BashCustody.
+The second model checks terminal release, evidence for confirmation and the
+availability of escalation while the template is suspended. Darwin can also
+confirm a receipt through its independent wait parent during suspension. Kernel delivery,
+actual descriptor lifetimes and timeout intervals require the worker tests.

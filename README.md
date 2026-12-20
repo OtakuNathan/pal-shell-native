@@ -168,6 +168,46 @@ wheel locates them itself; a source checkout points the tests at its build
 directory with `PAL_NATIVE_BUILD=/path/to/Pal/build/native-release`. Without
 them those two tests skip and the rest of the suite still runs.
 
+## Linux Bash worker
+
+Compatible builds use one initialized login Bash per active working directory.
+Each command runs in a fresh copy-on-write child with its own process group,
+session and optional PTY. Switching directories retires the previous template
+after its jobs finish. The resident local worker and the RPC worker share
+this path, including the RPC output quota. The worker holds a pidfd to
+escalate cancellation independently. The template owns waitpid. Missing exit
+evidence yields an unconfirmed failure and the worker never replays a command.
+
+CMake defaults to `PAL_BASH_FORK=AUTO`. Use `ON` to require the embedded
+backend or `OFF` to exclude it. The current build targets native Linux x86-64
+with Bash 5.2 builtin headers, Lease and Jacquard. Runtime selection requires
+procfs, matching Bash GNU build ID and Linux pidfd group signalling (6.9+).
+A missing build dependency or incompatible runtime selects ordinary launches
+in automatic mode. Rebuild after a Bash upgrade to restore template reuse.
+See [build instructions and benchmarks](benchmarks/bash_fork/README.md).
+
+Set `PAL_SHELL_BASH_POOL=0` before starting the worker to force cold starts.
+Use `demand` to require template support. Numeric modes 1–4 are local-only
+prewarming experiments. Role workers, approved helper launches, explicit
+stdin, other shells, relative working directories and commands of 4096 bytes
+or more retain the ordinary launcher.
+
+Use trusted, single-threaded login startup hooks. They run once without a
+terminal and their output stays with the template. Jobs inherit that snapshot,
+including file descriptions opened by the profile. External resources remain
+shared. Profiles that depend on per-command startup, a TTY, tracing or the
+exact value of `BASH_EXECUTION_STRING` should use cold starts. Job text is
+read from a private socket and evaluated once with Bash's builtin eval.
+
+## Optional macOS Bash worker
+
+The [Darwin build and validation guide](benchmarks/bash_fork/README.md#darwin-worker)
+covers the private Bash 5.2 pair and explicit worker configuration. Local
+Portal and RPC requests selecting that executable share the same job service.
+Darwin adds a dedicated wait parent per job so cancellation works with the
+template paused. The system Bash, default build and installed services stay
+unchanged. The tested target is Intel macOS 14.6.1.
+
 ## Ownership and limits
 
 The extension owns native executors, process groups, PTYs, output files and

@@ -5,7 +5,7 @@
 namespace portal::pal_shell {
 class Runtime : public Engine {
 public:
-    explicit Runtime(unsigned capacity) : Engine(capacity) {}
+    explicit Runtime(unsigned capacity) : Engine(capacity, 0, 0, {}, bash_mode(false)) {}
     ~Runtime() { close(); }
 
     void bind(std::function<void(const Event&)> callback) {

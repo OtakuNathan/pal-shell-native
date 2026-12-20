@@ -1,4 +1,29 @@
 #include "runtime.h"
+#ifdef PAL_FORK_IMAGE
+#include <sys/socket.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+#define SM_DEF "bash_fork/job.inc"
+#include <jacquard/machine.hpp>
+#undef SM_DEF
+using Job = jacquard::BashJob;
+struct JobReceipt {
+    Job::State phase = Job::State::Running;
+    bool accept(Job::Event event) noexcept {
+        for (auto edge : Job::Tab::kEdges) {
+            if (edge.from == phase && edge.event == event) {
+                phase = edge.to;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+#endif
+#include <string_view>
+#include <cstdlib>
+#include "bash_pool.h"
 #include "input_file.h"
 #include "session_lifecycle.h"
 #ifdef _WIN32
@@ -52,7 +77,7 @@ struct Engine::Impl {
 #endif
         std::shared_ptr<Session> session; int fd; bool error;
     };
-    enum class TimerKind { wait, deadline, kill, watch };
+    enum class TimerKind { wait, deadline, kill, receipt, watch };
     struct Timer {
         uv_timer_t handle{};
         std::shared_ptr<Session> session;
@@ -75,6 +100,18 @@ struct Engine::Impl {
         id_t output_limit = 0, captured = 0;
         bool truncated = false;
         pid_t pid = -1;
+#ifdef PAL_FORK_IMAGE
+        int custody = -1, job_fd = -1, parent_fd = -1;
+        JobReceipt receipt;
+        uv_poll_t* receipt_poll = nullptr;
+        void release_job() noexcept {
+            for (auto fd : {std::exchange(custody, -1), std::exchange(job_fd, -1), std::exchange(parent_fd, -1)})
+                if (fd >= 0) ::close(fd);
+        }
+        int child_status = 0;
+        std::size_t receipt_bytes = 0;
+        bool delegated = false, confirmed = false;
+#endif
         id_t initial_request;
         std::unique_ptr<OutputFiles> files;
         std::string input;
@@ -142,6 +179,9 @@ struct Engine::Impl {
     std::atomic<id_t> generation_id;
     const id_t end_id;
     const std::string output_dir;
+#if defined(__linux__) || defined(PAL_FORK_IMAGE)
+    BashPool bash_pool;
+#endif
 
     id_t allocate_id() {
         if (!end_id) return next_id++;
@@ -150,8 +190,13 @@ struct Engine::Impl {
         return id;
     }
 
-    explicit Impl(unsigned capacity, id_t first, id_t end, std::string directory)
-        : completed_capacity(capacity), generation_id(first), end_id(end), output_dir(std::move(directory)) {
+    explicit Impl(unsigned capacity, id_t first, id_t end, std::string directory, unsigned warm_bash)
+        : completed_capacity(capacity), generation_id(first), end_id(end), output_dir(std::move(directory))
+#if defined(__linux__) || defined(PAL_FORK_IMAGE)
+        , bash_pool(warm_bash)
+#endif
+    {
+        (void)warm_bash;
         if (capacity < 1 || capacity > 32) throw std::invalid_argument("completed capacity must be 1..32");
         std::promise<void> ready;
         auto started = ready.get_future();
@@ -167,6 +212,10 @@ struct Engine::Impl {
                 announced = true;
                 ready.set_value();
                 uv_run(&loop, UV_RUN_DEFAULT);
+#ifdef PAL_FORK_IMAGE
+                bash_pool.close_monitor();
+                uv_run(&loop, UV_RUN_NOWAIT);
+#endif
                 executor = nullptr;
                 if (uv_loop_close(&loop)) std::terminate();
             } catch (...) {
@@ -249,6 +298,9 @@ struct Engine::Impl {
             }
         }
         event.has_returncode = s->finished && s->pid > 0;
+#ifdef PAL_FORK_IMAGE
+        if (s->delegated && !s->confirmed) event.has_returncode = false;
+#endif
         event.returncode = s->returncode; event.signal = s->signal;
         return event;
     }
@@ -301,7 +353,15 @@ struct Engine::Impl {
                 if (session->reason.empty()) session->reason = "timed_out";
                 session->controller->cancel(true);
             } else if (kind == TimerKind::kill && !session->settled) {
-                signal_child(session->pid, session->tty && session->output ? session->output->fd : -1, SIGKILL);
+                signal_job(session, SIGKILL);
+#ifdef PAL_FORK_IMAGE
+                if (session->receipt_poll) {
+                    try { owner->timer(session, TimerKind::receipt, 1000); }
+                    catch (...) { owner->finish_receipt(session, false); }
+                }
+            } else if (kind == TimerKind::receipt && session->receipt_poll) {
+                owner->finish_receipt(session, false);
+#endif
             }
         }, ms, 0);
         if (code) { close_timer(value); throw std::runtime_error(uv_strerror(code)); }
@@ -414,25 +474,156 @@ struct Engine::Impl {
     }
 #endif
     void spawn(const std::shared_ptr<Session>& s) {
+        Child child;
+#if defined(__linux__) || defined(PAL_FORK_IMAGE)
+#ifdef PAL_FORK_IMAGE
+        if (bash_pool.on_demand() && s->cwd.empty() && !s->allow_privilege && !s->stdin_text) {
+            std::unique_ptr<char, decltype(&std::free)> cwd(getcwd(nullptr, 0), &std::free);
+            if (cwd) s->cwd = cwd.get();
+        }
+        if (bash_pool.on_demand() && !s->allow_privilege && !s->stdin_text &&
+            bash_pool.eligible(s->shell, s->cwd, s->command)) {
+            bash_pool.submit(&loop, s->cwd, output_dir, s->command, s->tty, s->output_limit != 0,
+                [this, s] { return stopping || !s->reason.empty(); },
+                [this, s](Child job, std::unique_ptr<OutputFiles> files, std::string error) {
+                    if (job.pid > 0) {
+                        s->files = std::move(files);
+                        try { adopt(s, job); return; }
+                        catch (const std::exception& e) { error = e.what(); }
+                    }
+                    s->error = std::move(error);
+                    if (s->error.empty()) s->reason = "cancelled";
+                    finish_process(s);
+                });
+            return;
+        }
+#endif
+        const bool warm = !s->tty && !s->allow_privilege && !s->stdin_text && !s->output_limit
+                       && bash_pool.eligible(s->shell, s->cwd, s->command);
+        if (warm) child = bash_pool.take(s->shell, s->cwd, s->command, s->files);
+#endif
 #ifdef _WIN32
         s->files = std::make_unique<OutputFiles>();
 #else
-        s->files = std::make_unique<OutputFiles>(output_dir);
+        if (!s->files) s->files = std::make_unique<OutputFiles>(output_dir);
 #endif
         std::unique_ptr<InputFile> input;
         if (s->stdin_text) {
             input = std::make_unique<InputFile>(*s->stdin_text);
             s->stdin_text.reset();
         }
-        Child child = spawn_child(s->shell, s->command, s->cwd, s->tty, s->files->out, s->files->err,
+        if (child.pid < 0) child = spawn_child(s->shell, s->command, s->cwd, s->tty, s->files->out, s->files->err,
                                   s->output_limit != 0, s->allow_privilege, input ? input->fd() : -1);
+        adopt(s, child);
+#if defined(__linux__) || defined(PAL_FORK_IMAGE)
+        if (warm) bash_pool.replenish(&loop, s->cwd, output_dir);
+#endif
+    }
+    static void signal_job(const std::shared_ptr<Session>& s, int signo) noexcept {
+#ifdef PAL_FORK_IMAGE
+        if (s->delegated) {
+            if (s->custody < 0 || s->exit_seen) return;
+            if (!s->receipt.accept(signo == SIGKILL ? Job::Event::Force : Job::Event::Cancel)) return;
+#ifdef __linux__
+            if (signo == SIGKILL) {
+                // Target the bound session group even when its wait parent is stopped.
+                constexpr unsigned process_group = 1U << 2; // PIDFD_SIGNAL_PROCESS_GROUP
+                if (syscall(SYS_pidfd_send_signal, s->job_fd, SIGKILL, nullptr, process_group) < 0 && errno != ESRCH)
+                    std::perror("Bash job group kill");
+                if (syscall(SYS_pidfd_send_signal, s->parent_fd, SIGCONT, nullptr, 0) < 0 && errno != ESRCH)
+                    std::perror("Bash reaper resume");
+            }
+#endif
+            unsigned char byte = static_cast<unsigned char>(signo);
+            ssize_t sent;
+            do sent = send(s->custody, &byte, 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+            while (sent < 0 && errno == EINTR);
+            if (sent != 1) ::shutdown(s->custody, SHUT_WR);
+            return;
+        }
+#endif
+        signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, signo);
+    }
+#ifdef PAL_FORK_IMAGE
+    struct Receipt {
+        uv_poll_t poll{};
+        Impl* owner;
+        id_t id;
+        static void close(uv_poll_t* p) {
+            uv_poll_stop(p);
+            uv_close(reinterpret_cast<uv_handle_t*>(p), [](uv_handle_t* handle) {
+                delete static_cast<Receipt*>(handle->data);
+            });
+        }
+    };
+    void finish_receipt(const std::shared_ptr<Session>& s, bool confirmed) {
+        if (!confirmed) signal_job(s, SIGKILL);
+        if (!s->receipt.accept(confirmed ? Job::Event::Reap : Job::Event::Lose)) return;
+        s->confirmed = confirmed;
+        if (!confirmed) {
+            s->error = "Bash template lost: exit status unconfirmed";
+            close_poll(s->output);
+            close_poll(s->errors);
+        }
+        s->exit_seen = true;
+        Receipt::close(std::exchange(s->receipt_poll, nullptr));
+        s->release_job();
+        settle(s);
+    }
+    void watch_receipt(const std::shared_ptr<Session>& s) {
+        // Live sessions cannot be evicted before settle. Only this small
+        // libuv registration needs to survive until the close callback.
+        std::unique_ptr<Receipt> receipt(new Receipt{{}, this, s->id});
+        auto* handle = &receipt->poll;
+        int code = uv_poll_init(&loop, handle, s->custody);
+        if (code) throw std::runtime_error(uv_strerror(code));
+        handle->data = receipt.release();
+        code = uv_poll_start(handle, UV_READABLE, [](uv_poll_t* p, int status, int) {
+            auto* watcher = static_cast<Receipt*>(p->data);
+            auto session = watcher->owner->sessions.at(watcher->id);
+            ssize_t n = -1;
+            if (status >= 0) {
+#ifdef __APPLE__
+                auto* bytes = reinterpret_cast<char*>(&session->child_status);
+                n = recv(session->custody, bytes + session->receipt_bytes,
+                         sizeof(int) - session->receipt_bytes, MSG_DONTWAIT);
+                if (n > 0) {
+                    session->receipt_bytes += n;
+                    if (session->receipt_bytes < sizeof(int)) return;
+                    n = sizeof(int);
+                }
+#else
+                n = recv(session->custody, &session->child_status, sizeof(int), MSG_DONTWAIT | MSG_TRUNC);
+#endif
+                if (n < 0 && (errno == EINTR || errno == EAGAIN)) return;
+            }
+            watcher->owner->finish_receipt(session, n == sizeof(int) &&
+                (WIFEXITED(session->child_status) || WIFSIGNALED(session->child_status)));
+        });
+        if (code) {
+            Receipt::close(handle);
+            throw std::runtime_error(uv_strerror(code));
+        }
+        s->receipt_poll = handle;
+    }
+#endif
+    void adopt(const std::shared_ptr<Session>& s, Child child) {
         s->pid = child.pid;
+#ifdef PAL_FORK_IMAGE
+        s->custody = child.custody;
+        s->job_fd = child.job_fd;
+        s->parent_fd = child.parent_fd;
+        s->delegated = child.custody >= 0;
+#endif
         try {
             if (child.output >= 0) s->output = poll(s, std::exchange(child.output, -1), false);
             if (child.error >= 0) s->errors = poll(s, std::exchange(child.error, -1), true);
             timer(s, TimerKind::wait, s->wait_ms, s->initial_request, true);
             s->lifecycle.start(now(), s->timeout_ms);
             if (s->timeout_ms) timer(s, TimerKind::deadline, s->timeout_ms);
+#ifdef PAL_FORK_IMAGE
+            if (s->delegated) { watch_receipt(s); return; }
+#endif
             s->waiter = std::thread([this, s] {
                 const int error = observe_exit(s->pid);
                 executor->dispatch(ff::task_wrapper_sbo([this, s, error]() noexcept {
@@ -440,12 +631,17 @@ struct Engine::Impl {
                     if (error) s->error = "waitid failed: " + std::to_string(error);
                     s->exit_seen = true;
                     // Retain the unreaped leader while retiring any surviving group members.
-                    signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL);
+                    signal_job(s, SIGKILL);
                     settle(s);
                 }));
             });
         } catch (...) {
-            signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL);
+            signal_job(s, SIGKILL);
+#ifdef PAL_FORK_IMAGE
+            if (s->delegated) {
+                s->release_job();
+            } else
+#endif
             reap_child(s->pid);
             if (child.output >= 0) ::close(child.output);
             if (child.error >= 0) ::close(child.error);
@@ -459,14 +655,22 @@ struct Engine::Impl {
         s->lifecycle.stop();
         cancel_timer(s, TimerKind::watch);
         if (s->reason.empty()) s->reason = "cancelled";
-        signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGTERM);
+#ifdef PAL_FORK_IMAGE
+        if (s->pid < 0) return; // pending admission observes cancellation before sending
+#endif
+        signal_job(s, SIGTERM);
         try { timer(s, TimerKind::kill, 1000); }
-        catch (...) { signal_child(s->pid, s->tty && s->output ? s->output->fd : -1, SIGKILL); }
+        catch (...) { signal_job(s, SIGKILL); }
     }
     void settle(const std::shared_ptr<Session>& s) {
         if (s->settled || !s->exit_seen || s->output || s->errors) return;
         try {
+#ifdef PAL_FORK_IMAGE
+            if (s->delegated && !s->confirmed) { finish_process(s); return; }
+            const auto status = s->delegated ? s->child_status : reap_child(s->pid);
+#else
             const auto status = reap_child(s->pid);
+#endif
 #ifdef _WIN32
             s->signal = 0; s->returncode = status;
 #else
@@ -474,6 +678,9 @@ struct Engine::Impl {
             s->returncode = s->signal ? -s->signal : WEXITSTATUS(status);
 #endif
         } catch (const std::exception& e) { s->error = e.what(); }
+        finish_process(s);
+    }
+    void finish_process(const std::shared_ptr<Session>& s) {
         s->settled = true;
         auto* awaitable = std::exchange(s->awaitable, nullptr);
         if (awaitable) {
@@ -545,8 +752,40 @@ struct Engine::Impl {
 
 thread_local Engine::Impl* Engine::Impl::delivering = nullptr;
 
-Engine::Engine(unsigned capacity, id_t first, id_t end, std::string directory)
-    : impl_(std::make_unique<Impl>(capacity, first, end, std::move(directory))) {}
+unsigned Engine::bash_mode(bool local) {
+#if defined(__linux__) || defined(PAL_FORK_IMAGE)
+    const char* setting = std::getenv("PAL_SHELL_BASH_POOL");
+    if (setting && *setting && setting[0] >= '0' && setting[0] <= '4' && !setting[1]) {
+        if (*setting == '0' || !local) return 0;
+#ifndef PAL_FORK_IMAGE
+        return unsigned(*setting - '0');
+#endif
+    } else if (setting && *setting && std::string_view(setting) != "demand") {
+        throw std::invalid_argument("PAL_SHELL_BASH_POOL must be 0..4 or demand");
+    }
+#ifdef PAL_FORK_IMAGE
+#ifdef __APPLE__
+    if (setting && std::string_view(setting) == "demand" && BashPool::compatible()) return BashPool::demand;
+#else
+    int probe = syscall(SYS_pidfd_open, getpid(), 0);
+    if (probe >= 0) {
+        const auto rc = syscall(SYS_pidfd_send_signal, probe, 0, nullptr, 1U << 2);
+        const bool supported = rc == 0 || errno == ESRCH;
+        ::close(probe);
+        if (supported && access("/proc/self/fd", X_OK) == 0 && BashPool::compatible())
+            return setting && *setting && *setting != 'd' ? unsigned(*setting - '0') : BashPool::demand;
+    }
+#endif
+#endif
+    if (setting && *setting) throw std::runtime_error("Bash fork backend unavailable");
+#else
+    (void)local;
+#endif
+    return 0;
+}
+
+Engine::Engine(unsigned capacity, id_t first, id_t end, std::string directory, unsigned warm_bash)
+    : impl_(std::make_unique<Impl>(capacity, first, end, std::move(directory), warm_bash)) {}
 Engine::~Engine() = default;
 void Engine::bind(std::function<void(const Event&)> notifier) {
     std::lock_guard<std::mutex> lock(impl_->ingress);

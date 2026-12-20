@@ -11,11 +11,18 @@ namespace portal::pal_shell {
 struct Child {
     pid_t pid = -1;
     int output = -1, error = -1;
+#ifdef PAL_FORK_IMAGE
+    int custody = -1, job_fd = -1, parent_fd = -1;
+#endif
 };
 // The caller keeps the leader unreaped until all signalling is finished.
 Child spawn_child(const std::string& shell, const std::string& command,
                   const std::string& cwd, bool tty, int stdout_fd, int stderr_fd,
-                  bool capture = false, bool allow_privilege = false, int stdin_fd = -1);
+                  bool capture = false, bool allow_privilege = false, int stdin_fd = -1
+#ifndef _WIN32
+                  , int startup_fd = -1, int image_fd = -1
+#endif
+                  );
 #ifdef _WIN32
 int read_child_pipe(int fd, char* bytes, std::size_t size);
 #endif

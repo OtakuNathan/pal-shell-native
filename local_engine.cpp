@@ -156,7 +156,8 @@ int main(int argc, char** argv) {
         if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) throw std::runtime_error("cannot protect control socket");
         std::signal(SIGPIPE, SIG_IGN);
         Replies replies(fd);
-        Engine engine(capacity, first, end, output);
+        const unsigned warm_bash = scope == "resident" ? Engine::bash_mode(true) : 0;
+        Engine engine(capacity, first, end, output, warm_bash);
         Controller controller(engine);
         engine.bind([&](const Event& event) {
             try {

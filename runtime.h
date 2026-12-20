@@ -21,8 +21,9 @@ struct Event {
 // The caller owns the engine; OS and session state belong to its reactor.
 class Engine {
 public:
+    static unsigned bash_mode(bool local);
     explicit Engine(unsigned completed_capacity, id_t first_id = 0, id_t end_id = 0,
-                    std::string output_dir = {});
+                    std::string output_dir = {}, unsigned warm_bash = 0);
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;

@@ -19,3 +19,9 @@ Native shell sources were extracted from Pal commit
 `da16c294f143d040f3bfc064411c4244156cefeb`, Copyright (c) 2026 Nathan Wu,
 under the MIT license. Pal's Python host adapter and integration tests remain
 in [Pal](https://github.com/OtakuNathan/Pal/tree/main/native/shell_runtime).
+
+The optional Linux Bash backend also uses local Lease and Jacquard headers
+and the host Bash loadable builtin headers. The tested revisions are Lease
+`f99738a73fdfef0fcd3684b6e63e746273283345` and Jacquard
+`1a5176486bb1bb6396ec03733e823d937f370933`. The worker embeds its own
+builtin and requires the matching host Bash executable at runtime.
