@@ -9,7 +9,7 @@ on:
       pal_ref:
         description: 'Published Pal revision matching the exported file engine (source hashes are checked)'
         required: false
-        default: '34a31636caba7f3433d3c62051c8b39a76cec5bd'
+        default: '59548bead762f51f61f7d3145f8e71aa1e74f579'
 permissions:
   contents: read
 jobs:
@@ -71,7 +71,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: OtakuNathan/Pal
-          ref: ${{ inputs.pal_ref || '34a31636caba7f3433d3c62051c8b39a76cec5bd' }}
+          ref: ${{ inputs.pal_ref || '59548bead762f51f61f7d3145f8e71aa1e74f579' }}
           path: .pal
       - run: python -m pip install . './.pal[test]'
         env:
@@ -146,7 +146,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: OtakuNathan/Pal
-          ref: ${{ inputs.pal_ref || '34a31636caba7f3433d3c62051c8b39a76cec5bd' }}
+          ref: ${{ inputs.pal_ref || '59548bead762f51f61f7d3145f8e71aa1e74f579' }}
           path: .pal
       - run: python -m pip install ./.pal
       - uses: actions/download-artifact@v4

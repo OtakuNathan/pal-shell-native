@@ -96,7 +96,8 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(invalid.ok)
         self.assertIn("do not replay the command", invalid.invocation_result.recovery_hint)
         metadata = json.loads(invalid.llm_text.rsplit('Tool result metadata: ', 1)[1])
-        self.assertEqual(metadata['recovery'], invalid.invocation_result.recovery_hint)
+        self.assertEqual(metadata['error_code'], 'invalid_session')
+        self.assertEqual(invalid.llm_text.count(invalid.invocation_result.recovery_hint), 1)
         self.assertIn('invalid_session', invalid.llm_text)
 
     async def test_empty_live_result_keeps_status_without_spilling(self):

@@ -104,8 +104,8 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("invalid_session", stale.text)
         metadata = json.loads(stale.llm_text.rsplit("Tool result metadata: ", 1)[1])
         self.assertEqual(metadata["effect"], "not_started")
-        self.assertIn("do not replay the command", metadata["recovery"])
-        self.assertIn("output snapshot", metadata["recovery"])
+        self.assertIn("do not replay the command", stale.llm_text)
+        self.assertIn("output snapshot", stale.llm_text)
 
     async def test_session_preconditions_reject_without_stopping_live_command(self):
         started = await self.tool("prototype_run_shell", cmd="sleep 60", wait_ms=0)
