@@ -13,7 +13,7 @@ import weakref
 from uuid import uuid4
 
 from .adapter import ShellRuntime, ShellRejected, Completion, TERMINAL
-from pal_shell_contracts import RemoteFailure
+from pal_shell_contracts import RemoteFailure, account_home, expand_account_path
 from pal_shell_contracts.remote_lifecycle import can_adopt, poll_decision, snapshot_is_older
 from .recovery import LOGGER, retry_read
 
@@ -330,7 +330,7 @@ class ShellRouter(ShellRuntime):
             raise RemoteFailure('backend_unavailable', 'Local privilege worker generation changed')
         if route.get('target') != 0:
             raise RemoteFailure('privilege_unconfigured', 'Local privilege must resolve to target 0')
-        cwd = os.path.abspath(os.path.expanduser(kwargs.get('cwd') or os.getcwd()))
+        cwd = os.path.abspath(expand_account_path(kwargs.get('cwd') or account_home()))
         result = await self.privileged(route['target'], 'sudo', cmd=cmd,
             delivery_context=delivery_context, target_route=route, local_privilege=True,
             **{**kwargs, 'cwd': cwd})

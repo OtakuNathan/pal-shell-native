@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 from uuid import uuid4
 
+from pal_shell_contracts import account_home
 from pal_shell_contracts.package_layout import packaged_engine, platform_key
 
 from . import local_wire
@@ -89,7 +90,7 @@ def _command(number, operation, args, approval, epoch):
     value = {"request": number, "operation": operation}
     if operation == "run":
         shell, text, cwd, tty, wait, timeout, stdin = args
-        value.update(shell=shell, text=text, cwd=cwd or os.getcwd(),
+        value.update(shell=shell, text=text, cwd=cwd or account_home(),
                      tty=tty, wait=wait, timeout=timeout, has_stdin=stdin is not None,
                      stdin=stdin if stdin is not None else b"", authorized=approval is not None,
                      approval=approval or b"", epoch=epoch)

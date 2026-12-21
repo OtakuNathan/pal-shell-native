@@ -7,10 +7,28 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import tomllib
 from typing import Protocol
+
+
+def account_home() -> str:
+    """The invoking account's home directory, independent of a private HOME."""
+    try:
+        import pwd
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except (ImportError, KeyError, OSError):
+        home = ''
+    return home or os.path.expanduser('~')
+
+
+def expand_account_path(value: str) -> str:
+    """Expand a leading ~ to the account home, matching the documented cwd rule."""
+    if value == '~' or value.startswith('~/'):
+        return account_home() + value[1:]
+    return os.path.expanduser(value)
 
 
 @dataclass(frozen=True)

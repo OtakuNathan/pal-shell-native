@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import threading
 
-from pal_shell_contracts import RemoteFailure
+from pal_shell_contracts import RemoteFailure, expand_account_path
 from .local_engine import LocalEngine
 
 TERMINAL = frozenset({"exited", "cancelled", "timed_out", "failed"})
@@ -131,7 +131,7 @@ class ShellRuntime:
         result = None
         try:
             result = await self._request(
-                "run", shell, cmd, os.path.expanduser(cwd), tty,
+                "run", shell, cmd, expand_account_path(cwd), tty,
                 (1000 if tty else 300000) if wait_ms is None else wait_ms,
                 0 if timeout_ms is None else timeout_ms, stdin, turn=turn_id,
             )
