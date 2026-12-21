@@ -13,6 +13,10 @@ Attaching replaces Pal's built-in shell through the generic execution extension
 port. Detaching restores the built-in shell after outstanding work is settled.
 Installing the wheel alone does not activate Native shell.
 
+After a sidecar crash, recovery closes settled remote file scopes and preserves
+the operation ledger. Read a file again before editing it. Pending or unresolved
+file operations still require reconciliation. Recovery never resubmits a command.
+
 ## Literal standard input
 
 `run_shell` shares `cmd`, `cwd`, `target`, `stdin`, and `timeout_ms` with Pal's

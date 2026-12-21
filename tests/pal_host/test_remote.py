@@ -476,6 +476,70 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(pending, return_exceptions=True)
             await second.close()
 
+    async def test_crash_recovery_retires_settled_reads_without_replaying_them(self):
+        from pal_shell_native.resident_state import FileCheckpoint
+
+        path = self.path / 'proof'
+        path.write_text('before\n')
+        async def read_and_commit():
+            call = new_tool_call(name='read_file', args={'target': 1, 'file_path': str(path)})
+            read = await self.runtime.execute_tool_async(call, turn_id='origin')
+            self.assertTrue(read.ok, read.llm_text)
+            self.runtime.commit_tool_delivery(turn_id='origin', context_delivery=read.context_delivery,
+                                              result_id=call.call_id)
+            await self.runtime.acknowledge_tool_result_async(call.call_id, 'origin')
+
+        await read_and_commit()
+        store = FileCheckpoint(self.path)
+        files = self.owner.files
+        original = files.snapshot()
+        store.save(original)
+        key, old = next(iter(original['scopes'].items()))
+        self.assertTrue(old['live'])
+        with self.assertRaisesRegex(ValueError, "Reconcile"):
+            store.validate_transfer(original)
+        # Like the sidecar constructor, restore before entering the RPC loop.
+        await asyncio.to_thread(store.restore, files)
+        retired = files.scopes[key]
+        self.assertTrue(retired['closed'])
+        self.assertFalse(retired['live'])
+        self.assertEqual(retired['revision'], old['revision'] + 1)
+        self.assertIn(old['scope'], files.deferred_closures)
+        self.assertEqual(files.calls, original['calls'])
+        self.assertEqual(store.load(), original)
+        store.save(files.snapshot())
+        await asyncio.to_thread(store.restore, files)
+        retired = files.scopes[key]
+        self.assertEqual(retired['revision'], old['revision'] + 1)
+        self.assertIn(old['scope'], files.deferred_closures)
+        edit = await self.tool('edit_file', target=1, file_path=str(path),
+                               edits=[{'old_string': 'before', 'new_string': 'after'}])
+        self.assertFalse(edit.ok)
+        self.assertEqual(path.read_text(), 'before\n')
+        await asyncio.gather(*tuple(files.tasks))
+        self.assertFalse(files.deferred_closures)
+        self.assertEqual(retired['acked'], retired['revision'])
+        self.assertNotEqual(files.scopes[key]['scope'], old['scope'])
+        await read_and_commit()
+        edit = await self.tool('edit_file', target=1, file_path=str(path),
+                               edits=[{'old_string': 'before', 'new_string': 'after'}])
+        self.assertTrue(edit.ok, edit.llm_text)
+        self.assertEqual(path.read_text(), 'after\n')
+
+    async def test_crash_recovery_refuses_unsettled_file_work(self):
+        from pal_shell_native.resident_state import FileCheckpoint
+
+        store = FileCheckpoint(self.path)
+        for pending, unresolved in ((['op'], {}), ([], {'op': {'action': 'edit'}})):
+            row = dict(target=1, revision=1, scope='old', epoch='e', binding='b', worker_id='w',
+                       lifetime='l', live={}, pending=pending, unresolved=unresolved, closed=False)
+            original = {'scopes': {'a': row}, 'calls': {}}
+            store.save(original)
+            with self.assertRaisesRegex(ValueError, 'Reconcile'):
+                store.restore(self.owner.files)
+            self.assertEqual(store.load(), original)
+            self.assertFalse(self.owner.files.scopes)
+
     async def test_cwd_home_expands_at_execution_endpoint(self):
         import os
         import pwd

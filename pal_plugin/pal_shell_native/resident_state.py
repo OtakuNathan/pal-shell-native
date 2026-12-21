@@ -63,9 +63,17 @@ class FileCheckpoint:
         snapshot = self.load()
         if snapshot is None:
             return
-        # A new facet owns a fresh scope. Never regrant historical read authority.
-        self.validate_transfer(snapshot)
+        # Recovery owns the old checkpoint. Unlike offline transfer it can
+        # retire settled reads, but must never discard an in-flight operation.
+        scopes = snapshot["scopes"].values()
+        if any(row["pending"] or row["unresolved"] for row in scopes):
+            raise ValueError("Reconcile pending or unresolved remote file operations before recovery")
+        if any(row["closed"] and row["live"] for row in scopes):
+            raise ValueError("Closed remote file scope still contains live authority")
         files.restore(snapshot)
+        # Retain call IDs, worker bindings and revisions. A new facet cannot
+        # inherit the prior session's edit authority, even for the same lifetime.
+        files.retire_scope()
 
 
 def transfer_offline_copy(root: Path):

@@ -26,6 +26,7 @@ class RemoteFiles:
         self.calls = {}
         self.locks = {}
         self.tasks = set()
+        self.deferred_closures = {}
         self.histories = {}
         self.history_refs = {}
         self.handed_off = False
@@ -219,6 +220,14 @@ class RemoteFiles:
             raise ToolRejectedError('File tools require a logical context', error_code='missing_execution_lifetime')
         lifetime = self.lifetime_for(runtime, turn)
         epoch = metadata['runtime_epoch']
+        # A synchronous sidecar constructor has no event loop. Flush old
+        # tombstones only when this same worker is used again, never by
+        # opening connections to every historical target during startup.
+        for scope, retired in tuple(self.deferred_closures.items()):
+            if (retired['target'], retired['worker_id'], retired['binding'], retired['epoch']) == (
+                    route['target'], route['worker_id'], route['binding'], epoch):
+                self._schedule_sync(retired)
+                del self.deferred_closures[scope]
         key = json.dumps([route['binding'], epoch, lifetime])
         state = self.scopes.get(key)
         if state is not None and state['closed'] and not state['unresolved']:
@@ -356,11 +365,16 @@ class RemoteFiles:
             try:
                 async with self.locks.setdefault(state['scope'], asyncio.Lock()):
                     await self._sync(state)
-            except Exception:
+            except (RemoteFailure, OSError):
                 pass  # Keep the revision dirty; writes cannot bypass _sync.
+            finally:
+                if state['closed'] and state.get('acked', -1) != state['revision']:
+                    self.deferred_closures[state['scope']] = state
         try:
             task = asyncio.get_running_loop().create_task(flush())
         except RuntimeError:
+            if state['closed']:
+                self.deferred_closures[state['scope']] = state
             return
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
@@ -397,9 +411,16 @@ class RemoteFiles:
 
     def restore(self, value):
         self.validate_snapshot(value)
+        self.deferred_closures.clear()
         self.scopes = deepcopy(value.get('scopes', {}))
         self.calls = deepcopy(value.get('calls', {}))
         for state in self.scopes.values():
+            # A closed scope cannot be reopened. Preserve its confirmed
+            # retirement, or retry it on the next matching worker connection.
+            if state['closed']:
+                if state.get('acked', -1) != state['revision']:
+                    self.deferred_closures[state['scope']] = state
+                continue
             # Restore cannot assume that any prior ACK is still current.
             state['acked'] = -1
 
