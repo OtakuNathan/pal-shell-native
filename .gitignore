@@ -1,5 +1,7 @@
 /build/
+/build-*/
 /dist/
+/*.spec
 /wheelhouse/
 /.venv/
 __pycache__/
