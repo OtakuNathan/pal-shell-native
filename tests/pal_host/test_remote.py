@@ -478,14 +478,23 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cwd_home_expands_at_execution_endpoint(self):
         import os
+        import pwd
+        from types import SimpleNamespace
         from unittest.mock import patch
-        for target in (0, 1):
-            home = self.path / f'home-{target}'
+
+        # The plugin and loopback worker share a process but represent distinct accounts.
+        local = self.path / 'local'
+        remote = self.path / 'remote'
+        for home in (local, remote):
             (home / 'workspace').mkdir(parents=True)
-            with patch.dict(os.environ, {'HOME': str(home)}):
-                result = await self.tool('run_shell', target=target, cwd='~/workspace', cmd='pwd')
-            self.assertTrue(result.ok, result.llm_text)
-            self.assertIn(str(home / 'workspace'), result.llm_text)
+        with patch.dict(os.environ, HOME=str(self.path)), \
+                patch('pal_shell_contracts.account_home', return_value=str(local)), \
+                patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(remote))):
+            for target, home in enumerate((local, remote)):
+                with self.subTest(target=target):
+                    result = await self.tool('run_shell', target=target, cwd='~/workspace', cmd='pwd -P')
+                    self.assertTrue(result.ok, result.llm_text)
+                    self.assertIn(str((home / 'workspace').resolve()), result.llm_text)
 
     async def test_remote_running_sessions_allow_same_target_local_and_other_slot(self):
         from dataclasses import replace

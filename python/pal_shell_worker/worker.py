@@ -20,18 +20,10 @@ import _pal_shell_rpc as wire
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from . import PROTOCOL_VERSION
+from .environment import expand_account_path
 from .metadata import probe, shell_info
 from .protocol import (RemoteError, TERMINAL, OUTPUT_BYTES, RETAINED_BYTES, CHUNK_BYTES,
                        auth_message, canonical, decode, encode, digest, integer, text)
-
-
-def _account_home() -> str:
-    """The worker account's home; launchd and other services may start elsewhere."""
-    try:
-        import pwd
-        return pwd.getpwuid(os.getuid()).pw_dir or os.path.expanduser('~')
-    except (ImportError, KeyError, OSError):
-        return os.path.expanduser('~')
 
 
 @dataclass(frozen=True)
@@ -366,7 +358,7 @@ class Worker:
             if op.method == 'submit':
                 stdin = args.get('stdin')
                 result = await self._native('run_limited_with_stdin' if stdin is not None else 'run_limited',
-                    self.config.shell, args['cmd'], os.path.expanduser(args.get('cwd', '')) or _account_home(),
+                    self.config.shell, args['cmd'], expand_account_path(args.get('cwd') or '~'),
                     args.get('tty', False), args['wait_ms'], args.get('timeout_ms') or 0, 0, self.config.output_limit,
                     *((stdin,) if stdin is not None else ()))
                 if result.get('output_id'):

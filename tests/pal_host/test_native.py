@@ -153,11 +153,14 @@ class NativeShellTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_pipeline_ignoring_term_preserves_output(self):
         pidfile = self.root / "pid"
-        source = (f"import os,pathlib,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
-                  f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()));print('partial');time.sleep(60)")
-        result = await self.runtime.run(python(source) + " | cat", wait_ms=0)
+        source = ("import os,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+                  "print(os.getpid(), 'partial');time.sleep(60)")
+        # Publish readiness only after the downstream process has forwarded the line.
+        sink = ('read pid line; echo "$line"; '
+                f'echo "$pid" > {shlex.quote(str(pidfile))}; cat')
+        result = await self.runtime.run(python(source) + " | { " + sink + "; }", wait_ms=0)
         sid = result["session_id"]
-        await until(pidfile.exists)
+        await until(lambda: pidfile.exists() and pidfile.stat().st_size > 0)
         pid = int(pidfile.read_text())
         await self.runtime.terminate(sid)
         await self.runtime.terminate(sid)

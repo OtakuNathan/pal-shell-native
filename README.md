@@ -20,6 +20,12 @@ built-in shell. `target` defaults to `0` (local); the built-in backend rejects
 other targets before execution. Native also retains its session and privilege
 options, including `tty`, `wait_ms`, and `sudo`.
 
+Ordinary commands with omitted or empty `cwd` start in the execution account's
+home. On POSIX, explicit `cwd` values of `~` and `~/…` use that account's home
+even when the service has a private `HOME`. This applies before privilege
+approval too. It does not rewrite the command text or the child environment.
+Relative paths remain relative to the worker's working directory.
+
 ```json
 {"cmd": "python3 -", "target": 0, "stdin": "print('hello')\n"}
 ```

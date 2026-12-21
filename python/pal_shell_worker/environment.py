@@ -1,8 +1,26 @@
-"""Restore the caller's loader environment before a bundled worker spawns tools."""
+"""Worker account paths and subprocess environment."""
 from __future__ import annotations
 
 import os
 import sys
+
+
+def _account_home() -> str:
+    """The worker account's home; launchd and other services may start elsewhere."""
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_dir or os.path.expanduser('~')
+    except (ImportError, KeyError, OSError):
+        return os.path.expanduser('~')
+
+
+def expand_account_path(value: str) -> str:
+    """Resolve the worker's own tilde independently of a service's private HOME."""
+    if value == '~':
+        return _account_home()
+    if value.startswith('~/'):
+        return _account_home().rstrip('/') + value[1:]
+    return os.path.expanduser(value)
 
 
 def restore_subprocess_environment() -> None:

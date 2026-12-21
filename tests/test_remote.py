@@ -59,6 +59,48 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
     async def query(self, oid, client=None):
         return await (client or self.client).request('query', {'operation_id': oid, 'wait_ms': 5000}, timeout_ms=6000)
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX account home')
+    async def test_worker_cwd_uses_account_home_despite_private_home(self):
+        import pwd
+        from unittest.mock import patch
+
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        with patch.dict(os.environ, HOME=str(self.path)):
+            for cwd, expected in ((None, home), ('', home), ('~', home), ('~/.', home),
+                                  (str(self.path), self.path.resolve()), ('.', Path.cwd())):
+                with self.subTest(cwd=cwd):
+                    oid = uuid4().hex
+                    args = {'operation_id': oid, 'cmd': 'pwd -P', 'wait_ms': 5000}
+                    if cwd is not None:
+                        args['cwd'] = cwd
+                    await self.client.request('submit', args)
+                    result = (await self.query(oid))['result']
+                    self.assertEqual(result['returncode'], 0, result)
+                    chunk = await self.client.request('output', {
+                        'snapshot': result['snapshot'], 'stream': 'stdout'})
+                    await self.client.request('release', {'output_id': result['output_id']})
+                    self.assertEqual(chunk['data'], os.fsencode(expected) + b'\n')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux management')
+    async def test_approval_binds_explicit_tilde_to_worker_account(self):
+        import pwd
+        from dataclasses import replace
+        from unittest.mock import AsyncMock, patch
+
+        self.worker.config = replace(self.worker.config, management_helper='/usr/bin/true',
+                                     management_actions=('shell_command',))
+        status = AsyncMock(return_value={'ok': True, 'allowed_actions': ['shell_command']})
+        with patch.dict(os.environ, HOME=str(self.path)), \
+                patch('pal_shell_worker.privilege.management_status', status):
+            prepared = await self.client.request('prepare_privileged', {
+                'operation_id': uuid4().hex, 'action': 'sudo', 'target': 1,
+                'cmd': 'pwd', 'cwd': '~/work', 'wait_ms': 0})
+        self.assertEqual(prepared['state'], 'approval_required')
+        expected = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, 'work')
+        normalized = prepared['normalized_args']
+        self.assertEqual(normalized['cwd'], expected)
+        self.assertEqual(normalized['management']['cwd'], expected)
+
     async def test_literal_stdin_roundtrip_replay_and_conflict(self):
         info = await self.client.request('metadata', {})
         self.assertEqual(info['stdin_version'], 1)
