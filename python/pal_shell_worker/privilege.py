@@ -14,7 +14,7 @@ import subprocess
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .environment import expand_account_path
-from .protocol import RemoteError, canonical, text, TERMINAL
+from .protocol import RemoteError, canonical, digest, text, TERMINAL
 
 
 def trusted_executable(path):
@@ -118,8 +118,8 @@ async def execute_privileged(worker, op):
 async def handle_privileged(worker, method, args):
     if os.name == 'nt':
         raise RemoteError('management_unsupported', 'Windows target does not support power or privilege management')
-    if method == 'prepare_privileged':
-        params = {k: v for k, v in args.items() if k != 'operation_id'}
+    if method in {'preview_privileged', 'prepare_privileged'}:
+        params = {k: v for k, v in args.items() if k not in {'operation_id', 'expected_intent'}}
         action = params.get('action')
         if action not in {'sudo', 'shutdown'} or set(params) - {'action', 'target', 'cmd', 'cwd', 'wait_ms', 'timeout_ms', 'protected_machine_id', 'stdin'}:
             raise RemoteError('invalid_request', 'Unsupported privilege request')
@@ -163,10 +163,21 @@ async def handle_privileged(worker, method, args):
                 raise RemoteError('management_upgrade_required', 'Upgrade the protected management helper for scheduled shutdown receipts (requires systemd-run)')
         if params.get('stdin') is not None and await privileged_stdin_version(worker) != 1:
             raise RemoteError('stdin_unsupported', 'Update the worker and protected helper to support stdin')
-        op, fresh = worker._record(args.get('operation_id'), 'privileged', params)
+        # Preview allocates no operation, nonce or authorization. After the
+        # user answers, repeat all policy checks and normalization above.
+        oid = text(args.get('operation_id'), 'operation_id', limit=128)
+        intent = {'protocol': 'pal-shell-intent.v1', 'worker_id': worker.config.worker_id,
+                  'client_id': worker.config.client_id, 'runtime_epoch': worker.epoch,
+                  'operation_id': oid, 'target': params['target'], 'fingerprint': digest(['privileged', params])}
+        if method == 'preview_privileged':
+            return {'intent': intent, 'normalized_args': params}
+        reviewed = 'expected_intent' in args
+        if reviewed and (args['expected_intent'] != intent or oid in worker.operations):
+            raise RemoteError('approval_invalid', 'Operation changed or was already prepared. Request a fresh review.')
+        op, fresh = worker._record(oid, 'privileged', params)
         if fresh:
             op.state = 'approval_required'
-            op.nonce, op.expires_at = secrets.token_hex(32), time.time() + 600
+            op.nonce, op.expires_at = secrets.token_hex(32), time.time() + (60 if reviewed else 600)
             if sys.platform.startswith('linux') or params.get('stdin') is not None:
                 from .management import MAX_ENVELOPE_BYTES
                 envelope = {'approval': approval_payload(worker, op), 'args': params, 'signature': '0' * 128}

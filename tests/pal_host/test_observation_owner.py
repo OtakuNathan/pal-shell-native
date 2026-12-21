@@ -84,6 +84,28 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
     def state(self):
         return self.memory.active_l1_turn('t').metadata['observation_coverage'][NAMESPACE]
 
+    async def test_resident_wait_expired_offers_session_controls(self):
+        from pal_shell_native.native_tools import ResidentShell
+        delivered = asyncio.get_running_loop().create_future()
+
+        async def offer(text):
+            delivered.set_result(text)
+            return 1
+
+        self.owner.sessions[7]['resident_observation'] = offer
+        self.publish()
+        await self.prepared()
+        observer = asyncio.create_task(ResidentShell._observe(SimpleNamespace(runtime=self.runtime)))
+        try:
+            text = await asyncio.wait_for(delivered, 2)
+            self.assertIn('Shell wake event', text)
+            self.assertIn('extend_shell_session', text)
+            self.assertIn('terminate_shell_session', text)
+            self.assertIn('session_id=7', text)
+        finally:
+            observer.cancel()
+            await asyncio.gather(observer, return_exceptions=True)
+
     async def test_fifty_clock_only_refreshes_are_silent_and_do_not_wake(self):
         self.obs.record(self.raw())
         self.project()

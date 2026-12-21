@@ -17,6 +17,18 @@ After a sidecar crash, recovery closes settled remote file scopes and preserves
 the operation ledger. Read a file again before editing it. Pending or unresolved
 file operations still require reconciliation. Recovery never resubmits a command.
 
+## Approval lifetime
+
+With a native presenter and a Worker advertising `privilege_preview_version=1`,
+the first RPC validates and normalizes the operation without allocating a
+Worker ticket or issuing a grant. Waiting for human input has no timer.
+After approval, the Worker repeats validation and compares the reviewed intent,
+including target, worker epoch and normalized operation fingerprint. A change
+requires a fresh approval. The single-use grant has a 60-second lifetime from
+preparation. The original turn and provider must remain active throughout.
+Older Workers use their existing finite preparation deadline. Upgrade the
+Worker as well as the plugin to enable preview.
+
 ## Literal standard input
 
 `run_shell` shares `cmd`, `cwd`, `target`, `stdin`, and `timeout_ms` with Pal's

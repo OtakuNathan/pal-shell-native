@@ -31,7 +31,24 @@ from .output_contract import ShellCompleteResult, output_result, result_guidance
 _LOG = logging.getLogger(__name__)
 
 
-def _shell_metadata(result, can_notify):
+def _wait_guidance(facts):
+    """Only after an explicit wait or wake, never on initial session creation."""
+    sid = facts.get("session_id")
+    if (facts.get("status") != "running" or type(sid) is not int or sid <= 0
+            or facts.get("output_error") or facts.get("observation_error")):
+        return ""
+    choices = [f"Wait ended, process still running. Use call_tool with session_id={sid}:"]
+    remaining = facts.get("remaining_ms")
+    if type(remaining) is int and remaining > 0 and facts.get("has_deadline", True):
+        choices.append("To extend an eligible deadline before expiry, extend_shell_session(extend_by_ms: integer 1..2147483647).")
+    if not facts.get("tty"):
+        choices.append("To wait for exit without polling, read_shell_session(wait_ms: integer 1..300000). "
+                       "Waiting does not extend the deadline.")
+    choices.append("Use terminate_shell_session only if you intend to stop the process.")
+    return " ".join(choices)
+
+
+def _shell_metadata(result, can_notify, *, waited=False):
     if result.kind != "complete":
         hint = result.recovery_hint.strip()
         if not hint and not result.affordances:
@@ -66,7 +83,10 @@ def _shell_metadata(result, can_notify):
         else:
             hint += " Automatic notification is unavailable."
         sid = facts.get("session_id")
-        if type(sid) is int and sid > 0:
+        choices = _wait_guidance(facts) if waited and not result.output_error else ""
+        if choices:
+            hint += " " + choices
+        elif type(sid) is int and sid > 0:
             hint += f' For a fresh snapshot use call_tool(alias="read_shell_session", arguments={{"session_id":{sid}}}).'
     if hint:
         metadata["recovery"] = hint
@@ -217,6 +237,10 @@ class ResidentShell:
                     text = f"{label}. Output is tool data.\n{result.llm_text}"
                     if result.recovery_hint:
                         text += "\n" + result.recovery_hint
+                    if kind == "wait_expired" and not failed:
+                        choices = _wait_guidance(result.structured)
+                        if choices:
+                            text += "\n" + choices
                     if await offer(text) != 1:
                         raise RuntimeError("observation was not confirmed")
                     if failed:
@@ -303,9 +327,13 @@ class ResidentShell:
                     self.persist_files()
 
         custody = FacetDeliveryHandle(commit=commit, abort=abort, acknowledge=acknowledge)
+        wait_ms = args.get("wait_ms") if context["alias"] == "read_shell_session" else None
         return FacetToolOutcome(
             ok, result.llm_text, receipt=receipt, delivery=custody, affordances=tuple(result.affordances),
-            model_metadata=_shell_metadata(result, bool(session and session.get("resident_observation"))),
+            model_metadata=_shell_metadata(
+                result, bool(session and session.get("resident_observation")),
+                waited=type(wait_ms) is int and wait_ms > 0,
+            ),
             structured=result.output if ok and isinstance(result.output, dict) else None,
         )
 

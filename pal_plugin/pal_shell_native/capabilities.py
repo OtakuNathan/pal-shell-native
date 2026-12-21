@@ -273,7 +273,8 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
         guidance=ToolGuidance(
             search_domain="shell",
             search_domain_description="Shell command execution and retained session output.",
-            search_terms=('read', 'inspect', 'retrieve', 'output', 'stdout', 'stderr', 'progress', 'export'),
+            search_terms=('read', 'inspect', 'retrieve', 'output', 'stdout', 'stderr', 'progress', 'export',
+                          'wait', 'await', 'yield', 'completion'),
             search_objects=('session', 'sessions', 'output'),
             purpose='Read an existing shell session or retry export of retained output.', use_when='Use a returned identifier for a needed fresh snapshot or retained-output recovery. Delivery in the owning conversation updates output acknowledgement; do not poll repeatedly or rerun the command.',
             do_not_use_when="Do not invent identifiers or replay the original command to retrieve output.",

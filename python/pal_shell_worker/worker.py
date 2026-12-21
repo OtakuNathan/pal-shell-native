@@ -398,7 +398,7 @@ class Worker:
                     self.management_probe = await management_status(self)
             active = sum(item['event']['status'] not in TERMINAL for item in self.outputs.values())
             return {**self.info, 'worker_id': self.config.worker_id, 'runtime_epoch': self.epoch,
-                    'file_protocol_version': 1,
+                    'file_protocol_version': 1, 'privilege_preview_version': 1,
                     'stdin_version': getattr(native, 'STDIN_VERSION', 0),
                     'privilege_gate_version': native.PRIVILEGE_GATE_VERSION,
                     'observation_methods': ['observe'],
@@ -562,7 +562,7 @@ class Worker:
                 self.events.pop(nid, None)
                 self.reservations.discard(self.native_owners.pop(nid, ''))
             return {'status': 'output_released'}
-        if method in {'prepare_privileged', 'commit_privileged'}:
+        if method in {'preview_privileged', 'prepare_privileged', 'commit_privileged'}:
             from .privilege import handle_privileged
             return await handle_privileged(self, method, args)
         raise RemoteError('unknown_method', 'Unknown worker operation')

@@ -32,6 +32,28 @@ class NativeContractTests(unittest.TestCase):
                             'tty': True, 'has_wake': True, 'remaining_ms': 50,
                         }), [])
 
+    def test_wait_choices_are_scoped_to_live_waits(self):
+        from pal_shell_native.native_tools import _shell_metadata, _wait_guidance
+        from pal_shell_native.output_contract import ShellCompleteResult, EffectOutcome
+        facts = dict(session_id=7, status='running', remaining_ms=87182, watching=True, tty=False)
+        result = ShellCompleteResult(output={}, effect=EffectOutcome.APPLIED, llm_text='', shell_metadata=facts)
+        first = _shell_metadata(result, True)['recovery']
+        self.assertIn('fresh snapshot', first)
+        self.assertNotIn('extend_shell_session', first)
+        self.assertNotIn('terminate_shell_session', first)
+        waited = _shell_metadata(result, True, waited=True)['recovery']
+        self.assertIn('session_id=7', waited)
+        self.assertIn('extend_shell_session(extend_by_ms: integer 1..2147483647)', waited)
+        self.assertIn('read_shell_session(wait_ms: integer 1..300000)', waited)
+        self.assertIn('terminate_shell_session', waited)
+        for remaining in (0, None):
+            self.assertNotIn('extend_shell_session', _wait_guidance(dict(facts, remaining_ms=remaining)))
+        self.assertNotIn('extend_shell_session', _wait_guidance(dict(facts, has_deadline=False)))
+        self.assertNotIn('read_shell_session', _wait_guidance(dict(facts, tty=True)))
+        for status in ('exited', 'timed_out', 'cancelled', 'terminating', 'failed'):
+            self.assertEqual(_wait_guidance(dict(facts, status=status)), '')
+        self.assertEqual(_wait_guidance(dict(facts, output_error='unavailable')), '')
+
     def test_failed_output_has_bound_recovery_even_after_exit(self):
         for sid in (7, 8):
             hints = session_affordances({'session_id': sid, 'status': 'exited', 'output_error': 'disk full'})

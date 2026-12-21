@@ -220,6 +220,30 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
                 'cmd': 'apt update', 'wait_ms': 0}
         with patch('pal_shell_worker.privilege.management_status', AsyncMock(return_value=status)):
             prepared = await self.client.request('prepare_privileged', args)
+            # Preview is a read. Even after a long review, no nonce or
+            # worker operation may exist before explicit preparation.
+            import time
+            preview_args = dict(args, operation_id=uuid4().hex)
+            preview = await self.client.request('preview_privileged', preview_args)
+            intent = preview['intent']
+            self.assertNotIn('expires_at', intent)
+            self.assertNotIn('nonce', intent)
+            self.assertNotIn(preview_args['operation_id'], self.worker.operations)
+            for key in ('worker_id', 'runtime_epoch', 'fingerprint', 'operation_id'):
+                with self.assertRaises(RemoteError) as refused:
+                    await self.client.request('prepare_privileged', dict(preview_args,
+                        expected_intent=dict(intent, **{key: 'changed'})))
+                self.assertEqual(refused.exception.code, 'approval_invalid')
+            self.assertNotIn(preview_args['operation_id'], self.worker.operations)
+            approved = dict(preview_args, expected_intent=intent)
+            later = time.time() + 3600
+            with patch('pal_shell_worker.privilege.time.time', return_value=later):
+                response = await self.client.request('prepare_privileged', approved)
+            self.assertEqual(response['approval']['expires_at'], later + 60)
+            self.assertEqual(response['normalized_args'], preview['normalized_args'])
+            with self.assertRaises(RemoteError):
+                await self.client.request('prepare_privileged', approved)
+            self.worker.operations.pop(preview_args['operation_id'])
         self.assertEqual(prepared['approval']['target'], 0)
         self.worker.operations.pop(args['operation_id'], None)
 

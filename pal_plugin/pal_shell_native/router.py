@@ -387,16 +387,37 @@ class ShellRouter(ShellRuntime):
             else:
                 identity = await port.call('identity', {})
                 args['protected_machine_id'] = identity['machine_identity']
+            request = {'operation_id': ticket.operation_id, **args}
+            preview = (metadata.get('privilege_preview_version') == 1
+                       and getattr(self.owner.approvals, 'supports_preview', False) is True)
+            if preview:
+                review = await self._rpc(ticket, 'preview_privileged', request)
+                intent = review['intent']
+                if (intent['protocol'] != 'pal-shell-intent.v1' or intent['operation_id'] != ticket.operation_id
+                        or intent['worker_id'] != metadata['worker_id'] or intent['runtime_epoch'] != ticket.epoch
+                        or intent['target'] != target):
+                    raise RemoteFailure('approval_invalid', 'Worker preview does not match this operation')
+                await self.owner.approvals.request(ticket.origin_turn, target, review['normalized_args'], intent)
+                if port is not self.owner.remote_port or self._closed or self.owner.closed:
+                    raise RemoteFailure('backend_unavailable', 'Approval belongs to the detached plugin generation')
+                request['expected_intent'] = intent
             self.operation_context[ticket.operation_id]['submitted'] = True
-            prepared = await self._rpc(ticket, 'prepare_privileged', {'operation_id': ticket.operation_id,
-                '_hold_output': self.owner.require_output_delivery or bool((delivery_context or {}).get('transient')), **args})
-            args = prepared.get('normalized_args', args)
-            await self.owner.approvals.request(ticket.origin_turn, target, args, prepared['approval'])
+            prepared = await self._rpc(ticket, 'prepare_privileged', {**request,
+                '_hold_output': self.owner.require_output_delivery or bool((delivery_context or {}).get('transient'))})
+            if preview:
+                grant = prepared['approval']
+                if (grant['protocol'] != 'pal-shell-approval.v1' or prepared['normalized_args'] != review['normalized_args']
+                        or any(grant.get(k) != v for k, v in intent.items() if k != 'protocol')):
+                    raise RemoteFailure('approval_invalid', 'Operation changed after review. Request a fresh approval.')
+            else:
+                # Legacy worker preparations already have a fixed expiration.
+                await self.owner.approvals.request(ticket.origin_turn, target, prepared.get('normalized_args', args), prepared['approval'])
             if port is not self.owner.remote_port:
                 raise RemoteFailure('backend_unavailable', 'Approval belongs to the detached plugin generation')
             submitted = True
             self.operation_context[ticket.operation_id]['signed'] = True
-            response = await port.call('approve', {'target': target, 'action': action, 'approval': prepared['approval']})
+            response = await port.call('approve', {'target': target, 'action': action, 'approval': prepared['approval'],
+                                                   'binding': ticket.binding})
             if action == 'shutdown':
                 if response['state'] == 'pending':
                     response = await self._rpc(ticket, 'query', {'operation_id': ticket.operation_id, 'wait_ms': 1000})

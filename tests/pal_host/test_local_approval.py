@@ -91,6 +91,51 @@ class LocalApprovalTests(unittest.IsolatedAsyncioTestCase):
                               'prepare_privileged', 'approve'])
             direct.assert_not_called()
 
+    async def test_preview_rechecks_operation_before_signing(self):
+        from pal_shell_native.native_approval import ResidentApprovals, current_request
+        from pal.execution.native_approval import Decision
+        from pal_shell_worker.protocol import digest
+        self.owner.shell = self.router
+        self.owner.approvals = ResidentApprovals(self.owner)
+        self.metadata['privilege_preview_version'] = 1
+        original = self.port.request.side_effect
+        changed = False
+        events = []
+
+        async def rpc(target, method, params, epoch, *, binding=''):
+            if method not in ('preview_privileged', 'prepare_privileged'):
+                return await original(target, method, params, epoch, binding=binding)
+            events.append(method)
+            args = {k: v for k, v in params.items() if k not in ('expected_intent', 'operation_id', '_hold_output')}
+            intent = dict(protocol='pal-shell-intent.v1', operation_id=params['operation_id'], worker_id='worker',
+                          runtime_epoch='epoch', target=0, client_id='client', fingerprint=digest(['privileged', args]))
+            if method == 'preview_privileged':
+                return dict(normalized_args=args, intent=intent)
+            self.assertEqual(params['expected_intent'], intent)
+            if changed:
+                args['cmd'] = 'changed'
+            return dict(normalized_args=args, approval=dict(intent, protocol='pal-shell-approval.v1',
+                                                           nonce='once', expires_at=1234))
+
+        async def review(prompt):
+            self.assertIsNone(prompt.expires_at)
+            self.assertIn('fixture', prompt.text)
+            events.append('review')
+            return Decision.APPROVED
+
+        self.port.request.side_effect = rpc
+        token = current_request.set(('turn', review))
+        try:
+            await self.router.run('fixture', sudo=True, turn_id='turn')
+            self.assertEqual(events, ['preview_privileged', 'review', 'prepare_privileged'])
+            changed = True
+            with self.assertRaises(RemoteFailure) as refused:
+                await self.router.run('fixture', sudo=True, turn_id='turn')
+            self.assertEqual(refused.exception.code, 'approval_invalid')
+            self.assertEqual(sum(method == 'approve' for method, _ in self.methods), 1)
+        finally:
+            current_request.reset(token)
+
     async def test_wrong_or_missing_machine_identity_never_prepares(self):
         for mismatch in ('other', None):
             self.methods.clear()
