@@ -86,6 +86,35 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def tool(self, tool_name, **args):
         return await self.runtime.execute_tool_async(new_tool_call(name=tool_name, args=args), turn_id='origin')
 
+    async def test_local_and_loopback_remote_share_one_watch_packet(self):
+        from pal_shell_native.notification import observe
+        packets = asyncio.Queue()
+
+        async def offer(text):
+            packets.put_nowait(text)
+            return 1
+
+        ids = []
+        for target in (0, 1):
+            run = await self.tool("run_shell", target=target, cmd="sleep 6", wait_ms=5)
+            self.assertTrue(run.ok, run.llm_text)
+            sid = run.structured["session_id"]
+            ids.append(sid)
+            self.owner.sessions[sid].update(resident_observation=offer,
+                                            notification_route=("tg", "chan", "chat", "thread"))
+            watch = await self.tool("call_tool", name="watch_shell_session", args={"session_id": sid, "wait_ms": 100})
+            self.assertTrue(watch.ok, watch.llm_text)
+        task = asyncio.create_task(observe(self.owner, 1))
+        try:
+            packet = await asyncio.wait_for(packets.get(), 4)
+            for sid in ids:
+                self.assertIn(f"session_id={sid}.", packet)
+            self.assertEqual(packet.count("Suggested wait_ms=200."), 2, packet)
+            self.assertTrue(packets.empty())
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def test_stdin_through_published_local_and_remote_tools(self):
         text = '中文\n\x00$HOME $(false) EOF'
         for target in (0, 1):

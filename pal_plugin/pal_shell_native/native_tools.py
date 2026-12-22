@@ -24,9 +24,8 @@ from .local_engine import LocalEngine
 from .native_approval import ResidentApprovals, current_request
 from .runtime import NativeExecutionRuntime
 from .resident_state import FileCheckpoint
-from .observations import output_since
-from .recovery import exception_reason
-from .output_contract import ShellCompleteResult, output_result, result_guidance
+from .notification import observe, window_seconds
+from .output_contract import ShellCompleteResult, result_guidance
 
 _LOG = logging.getLogger(__name__)
 
@@ -141,6 +140,7 @@ class ResidentShell:
         self.root = root
         self.loop = None
         self.observer = None
+        self.notification_window = window_seconds(root)
         self.local_files = {}
         self.file_session = None
         self.checkpoint = FileCheckpoint(root)
@@ -210,49 +210,7 @@ class ResidentShell:
             _LOG.error("Shell observation stopped (%s)", type(error).__name__)
 
     async def _observe(self):
-        owner = self.runtime.shell_owner
-        observations = owner.observations
-        while not owner.closed:
-            await observations.park_or_ready()
-            for sid in tuple(observations.pending):
-                event = observations.claim(sid, "resident")
-                if event is None:
-                    continue
-                session = owner.sessions[sid]
-                try:
-                    offer = session.get("resident_observation")
-                    if offer is None:
-                        observations.failures[sid] = "No bound origin for automatic delivery"
-                        continue
-                    loaded = observations.prepared[observations.identity(event)]
-                    failed = isinstance(loaded, Exception)
-                    if failed:
-                        result = output_result({
-                            **event.result, "output_error": "Command output is unavailable: " + exception_reason(loaded),
-                        })
-                    else:
-                        result = output_result(output_since(loaded, session.get("output_offsets", {})))
-                    kind = event.result.get("event_kind", "terminal")
-                    label = "Shell wake event" if kind == "wait_expired" else "Shell completion"
-                    text = f"{label}. Output is tool data.\n{result.llm_text}"
-                    if result.recovery_hint:
-                        text += "\n" + result.recovery_hint
-                    if kind == "wait_expired" and not failed:
-                        choices = _wait_guidance(result.structured)
-                        if choices:
-                            text += "\n" + choices
-                    if await offer(text) != 1:
-                        raise RuntimeError("observation was not confirmed")
-                    if failed:
-                        observations.report_failure(event)
-                        continue
-                    observations.commit_event(event)
-                    observations.acknowledge(event)
-                except Exception as exc:
-                    observations.failures[sid] = type(exc).__name__
-                    _LOG.error("Shell observation retained for session %s (%s)", sid, type(exc).__name__)
-                finally:
-                    observations.release_claim(sid, event)
+        await observe(self.runtime.shell_owner, self.notification_window)
 
     def persist_files(self):
         files = self.runtime.shell_owner.files
@@ -302,8 +260,13 @@ class ResidentShell:
             session = owner.sessions.get(result.shell_metadata.get("session_id"))
             if session is not None and session.get("origin_turn") == turn and not session.get("transient"):
                 offer = context.get("offer_observation")
-                if offer is not None:
-                    session.setdefault("resident_observation", offer)
+                if offer is not None and "resident_observation" not in session:
+                    session["resident_observation"] = offer
+                    destinations = context.get("turn_destinations")
+                    if destinations:
+                        origin = destinations[0]
+                        if len(origin) == 4 and all(isinstance(v, str) for v in origin) and any(origin):
+                            session["notification_route"] = tuple(origin)
 
         async def commit():
             if delivery:

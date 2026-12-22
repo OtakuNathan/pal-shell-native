@@ -465,6 +465,41 @@ before delivery and uses stable event IDs for L1 deduplication. It appends updat
 instead of editing old tool results. Output is retained under the existing bounded
 lifetime: a retired output is not evidence that its command never ran.
 
+### Resident notification timing
+
+The enhanced Shell sidecar batches ready watch reminders for the same original
+reply route, including sessions from different turns. The first ready reminder
+sets a fixed window. Later arrivals cannot postpone it. Idle sessions need no
+aggregation timer. Missing route information keeps a session separate.
+
+Set the optional window in the plugin's private `config/remote.toml` and reload
+the plugin when idle. The default is 1000 ms. Use an integer from 0 to 1000.
+Zero disables the added wait.
+
+```toml
+[observation]
+window_ms = 1000
+```
+
+A prepared completion, failure, timeout or cancellation immediately flushes its
+route with any other ready updates. A newer terminal event replaces an unsent
+reminder for that session. The window leaves five seconds for decisions before
+a finite deadline. Worker transport, output preparation, previous claims and
+Resident scheduling can add latency beyond the aggregation window.
+
+A watch is one-shot. On expiry the model sees the running time, remaining
+deadline and an optional next wait. An unchanged session suggests twice the
+last requested interval up to 60 seconds. New output or changed execution
+state resets the suggestion to five seconds. Suggestions respect the remaining
+decision time. The model may end its turn and receive completion automatically
+while the session remains watched. Waiting never implicitly extends a deadline.
+
+The sidecar lists session summaries before output and splits oversized groups at
+session boundaries to keep summaries in the Resident preview. Each member retains
+its own event identity, generation, snapshot and output cursor. Only confirmed
+delivery permits the corresponding ACK. A failed output export keeps that
+session's output available for recovery without replaying its command.
+
 Finite deadline extensions are additive and rejected at/after expiry or termination.
 No deadline returns `no_deadline`; extensions do not invent a new finite budget.
 The remote operation ID is an idempotency key: query/retry that operation after a

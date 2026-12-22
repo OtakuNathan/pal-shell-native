@@ -59,6 +59,7 @@ class ObservationOwner:
         self.owner = owner
         self.latest = {}
         self.pending = {}
+        self.received = {}
         self.claims = {}
         self.prepared = {}
         self.preparing = {}
@@ -123,6 +124,7 @@ class ObservationOwner:
             old = self.pending.get(sid)
             if old is None or event.result.get('event_sequence', 0) > old.result.get('event_sequence', 0):
                 self.pending[sid] = event
+                self.received[self.identity(event)] = asyncio.get_running_loop().time()
                 self.failures.pop(sid, None)
                 session.pop('output_failure_reported', None)
             if self.eligible(sid, claimed=True):
@@ -132,6 +134,8 @@ class ObservationOwner:
                 self.pending.pop(sid, None)
         retained = {self.identity(e) for e in self.pending.values()}
         retained.update(self.identity(e) for _, e in self.claims.values())
+        for identity in self.received.keys() - retained:
+            del self.received[identity]
         for identity in tuple(self.prepared):
             if identity not in retained:
                 dropped = self.prepared.pop(identity, None)
@@ -257,6 +261,7 @@ class ObservationOwner:
         sid, identity = event.session_id, self.identity(event)
         if self.pending.get(sid) is event:
             self.pending.pop(sid, None)
+        self.received.pop(identity, None)
         self.prepared.pop(identity, None)
         self.release_claim(sid, event)
         shell = self.owner._shell
@@ -469,6 +474,7 @@ class ObservationOwner:
             self.covered.pop(session_key(old.raw), None)
         event = self.pending.pop(sid, None)
         if event:
+            self.received.pop(self.identity(event), None)
             self.prepared.pop(self.identity(event), None)
         self.claims.pop(sid, None)
         self.failures.pop(sid, None)
@@ -487,6 +493,7 @@ class ObservationOwner:
             waiter.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self.pending.clear()
+        self.received.clear()
         if getattr(self.owner, 'runtime', None):
             for value in self.prepared.values():
                 if isinstance(value, dict):

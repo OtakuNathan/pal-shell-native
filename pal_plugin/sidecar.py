@@ -19,7 +19,7 @@ def plugin(root, registration):
         manual = publish_declarations(RemoteTargetProvider().declared_skills())
         return replace(registration(register, state, policy), publication=manual)
 
-    app = ToolProcess("remote", root, bind)
+    app = ToolProcess("remote", root, bind, destinations=("run_shell",))
     app.capabilities["execution_surface"] = "pal_shell_native/native_direct.json"
     return app
 

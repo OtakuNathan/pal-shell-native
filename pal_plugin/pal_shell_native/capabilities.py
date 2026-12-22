@@ -251,7 +251,18 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
                 session.update(watching=result.get("watching", True), latest_status=result["status"],
                                watch_generation=result.get("watch_generation", 0))
                 if args.get("action") == "watch":
+                    from .notification import Watch, progress
+                    session["notification_watch"] = Watch(
+                        session["watch_generation"], args["wait_ms"], progress(result),
+                        result.get("elapsed_ms"), asyncio.get_running_loop().time())
                     session.pop("output_failure_reported", None)
+                    session.pop("notification_extension", None)
+                elif args["action"] == "extend":
+                    session["notification_extension"] = (
+                        result.get("elapsed_ms"), result.get("remaining_ms"))
+                elif args["action"] == "unwatch":
+                    session.pop("notification_extension", None)
+                    session.pop("notification_watch", None)
             if owner.events is not None:
                 owner.events.invalidate(sid, result)
             raw = output_result(result)

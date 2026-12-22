@@ -84,6 +84,162 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
     def state(self):
         return self.memory.active_l1_turn('t').metadata['observation_coverage'][NAMESPACE]
 
+    async def test_window_combines_ready_sessions_and_isolates_routes(self):
+        from pal_shell_native.notification import observe
+        packets = asyncio.Queue()
+        for sid in range(7, 19):
+            route = ("socket", "chat", "user", "a" if sid < 17 else "b")
+
+            async def offer(text, route=route):
+                packets.put_nowait((route[-1], text))
+                return 1
+
+            self.owner.sessions[sid] = dict(self.owner.sessions[7], resident_observation=offer,
+                                            notification_route=route, origin_turn=str(sid))
+            self.shell._completions[sid] = Completion(sid, str(sid), self.raw(
+                session_id=sid, event_sequence=1, event_kind="wait_expired", has_deadline=False,
+                remaining_ms=None, stdout_total=6000 if sid == 7 else 0))
+        task = asyncio.create_task(observe(self.owner, .08))
+        try:
+            results = dict([await asyncio.wait_for(packets.get(), 2) for _ in range(2)])
+            self.assertEqual(results['a'].count("Shell wake event"), 10)
+            self.assertIn('session_id=16.', results['a'][:2400])
+            self.assertNotIn('session_id=17.', results['a'])
+            self.assertEqual(results['b'].count("Shell wake event"), 2)
+            self.assertNotIn('session_id=7.', results['b'])
+            await asyncio.gather(*tuple(self.obs.acking.values()))
+            self.assertEqual(self.shell.acks, 12)
+            self.assertFalse(self.obs.pending or self.obs.received or self.obs.claims)
+            self.assertTrue(packets.empty())
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_terminal_preempts_window_and_replaces_wait(self):
+        from pal_shell_native.notification import observe
+        delivered = asyncio.Queue()
+
+        async def offer(text):
+            delivered.put_nowait(text)
+            return 1
+
+        self.owner.sessions[7]['resident_observation'] = offer
+        self.publish(has_deadline=False, remaining_ms=None)
+        await self.prepared()
+        task = asyncio.create_task(observe(self.owner, 1))
+        try:
+            await asyncio.sleep(.02)
+            self.assertFalse(self.obs.claims)
+            self.publish(event_sequence=2, status="exited", event_kind="terminal", returncode=0)
+            text = await asyncio.wait_for(delivered.get(), .5)
+            self.assertIn("Shell completion", text)
+            self.assertNotIn("wake event", text)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_observation_refused_does_not_consume_newer_terminal(self):
+        from pal_shell_native.notification import observe
+        calls = []
+
+        async def offer(text):
+            calls.append(text)
+            if len(calls) == 1:
+                self.publish(event_sequence=2, status="failed", event_kind="terminal")
+                return 3
+            return 2
+
+        self.owner.sessions[7]['resident_observation'] = offer
+        self.publish(stdout_total=6)
+        task = asyncio.create_task(observe(self.owner, 0))
+        try:
+            async with asyncio.timeout(2):
+                while len(calls) < 2:
+                    await asyncio.sleep(.01)
+            self.assertIn("Shell completion", calls[1])
+            self.assertFalse(self.obs.claims or self.obs.covered)
+            self.assertEqual(self.shell.acks, 0)
+            self.assertEqual(self.obs.pending[7].result["event_sequence"], 2)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_partial_export_failure_and_ack_boundary(self):
+        from pal_shell_native.notification import observe
+        received = asyncio.Event()
+        confirm = asyncio.Event()
+
+        async def offer(text):
+            self.assertIn("Output unavailable", text)
+            self.assertIn("session_id=8", text)
+            received.set()
+            await confirm.wait()
+            return 1
+
+        self.owner.sessions[7].update(resident_observation=offer, notification_route=("a", "b", "c", "d"))
+        self.owner.sessions[8] = dict(self.owner.sessions[7])
+        bad = self.publish(stdout_total=10)
+        self.shell._completions[8] = Completion(8, "t", self.raw(
+            session_id=8, event_sequence=1, event_kind="wait_expired", stdout_total=2))
+        self.obs.collect()
+        await self.prepared()
+        self.obs.prepared[self.obs.identity(bad)] = OSError("storage failed")
+        task = asyncio.create_task(observe(self.owner, 0))
+        try:
+            await asyncio.wait_for(received.wait(), 1)
+            self.assertFalse(self.obs.covered or self.shell.acks)
+            confirm.set()
+            async with asyncio.timeout(1):
+                while not self.shell.acks:
+                    await asyncio.sleep(.01)
+            self.assertEqual(self.shell.acks, 1)
+            self.assertEqual(self.owner.sessions[8]["output_offsets"]["stdout"], 2)
+            self.assertFalse(self.owner.sessions[7]["output_offsets"])
+            self.assertIn(7, self.obs.failures)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertFalse(self.obs.claims or self.obs.waiters)
+
+    def test_window_config(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from pal_shell_native.notification import window_seconds
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(window_seconds(root), 1)
+            (root / "config").mkdir()
+            cfg = root / "config/remote.toml"
+            cfg.write_text("[observation]\nwindow_ms = 0")
+            self.assertEqual(window_seconds(root), 0)
+            cfg.write_text("[observation]\nwindow_ms = 1001")
+            with self.assertRaises(ValueError):
+                window_seconds(root)
+
+    async def test_window_clock_and_advice(self):
+        from pal_shell_native.notification import next_batch, guidance, Watch, progress
+        s = self.owner.sessions[7]
+        s['resident_observation'] = AsyncMock()
+        event = self.publish(remaining_ms=5250)
+        await self.prepared()
+        start = self.obs.received[self.obs.identity(event)]
+        windows = {}
+        self.assertAlmostEqual(next_batch(self.obs, 1, windows)[0], start + .25)
+        self.obs.received[self.obs.identity(event)] += .1
+        self.assertAlmostEqual(next_batch(self.obs, 1, windows)[0], start + .25)
+        for wait, suggested in [(5000,10000), (10000,20000), (20000,40000), (40000,60000)]:
+            raw = self.raw(has_deadline=False, remaining_ms=None, elapsed_ms=wait)
+            s["notification_watch"] = Watch(0, wait, progress(raw), 0)
+            hint = guidance(raw, s, 0)
+            self.assertIn(f"wait_ms={suggested}.", hint)
+            self.assertIn("remaining: none", hint)
+            self.assertNotIn("extend", hint)
+        self.assertIn("wait_ms=5000.", guidance(dict(raw, stdout_total=1), s, 0))
+        self.assertIn("wait_ms=5000.", guidance(dict(raw, watch_generation=1), s, 0))
+        timed = dict(raw, has_deadline=True, remaining_ms=7000)
+        self.assertIn("wait_ms=1200.", guidance(timed, s, 800))
+        self.assertNotIn("wait_ms=", guidance(timed, s, 2000))
+
     async def test_resident_wait_expired_offers_session_controls(self):
         from pal_shell_native.native_tools import ResidentShell
         delivered = asyncio.get_running_loop().create_future()
@@ -95,7 +251,7 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         self.owner.sessions[7]['resident_observation'] = offer
         self.publish()
         await self.prepared()
-        observer = asyncio.create_task(ResidentShell._observe(SimpleNamespace(runtime=self.runtime)))
+        observer = asyncio.create_task(ResidentShell._observe(SimpleNamespace(runtime=self.runtime, notification_window=1.0)))
         try:
             text = await asyncio.wait_for(delivered, 2)
             self.assertIn('Shell wake event', text)

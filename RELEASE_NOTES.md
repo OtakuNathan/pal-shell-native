@@ -1,3 +1,13 @@
+## Unreleased — Shell watch reminders
+
+- The resident sidecar coalesces same-route watch reminders for up to one
+  second. Terminal results bypass the window. Set `[observation] window_ms`
+  in the private `config/remote.toml` to tune the wait.
+- An idle session suggests a longer next watch, capped at 60 seconds. Explicit
+  waits, process deadlines and completion subscriptions keep their semantics.
+- Update the plugin package including the matching sidecar declaration. The
+  worker protocol and the model's direct tool descriptions are unchanged.
+
 ## 0.9.3 — Resident plugin for Pal Tool Facet v2
 
 - The host plugin awaits invocation, delivery and shutdown on the facet loop.
