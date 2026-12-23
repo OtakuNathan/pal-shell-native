@@ -167,7 +167,7 @@ STATUS_GUIDANCE = ToolGuidance(
 class NativeExecutionProvider(ExecutionIntrospectionProvider):
     @capability_action(
         namespace="operation", scope="module", family="exec", action_name="shell", aliases=("run_shell",),
-        InputModel=NativeRunInput, OutputModel=StructuredToolOutput, execution=DIRECT_CONTROL,
+        InputModel=NativeRunInput, OutputModel=StructuredToolOutput, execution=DIRECT_CONTROL(is_parallel_safe=False),
         async_handler_name="shell_async", metadata={"background_execution": True, "preserve_role_contract": True, "native_shell_action": "run"}, guidance=REMOTE_RUN_GUIDANCE,
     )
     def shell(self, call):
@@ -278,7 +278,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
     @capability_action(
         namespace="operation", scope="module", family="exec", action_name="session_read",
         aliases=("read_shell_session",), InputModel=ReadSessionInput, OutputModel=StructuredToolOutput,
-        execution=INDIRECT_CONTROL, async_handler_name="session_read_async",
+        execution=INDIRECT_CONTROL(is_parallel_safe=False), async_handler_name="session_read_async",
         examples=({'session_id': 1},),
         metadata={"background_execution": True, "preserve_role_invocation_mode": True, "native_shell_action": "session", "native_shell_session_action": "read"},
         guidance=ToolGuidance(
@@ -300,7 +300,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
     @capability_action(
         namespace="operation", scope="module", family="exec", action_name="session_write",
         aliases=("write_shell_session",), InputModel=WriteSessionInput, OutputModel=StructuredToolOutput,
-        execution=INDIRECT_CONTROL, async_handler_name="session_write_async",
+        execution=INDIRECT_CONTROL(is_parallel_safe=False), async_handler_name="session_write_async",
         examples=({'session_id': 1, 'text': '\n'},),
         metadata={"background_execution": True, "preserve_role_invocation_mode": True, "native_shell_action": "session", "native_shell_session_action": "write"},
         guidance=ToolGuidance(
@@ -321,7 +321,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
     @capability_action(
         namespace="operation", scope="module", family="exec", action_name="session_resize",
         aliases=("resize_shell_session",), InputModel=ResizeSessionInput, OutputModel=StructuredToolOutput,
-        execution=INDIRECT_CONTROL, async_handler_name="session_resize_async",
+        execution=INDIRECT_CONTROL(is_parallel_safe=False), async_handler_name="session_resize_async",
         examples=({'session_id': 1, 'rows': 24, 'columns': 80},),
         metadata={"background_execution": True, "preserve_role_invocation_mode": True, "native_shell_action": "session", "native_shell_session_action": "resize"},
         guidance=ToolGuidance(
@@ -342,7 +342,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
     @capability_action(
         namespace="operation", scope="module", family="exec", action_name="session_terminate",
         aliases=("terminate_shell_session",), InputModel=SessionIdentifierInput, OutputModel=StructuredToolOutput,
-        execution=INDIRECT_CONTROL, async_handler_name="session_terminate_async",
+        execution=INDIRECT_CONTROL(is_parallel_safe=False), async_handler_name="session_terminate_async",
         examples=({'session_id': 1},),
         metadata={"background_execution": True, "preserve_role_invocation_mode": True, "native_shell_action": "session", "native_shell_session_action": "terminate"},
         guidance=ToolGuidance(
@@ -363,7 +363,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
     @capability_action(
         namespace="operation", scope="module", family="exec", action_name="session_release",
         aliases=("release_shell_session",), InputModel=RetainedOutputInput, OutputModel=StructuredToolOutput,
-        execution=INDIRECT_CONTROL, async_handler_name="session_release_async",
+        execution=INDIRECT_CONTROL(is_parallel_safe=False), async_handler_name="session_release_async",
         examples=({'session_id': 1},),
         metadata={"background_execution": True, "preserve_role_invocation_mode": True, "native_shell_action": "session", "native_shell_session_action": "release"},
         guidance=ToolGuidance(
@@ -384,7 +384,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
     @capability_action(
         namespace="operation", scope="module", family="exec", action_name="session_watch",
         aliases=("watch_shell_session",), InputModel=WatchSessionInput, OutputModel=StructuredToolOutput,
-        execution=INDIRECT_CONTROL, async_handler_name="session_watch_async",
+        execution=INDIRECT_CONTROL(is_parallel_safe=False), async_handler_name="session_watch_async",
         examples=({'session_id': 1, 'wait_ms': 1000},),
         metadata={"background_execution": True, "preserve_role_invocation_mode": True, "native_shell_action": "session", "native_shell_session_action": "watch"},
         guidance=ToolGuidance(
@@ -405,7 +405,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
     @capability_action(
         namespace="operation", scope="module", family="exec", action_name="session_extend",
         aliases=("extend_shell_session",), InputModel=ExtendSessionInput, OutputModel=StructuredToolOutput,
-        execution=INDIRECT_CONTROL, async_handler_name="session_extend_async",
+        execution=INDIRECT_CONTROL(is_parallel_safe=False), async_handler_name="session_extend_async",
         examples=({'session_id': 1, 'extend_by_ms': 1000},),
         metadata={"background_execution": True, "preserve_role_invocation_mode": True, "native_shell_action": "session", "native_shell_session_action": "extend"},
         guidance=ToolGuidance(
@@ -426,7 +426,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
     @capability_action(
         namespace="operation", scope="module", family="exec", action_name="session_unwatch",
         aliases=("unwatch_shell_session",), InputModel=SessionIdentifierInput, OutputModel=StructuredToolOutput,
-        execution=INDIRECT_CONTROL, async_handler_name="session_unwatch_async",
+        execution=INDIRECT_CONTROL(is_parallel_safe=False), async_handler_name="session_unwatch_async",
         examples=({'session_id': 1},),
         metadata={"background_execution": True, "preserve_role_invocation_mode": True, "native_shell_action": "session", "native_shell_session_action": "unwatch"},
         guidance=ToolGuidance(
@@ -446,7 +446,7 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
 
     @capability_action(
         namespace="operation", scope="module", family="exec", action_name="status", aliases=("inspect_shell_status",),
-        InputModel=EmptyToolInput, OutputModel=StructuredToolOutput, execution=INDIRECT_LOCAL_READ,
+        InputModel=EmptyToolInput, OutputModel=StructuredToolOutput, execution=INDIRECT_LOCAL_READ(is_parallel_safe=False),
         guidance=STATUS_GUIDANCE, async_handler_name="shell_status_async", metadata={"background_execution": True, "preserve_role_invocation_mode": True, "native_shell_action": "status"},
     )
     def shell_status(self, call):
@@ -486,7 +486,7 @@ class RemoteTargetProvider(NativePluginProvider):
 
     @capability_action(
         namespace="operation", scope="module", family="remote", action_name="remote_list", aliases=("list_targets",),
-        InputModel=ListRemoteInput, OutputModel=StructuredToolOutput, execution=INDIRECT_LOCAL_READ,
+        InputModel=ListRemoteInput, OutputModel=StructuredToolOutput, execution=INDIRECT_LOCAL_READ(is_parallel_safe=False),
         async_handler_name="list_targets_async", metadata={"background_execution": True, "native_shell_action": "list_targets"}, guidance=ToolGuidance(
             search_domain="remote",
             search_domain_aliases=("remote host",),
@@ -561,7 +561,7 @@ class RemoteTargetProvider(NativePluginProvider):
 
     @capability_action(
         namespace="operation", scope="module", family="remote", action_name="remote_start", aliases=("start_remote_target",),
-        InputModel=RemoteStartInput, OutputModel=StructuredToolOutput, execution=INDIRECT_CONTROL,
+        InputModel=RemoteStartInput, OutputModel=StructuredToolOutput, execution=INDIRECT_CONTROL(is_parallel_safe=False),
         async_handler_name="remote_start_async", metadata={"background_execution": True, "native_shell_action": "remote_start"}, guidance=ToolGuidance(
             search_domain="remote",
             search_domain_aliases=("remote host",),
@@ -590,7 +590,7 @@ class RemoteTargetProvider(NativePluginProvider):
 
     @capability_action(
         namespace="operation", scope="module", family="remote", action_name="remote_power", aliases=("shutdown_remote_target",),
-        InputModel=RemotePowerInput, OutputModel=StructuredToolOutput, execution=INDIRECT_CONTROL,
+        InputModel=RemotePowerInput, OutputModel=StructuredToolOutput, execution=INDIRECT_CONTROL(is_parallel_safe=False),
         async_handler_name="remote_power_async", metadata={"background_execution": True, "native_shell_action": "remote_power"}, guidance=ToolGuidance(
             search_domain="remote",
             search_domain_aliases=("remote host",),
@@ -652,7 +652,7 @@ def build_provider(runtime):
         sync.__name__ = name
         methods[name] = capability_action(namespace='operation', scope='module', family='exec',
             action_name=name, aliases=(alias,), InputModel=TargetRunInput,
-            OutputModel=StructuredToolOutput, execution=DIRECT_CONTROL,
+            OutputModel=StructuredToolOutput, execution=DIRECT_CONTROL(is_parallel_safe=False),
             async_handler_name=async_name,
             metadata={'background_execution': True, 'preserve_role_contract': True,
                       'native_shell_action': 'run', 'native_shell_target': target.target},
