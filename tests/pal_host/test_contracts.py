@@ -38,7 +38,12 @@ class NativeContractTests(unittest.TestCase):
         facts = dict(session_id=7, status='running', remaining_ms=87182, watching=True, tty=False)
         result = ShellCompleteResult(output={}, effect=EffectOutcome.APPLIED, llm_text='', shell_metadata=facts)
         first = _shell_metadata(result, True)['recovery']
-        self.assertIn('fresh snapshot', first)
+        self.assertNotIn('call_tool(', first)
+        self.assertIn('delivered automatically', first)
+        failed = result.model_copy(update={'shell_metadata': dict(facts, observation_error='offline')})
+        failure_hint = _shell_metadata(failed, True)['recovery']
+        self.assertNotIn('delivered automatically', failure_hint)
+        self.assertIn('notification failed', failure_hint)
         self.assertNotIn('extend_shell_session', first)
         self.assertNotIn('terminate_shell_session', first)
         waited = _shell_metadata(result, True, waited=True)['recovery']

@@ -223,7 +223,7 @@ class RemoteFileTests(unittest.IsolatedAsyncioTestCase):
         snapshot = self.files.snapshot()
         self.files.restore(snapshot)
         with self.assertRaises(ToolRejectedError):
-            await self.invoke('edit', edits=[{'old_string': 'A' * 1500, 'new_string': 'hidden'}])
+            await self.invoke('write', content='hidden')
         self.assertTrue(self.path.read_text().startswith('A' * 1500))
 
     async def test_history_reference_removal_retires_worker_authority(self):
@@ -247,27 +247,27 @@ class RemoteFileTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.worker.files.registry.scopes[state['scope']].live)
         self.assertFalse(self.worker.files.registry.scopes[state['scope']].staged)
         with self.assertRaises(ToolRejectedError):
-            await self.invoke('edit', edits=[{'old_string': 'first', 'new_string': 'hidden'}])
+            await self.invoke('write', content='hidden')
 
     async def test_transient_context_with_same_turn_name_cannot_borrow_authority(self):
         call, read = await self.invoke('read')
         await self.deliver(call, read)
         child = self.runtime.fork_transient()
-        args = {'target': 5, 'file_path': str(self.path), 'edits': [{'old_string': 'first', 'new_string': 'hidden'}]}
-        child_call = new_tool_call(name='edit_file', args=args)
+        args = {'target': 5, 'file_path': str(self.path), 'content': 'hidden'}
+        child_call = new_tool_call(name='write_file', args=args)
         with self.assertRaises(ToolRejectedError):
-            await self.files.execute(child, 'edit', CapabilityCall(child_call.name, args,
+            await self.files.execute(child, 'write', CapabilityCall(child_call.name, args,
                 {'execution_runtime': child, 'turn_id': 'turn', 'tool_call': child_call}))
         self.files.retire_scope(self.files.lifetime_for(child, 'turn'))
         _, edited = await self.invoke('edit', edits=[{'old_string': 'first', 'new_string': 'allowed'}])
         self.assertEqual(edited.status, 'ok')
 
-    async def test_worker_epoch_change_requires_a_fresh_read(self):
+    async def test_worker_epoch_change_requires_a_fresh_read_to_overwrite(self):
         call, read = await self.invoke('read')
         await self.deliver(call, read)
         self.worker.epoch = uuid4().hex
         with self.assertRaises(ToolRejectedError):
-            await self.invoke('edit', edits=[{'old_string': 'first', 'new_string': 'hidden'}])
+            await self.invoke('write', content='hidden')
         call, read = await self.invoke('read')
         await self.deliver(call, read)
         _, edited = await self.invoke('edit', edits=[{'old_string': 'first', 'new_string': 'fresh'}])
@@ -281,7 +281,7 @@ class RemoteFileTests(unittest.IsolatedAsyncioTestCase):
         continuation = SimpleNamespace(turn_id='turn')
         self.runtime.prepare_model_context(memory, continuation, context_view=SimpleNamespace(turns={}))
         with self.assertRaises(ToolRejectedError):
-            await self.invoke('edit', edits=[{'old_string': 'first', 'new_string': 'hidden'}])
+            await self.invoke('write', content='hidden')
         self.assertEqual(self.path.read_text(), 'first\nsecond\nthird\n')
         self.runtime.prepare_model_context(memory, continuation, context_view=SimpleNamespace(
             turns={'turn': SimpleNamespace(tool_results={call.call_id: 'message'})}))

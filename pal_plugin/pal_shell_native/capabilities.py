@@ -8,7 +8,7 @@ from pydantic import ConfigDict, Field, model_validator
 from pal.execution.capabilities import ExecutionIntrospectionProvider
 from pal.execution.contracts import CapabilityResult
 from pal.execution.targets import ExecutionTarget, TARGET_DESCRIPTION
-from pal.execution.tool_facade import EmptyToolInput, StrictToolModel, StructuredToolOutput, ToolGuidance, NextToolHint, ToolRejectedError
+from pal.execution.tool_facade import EmptyToolInput, StrictToolModel, StructuredToolOutput, ToolGuidance, ToolRejectedError
 from pal.execution.tool_semantics import DIRECT_CONTROL, INDIRECT_CONTROL, INDIRECT_LOCAL_READ
 from pal.shared.result_rendering import render_structured_for_llm
 from pal.shared import RuntimeStatus, capability_action, capability_node
@@ -158,9 +158,6 @@ STATUS_GUIDANCE = ToolGuidance(
     purpose="Show current shell sessions, last observed execution states, and retained output references awaiting export recovery.",
     use_when="A session ID, execution state or lost output_ref is needed, including after context compaction. retained_outputs lists delivered export failures only; read_shell_session with its output_ref retries exporting retained output without rerunning the command.",
     do_not_use_when="The returned result already contains the session and next operation you need.",
-    next_tool_hints=(
-        NextToolHint(name="read_shell_session", use_when="Retry export with a listed retained output_ref after resolving output storage availability."),
-    ),
 )
 
 

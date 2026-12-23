@@ -79,17 +79,17 @@ class FileWorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.sync(['read'])
         oid, result = await self.execute('read', {'file_path': str(path), 'limit': 1}, 'read')
         args = {'file_path': str(path), 'edits': [{'old_string': 'hello', 'new_string': 'greetings'}]}
-        _, denied = await self.execute('edit', args)
+        _, denied = await self.execute('write', {'file_path': str(path), 'content': 'bad'})
         self.assertNotEqual(denied['status'], 'ok')
         self.live['r'] = {'operation_id': oid, 'manifest': result['context_delivery']}
         self.revision += 1
         await self.sync()
-        _, denied = await self.execute('edit', {'file_path': str(path),
-            'edits': [{'old_string': 'world', 'new_string': 'hidden'}]})
-        self.assertNotEqual(denied['status'], 'ok')
+        _, unseen = await self.execute('edit', {'file_path': str(path),
+            'edits': [{'old_string': 'world', 'new_string': 'hidden', 'line_hint': 9}]})
+        self.assertEqual(unseen['status'], 'ok')
         _, edited = await self.execute('edit', args)
         self.assertEqual(edited['status'], 'ok', edited)
-        self.assertEqual(path.read_bytes(), b'\xef\xbb\xbfgreetings\r\nworld\r\n')
+        self.assertEqual(path.read_bytes(), b'\xef\xbb\xbfgreetings\r\nhidden\r\n')
         self.live.clear()
         self.revision += 1
         await self.sync(closed=True)

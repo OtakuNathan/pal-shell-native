@@ -14,7 +14,7 @@ port. Detaching restores the built-in shell after outstanding work is settled.
 Installing the wheel alone does not activate Native shell.
 
 After a sidecar crash, recovery closes settled remote file scopes and preserves
-the operation ledger. Read a file again before editing it. Pending or unresolved
+the operation ledger. Exact edits verify current text at commit. Read the full file again before overwriting it. Pending or unresolved
 file operations still require reconciliation. Recovery never resubmits a command.
 
 ## Approval lifetime

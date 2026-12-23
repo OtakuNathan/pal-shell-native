@@ -112,12 +112,15 @@ socket_path = "{sock}"
 
             self.assertEqual(probe(), 0)
             self.assertEqual(facet.start_probe_tool_idle(d, 2, "pal.community.remote.native_tools", self.fail), 1)
+            self.assertNotIn("next_tool_hints", tools["run_shell"])
+            self.assertNotIn("next_tool_hints", tools["inspect_shell_status"])
             self.assertFalse(call("run_shell", 0, cmd="true")[1])
             self.assertEqual(facet.lifecycle_tool_facet(d, 1, "turn"), 0)
             for target in (0, 1):
                 answer = call("run_shell", target + 1, cmd="printf hello", target=target)
                 self.assertTrue(answer[1], answer)
                 self.assertIn("hello", answer[3])
+                self.assertNotIn("affordances", json.loads(answer[6][0]))
             denied = call("run_shell", 3, cmd="true", target=1, sudo=True)
             self.assertFalse(denied[1])
             self.assertEqual(denied[13][1], "not_started")
@@ -125,18 +128,18 @@ socket_path = "{sock}"
             path.write_text("test content\n")
             # Both workers see the same test path. Their evidence must remain separate.
             self.assertTrue(call("read_file", 30, target=0, file_path=str(path))[1])
-            self.assertFalse(call("edit_file", 31, target=1, file_path=str(path),
-                                  edits=[{"old_string": "test", "new_string": "unauthorized"}])[1])
+            self.assertFalse(call("write_file", 31, target=1, file_path=str(path),
+                                  content="unauthorized")[1])
             self.assertEqual(path.read_text(), "test content\n")
             local = Path(d) / "local"
             local.write_text("original\n")
             self.assertTrue(call("read_file", 32, target=1, file_path=str(local))[1])
-            self.assertFalse(call("edit_file", 33, target=0, file_path=str(local),
-                                  edits=[{"old_string": "original", "new_string": "unauthorized"}])[1])
+            self.assertFalse(call("write_file", 33, target=0, file_path=str(local),
+                                  content="unauthorized")[1])
             self.assertEqual(local.read_text(), "original\n")
-            self.assertTrue(call("read_file", 34, file_path=str(local))[1])
-            self.assertTrue(call("edit_file", 35, target=0, file_path=str(local),
-                                 edits=[{"old_string": "original", "new_string": "updated"}])[1])
+            edit_local = call("edit_file", 35, target=0, file_path=str(local),
+                                 edits=[{"old_string": "original", "new_string": "updated", "line_hint": 5}])
+            self.assertTrue(edit_local[1], edit_local)
             self.assertEqual(local.read_text(), "updated\n")
             read = call("read_file", 4, target=1, file_path=str(path))
             self.assertTrue(read[1], read)
@@ -153,6 +156,11 @@ socket_path = "{sock}"
                 started = call("run_shell", 10 + target, cmd="sleep 0.2; printf finished", target=target, wait_ms=1)
                 self.assertTrue(started[1], started)
                 session_id = json.loads(started[4])["session_id"]
+                metadata = json.loads(started[6][0])
+                action, = metadata["affordances"]
+                self.assertEqual(action["arguments"]["name"], "read_shell_session")
+                self.assertEqual(action["arguments"]["args"]["session_id"], session_id)
+                self.assertNotIn("call_tool(", metadata["recovery"])
                 self.assertEqual(probe(), 1)
                 result = call("read_shell_session", 20 + target, session_id=session_id, wait_ms=5000)
                 self.assertTrue(result[1], result)

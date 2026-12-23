@@ -66,10 +66,10 @@ class ContractReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(terminal.structured['status'], 'cancelled')
         self.assertNotIn('still running in the background', terminal.llm_text)
 
-    async def test_nonzero_exit_is_explained_in_description_and_model_result(self):
+    async def test_nonzero_exit_is_explained_only_in_model_result(self):
         description = await self.tool('man_tool', {'name': 'run_shell'})
-        self.assertIn('kind=complete means a shell result was returned', description.llm_text)
-        self.assertIn('rg/grep exit 1 means no matches', description.llm_text)
+        self.assertIn('Check exit status', description.llm_text)
+        self.assertNotIn('rg/grep exit 1 means no matches', description.llm_text)
         result = await self.tool('run_shell', {'cmd': 'printf command-output; printf cause >&2; exit 7'})
         metadata = json.loads(result.llm_text.rsplit('Tool result metadata: ', 1)[1])
         self.assertEqual(result.structured['returncode'], 7)
@@ -197,6 +197,9 @@ class ContractReviewTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_normalization_preserves_cause_and_reexports_without_reexecution(self):
         with tempfile.TemporaryDirectory() as root:
             marker = Path(root) / 'executions'
+            inspect = {'name': 'inspect_shell_status', 'args': {}}
+            empty = await self.tool('call_tool', inspect)
+            self.assertFalse(empty.invocation_result.affordances)
             original = self.runtime._normalize_invocation_result
             def fail(record, call, raw, **kwargs):
                 if native_action(record):
@@ -212,9 +215,15 @@ class ContractReviewTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('output_ref', result.llm_text)
             actions = result.invocation_result.affordances
             action = next(a for a in actions if a.arguments.get('name') == 'read_shell_session')
-            recovered = await self.tool(action.tool, dict(action.arguments))
+            status = await self.tool('call_tool', inspect)
+            offered, = status.invocation_result.affordances
+            self.assertEqual(offered.arguments, action.arguments)
+            recovered = await self.tool(offered.tool, dict(offered.arguments))
             self.assertTrue(recovered.ok, recovered.llm_text)
             self.assertIn('retained-evidence', recovered.llm_text)
+            await asyncio.gather(*tuple(self.runtime.shell_owner.observations.acking.values()))
+            settled = await self.tool('call_tool', inspect)
+            self.assertFalse(settled.invocation_result.affordances)
             self.assertEqual(marker.read_text(), 'once')
 
     async def test_start_and_shutdown_do_not_claim_completed_readiness(self):

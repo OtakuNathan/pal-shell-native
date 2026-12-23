@@ -1,13 +1,8 @@
 """Native-owned tool guidance; importing contracts does not load native binaries."""
-from pal.execution.tool_facade import NextToolHint, ToolGuidance
+from pal.execution.io_tool_models import PRIVILEGED_COMMAND_DESCRIPTION
+from pal.execution.shell_exec import SHELL_EXEC_GUIDANCE
+from pal.execution.tool_facade import ToolGuidance
 
-
-# Model-facing capability contract. Keep mechanism, worker topology and
-# authorization configuration out of the frozen provider tool description.
-PRIVILEGED_COMMAND_DESCRIPTION = (
-    "Request one privileged command with human approval; requires tty=false. "
-    "Put the command itself in cmd, without a sudo prefix. Approval does not guarantee execution success."
-)
 
 SHELL_RESULT_GUIDANCE = (
     "kind=complete means a shell result was returned, not that the command succeeded. "
@@ -27,39 +22,14 @@ RUNNING_SESSION_GUIDANCE = (
 )
 
 
-RUN_GUIDANCE = ToolGuidance(
-    search_domain="shell", search_domain_aliases=("terminal",),
-    search_domain_description="Shell command execution and retained session output.",
-    search_terms=("execute", "run", "command", "terminal", "local", "remote", "build", "test", "delete", "remove", "unlink", "file", "directory", "folder"),
-    search_objects=("command", "commands"),
-    purpose="Run a shell command for builds, tests, filesystem search or authorized path deletion; return its result or retained session snapshot.",
-    use_when=(
-        "Execute commands, builds or tests. Prefer rg for repository text search and rg --files for file"
-        " enumeration; use alternatives only when rg is unavailable or unsuitable. Search saved output snapshots with rg. "
-        "Output snapshot paths are local to the Pal host, including copies of remote output; inspect them locally (target=0 where available). "
-        "Read the saved file rather than rerunning its producer. Run tests and builds"
-        " directly to preserve full output. wait_ms controls response waiting (default five minutes,"
-        " one second for a PTY), not process lifetime; timeout_ms sets an optional hard deadline."
-        " Use tty=true for interactive terminal input. A session_id identifies retained execution; use status to distinguish running from terminal output."
-        " For finite literal input use stdin with tty=false, for example cmd='python -', stdin=\"print('hello')\\n\". "
-        "stdin is UTF-8 text followed by EOF, without adding a newline; omit it or use null for no supplied input. "
-        " Returning control while waiting does not complete the task. Continue independent work or yield until a relevant event. "
-        "Completion is delivered separately while the session is watched. "
-        + RUNNING_SESSION_GUIDANCE +
-        " Command success requires status=exited and returncode=0. "
-        "POSIX commands run through a shell with the command text in its arguments. "
-        "pkill -f and similar full-command-line matches may also terminate that outer shell. "
-        "For tracked tasks prefer terminate_shell_session with the returned session_id. "
-    ) + SHELL_RESULT_GUIDANCE + " " + NONZERO_EXIT_GUIDANCE,
-    do_not_use_when=(
-        "A dedicated file or Pal runtime/module/Bunshin introspection tool directly handles the task."
-        " For Pal self-maintenance follow pal.self.maintenance and the active runtime policy."
-        " Do not pipe long-running"
-        " tests/builds through head, tail or grep to shorten output; result budgeting handles it. Do not rerun a command"
-        " that returned a live session or repeatedly poll it just to wait for completion."
-    ),
-    # Only a live session or retained output warrants a read route (session_affordances).
-)
+# The direct surface stays identical when the enhanced provider detaches.
+# Session actions depend on the actual receipt, never on the first successful command.
+RUN_GUIDANCE = SHELL_EXEC_GUIDANCE.model_copy(update={
+    "search_domain_aliases": ("terminal",),
+    "search_domain_description": "Shell command execution and retained session output.",
+    "search_terms": ("execute", "run", "command", "terminal", "local", "remote", "build", "test", "delete", "remove", "unlink", "file", "directory", "folder"),
+    "search_objects": ("command", "commands"),
+})
 
 SESSION_GUIDANCE = ToolGuidance(
     search_domain="shell", search_domain_aliases=("terminal",),
@@ -90,31 +60,5 @@ SESSION_GUIDANCE = ToolGuidance(
     ),
 )
 
-REMOTE_RUN_GUIDANCE = RUN_GUIDANCE.model_copy(update={
-    "purpose": "Run a shell command locally or on a configured remote target; return its result or a retained session snapshot.",
-    "use_when": (
-        "When the task already requires remote execution and the user has not specified a connection method, "
-        "prefer run_shell(target=...) for configured targets. Use list_targets, when available, if the target mapping is unknown. "
-        "The task determines the execution location; configured remotes do not change the local default. "
-        "Honor an explicit request for SSH. If a newly reachable SSH host is not a configured remote target, "
-        "offer to enroll it after obtaining the user's consent; use search_skills/inject_skill for pal.remote.setup. "
-        "SSH success alone is neither remote enrollment nor permission to install a worker or edit target configuration. "
-    ) + RUN_GUIDANCE.use_when + (
-        " Use sudo=true and tty=false for one privileged command, with cmd containing the command itself without a sudo prefix. "
-        "Each privileged request requires approval from the originating authenticated user and must be allowed by the target. "
-        "Approval does not guarantee execution success. Ordinary execution never automatically retries with privilege. "
-        "Inspect the returned status and list_targets for availability."
-    ),
-    "do_not_use_when": RUN_GUIDANCE.do_not_use_when + (
-        " read_file, edit_file and write_file accept the same target IDs and exact aliases. Use the target shell "
-        "only when the worker lacks the corresponding file capability."
-    ),
-    "next_tool_hints": RUN_GUIDANCE.next_tool_hints + (
-        NextToolHint(name="write_shell_session", use_when="Send input to a live PTY; inspect output before resending uncertain input."),
-        NextToolHint(name="terminate_shell_session", use_when="Cancellation is required; confirm terminal status afterwards."),
-        NextToolHint(name="search_tools", use_when="With user consent, discover search_skills/inject_skill and use pal.remote.setup to enroll a newly reachable SSH host as a remote target."),
-        NextToolHint(name="inspect_shell_status", use_when="A shell is blocked or retained output/completion needs diagnosis."),
-    ),
-})
-
+REMOTE_RUN_GUIDANCE = RUN_GUIDANCE
 RESIDENT_SESSION_GUIDANCE = SESSION_GUIDANCE

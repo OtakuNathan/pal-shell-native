@@ -75,18 +75,18 @@ def _shell_metadata(result, can_notify, *, waited=False):
     if facts.get("status") in ("running", "terminating"):
         if not result.llm_text:
             hint += " No new output."
-        if can_notify and facts.get("watching"):
+        if facts.get("observation_error"):
+            hint += " Automatic notification failed. Check session status before relying on delivery."
+        elif can_notify and facts.get("watching"):
             hint += " Completion and new output will be delivered automatically. Do not poll just to wait."
         elif not facts.get("watching"):
             hint += " This session is not watched."
         else:
             hint += " Automatic notification is unavailable."
-        sid = facts.get("session_id")
+        # A fresh read is offered by session_affordances after target validation.
         choices = _wait_guidance(facts) if waited and not result.output_error else ""
         if choices:
             hint += " " + choices
-        elif type(sid) is int and sid > 0:
-            hint += f' For a fresh snapshot use call_tool(alias="read_shell_session", arguments={{"session_id":{sid}}}).'
     if hint:
         metadata["recovery"] = hint
     return metadata

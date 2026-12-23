@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from pal.execution.contracts import CapabilityResult
 from pal.execution.runtime import ExecutionRuntime
+from pal.execution.result_guidance import MAX_RESULT_AFFORDANCES
 from pal.execution.output_rules import OutputRulesPort, PYTHON_OUTPUT_RULES
 from pal.execution.tool_facade import (
     CompleteResult, EffectOutcome, EffectReceipt, ToolRejectedError,
@@ -687,6 +688,19 @@ class NativeExecutionRuntime(ExecutionRuntime):
         payload = dict(result.output) if isinstance(result.output, dict) else {}
         pending = self.shell_owner.pending.get(call.call_id)
         failure = result.output_error or payload.get("output_error") or (pending.failure if pending else "")
+        if not failure and native_action(record) == "status":
+            # A retained output is evidence of a failed export. Offer only
+            # the exact recovery route for that output, never a new command.
+            retained = payload.get("retained_outputs") or ()
+            if not retained:
+                return result
+            actions = [ToolAffordance(
+                tool="read_shell_session", arguments={"output_ref": entry["output_ref"]},
+                reason="Retry a failed export after fixing output storage. Do not rerun the command.",
+            ) for entry in retained[:MAX_RESULT_AFFORDANCES]]
+            return self._resolve_result_guidance(generation, result.model_copy(update={
+                "affordances": result.affordances + actions,
+            }))
         if not failure and native_action(record) != "run":
             return result
         if pending and failure:
