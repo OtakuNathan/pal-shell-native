@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: OtakuNathan/Pal
-          ref: 112ae8d73eece4c07f4f9e7651a2979b4cc14c3a
+          ref: bd1d6cc3e9595c3ccfded77726023f717bf93f42
           path: .pal-host
       - uses: actions/setup-python@v5
         with:
