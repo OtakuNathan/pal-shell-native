@@ -32,6 +32,19 @@ class NativeContractTests(unittest.TestCase):
                             'tty': True, 'has_wake': True, 'remaining_ms': 50,
                         }), [])
 
+    def test_only_clean_exits_omit_shell_metadata(self):
+        from pal_shell_native.native_tools import _shell_metadata
+        from pal_shell_native.output_contract import ShellCompleteResult, EffectOutcome
+        facts = dict(status="exited", returncode=0, signal=0, truncated=False)
+        result = ShellCompleteResult(output=facts, effect=EffectOutcome.APPLIED, llm_text="stdout:\nok", shell_metadata=facts)
+        self.assertEqual(_shell_metadata(result, True), {})
+        self.assertEqual(result.output, facts)
+        for change in (dict(returncode=7), dict(signal=9), dict(truncated=True), dict(status="timed_out"),
+                       dict(error="failed"), dict(output_error="lost"), dict(observation_error="offline")):
+            with self.subTest(change=change):
+                updated = result.model_copy(update={"shell_metadata": facts | change})
+                self.assertEqual(_shell_metadata(updated, True)["details"]["shell"], facts | change)
+
     def test_wait_choices_are_scoped_to_live_waits(self):
         from pal_shell_native.native_tools import _shell_metadata, _wait_guidance
         from pal_shell_native.output_contract import ShellCompleteResult, EffectOutcome

@@ -120,7 +120,7 @@ socket_path = "{sock}"
                 answer = call("run_shell", target + 1, cmd="printf hello", target=target)
                 self.assertTrue(answer[1], answer)
                 self.assertIn("hello", answer[3])
-                self.assertNotIn("affordances", json.loads(answer[6][0]))
+                self.assertFalse(answer[6])
             denied = call("run_shell", 3, cmd="true", target=1, sudo=True)
             self.assertFalse(denied[1])
             self.assertEqual(denied[13][1], "not_started")
@@ -147,11 +147,23 @@ socket_path = "{sock}"
             self.assertTrue(FileCheckpoint(Path(d)).load()["scopes"])
             edit = call("edit_file", 5, target=1, file_path=str(path), edits=[{"old_string": "test", "new_string": "changed"}])
             self.assertTrue(edit[1], edit)
+            self.assertEqual(edit[3], "Done")
             self.assertEqual(path.read_text(), "changed content\n")
             new = Path(d) / "new"
             written = call("write_file", 6, target=1, file_path=str(new), content="delivered")
             self.assertTrue(written[1], written)
+            self.assertEqual(written[3], "Done")
             self.assertEqual(new.read_text(), "delivered")
+            partial = call("edit_file", 7, target=1, file_path=str(new), edits=[
+                {"old_string": "delivered", "new_string": "applied"},
+                {"old_string": "missing", "new_string": "unused"},
+            ])
+            self.assertTrue(partial[1], partial)
+            self.assertIn('"edit_index":1', partial[3])
+            self.assertIn("NOT_FOUND_MATCH", partial[3])
+            self.assertNotIn("+applied", partial[3])
+            self.assertIn("+applied", json.loads(partial[4])["patch"])
+            self.assertEqual(new.read_text(), "applied")
             for target in (0, 1):
                 started = call("run_shell", 10 + target, cmd="sleep 0.2; printf finished", target=target, wait_ms=1)
                 self.assertTrue(started[1], started)

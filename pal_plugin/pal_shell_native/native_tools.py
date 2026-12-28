@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import os
 from dataclasses import replace
@@ -70,6 +71,10 @@ def _shell_metadata(result, can_notify, *, waited=False):
     if not isinstance(result, ShellCompleteResult):
         return {}
     facts = result.shell_metadata
+    if (facts.get("status") == "exited" and facts.get("returncode") == 0
+            and not result.output_error
+            and not any(facts.get(key) for key in ("signal", "error", "truncated", "output_error", "observation_error"))):
+        return {}
     metadata = {"details": {"shell": facts}}
     hint = result_guidance(facts)
     if facts.get("status") in ("running", "terminating"):
@@ -291,12 +296,24 @@ class ResidentShell:
 
         custody = FacetDeliveryHandle(commit=commit, abort=abort, acknowledge=acknowledge)
         wait_ms = args.get("wait_ms") if context["alias"] == "read_shell_session" else None
+        metadata = _shell_metadata(
+            result, bool(session and session.get("resident_observation")),
+            waited=type(wait_ms) is int and wait_ms > 0,
+        )
+        text = result.llm_text
+        if isinstance(result, ShellCompleteResult) and not metadata and not text:
+            text = "Done"
+        # Remote workers can still send full diffs. Keep their delivery evidence intact.
+        if (ok and context["alias"] in ("write_file", "edit_file") and result.effect == EffectOutcome.APPLIED
+                and not result.output_error and not result.snapshot_refs and isinstance(result.output, dict)):
+            failed = result.output.get("failed_edits")
+            if failed:
+                text = "Retry only the failed edits: " + json.dumps(failed, ensure_ascii=False, separators=(",", ":"))
+            elif not result.recovery_hint:
+                text = "Done"
         return FacetToolOutcome(
-            ok, result.llm_text, receipt=receipt, delivery=custody, affordances=tuple(result.affordances),
-            model_metadata=_shell_metadata(
-                result, bool(session and session.get("resident_observation")),
-                waited=type(wait_ms) is int and wait_ms > 0,
-            ),
+            ok, text, receipt=receipt, delivery=custody, affordances=tuple(result.affordances),
+            model_metadata=metadata,
             structured=result.output if ok and isinstance(result.output, dict) else None,
         )
 
