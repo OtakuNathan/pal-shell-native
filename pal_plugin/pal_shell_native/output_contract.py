@@ -58,6 +58,11 @@ def with_target_label(text, payload):
     return text
 
 
+def clean_exit(facts):
+    return (facts.get("status") == "exited" and facts.get("returncode") == 0
+            and not any(facts.get(key) for key in ("signal", "error", "truncated", "output_error", "observation_error")))
+
+
 def shell_receipt_text(payload):
     return with_target_label(render_structured_for_llm(payload), payload)
 
@@ -71,6 +76,12 @@ class ShellCompleteResult(CompleteResult):
     shell_metadata: dict
 
 
+def stream_body(result):
+    return result.get("_snapshot_text") or "\n".join(
+        f"{stream}:\n{result[stream]}" for stream in ("stdout", "stderr") if result.get(stream)
+    )
+
+
 def output_result(result):
     payload = shell_payload(result)
     text = shell_receipt_text(payload)
@@ -80,10 +91,7 @@ def output_result(result):
     # process was spawned (runtime.cpp: snapshot/has_returncode). A failure after
     # spawn still has a returncode and cannot erase already-applied effects.
     not_started = result.get("status") == "failed" and "returncode" in result and result["returncode"] is None
-    body = result.get("_snapshot_text") or "\n".join(
-        f"{stream}:\n{payload[stream]}" for stream in ("stdout", "stderr") if payload.get(stream)
-    )
-    return ShellOutput(status=RuntimeStatus.OK, structured=payload, text=text, llm_text=text, stream_body=body,
+    return ShellOutput(status=RuntimeStatus.OK, structured=payload, text=text, llm_text=text, stream_body=stream_body(result),
                             effect_receipt=EffectReceipt(outcome=EffectOutcome.NOT_STARTED if not_started else EffectOutcome.APPLIED),
                             recovery_hint=result_guidance(result),
                             snapshot_refs=tuple(result.get("_output_snapshots", ())))

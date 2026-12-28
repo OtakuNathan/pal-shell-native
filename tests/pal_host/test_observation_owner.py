@@ -106,6 +106,7 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('session_id=16.', results['a'][:2400])
             self.assertNotIn('session_id=17.', results['a'])
             self.assertEqual(results['b'].count("Shell wake event"), 2)
+            self.assertEqual(results['b'].count("terminate_shell_session"), 1)
             self.assertNotIn('session_id=7.', results['b'])
             await asyncio.gather(*tuple(self.obs.acking.values()))
             self.assertEqual(self.shell.acks, 12)
@@ -114,6 +115,24 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def test_terminal_only_projects_new_output_on_clean_exit(self):
+        from pal_shell_native.notification import render
+        self.owner.sessions[7]["output_offsets"] = {"stdout": 2}
+        event = self.publish(status="exited", event_kind="terminal", returncode=0, stdout_total=6)
+        await self.prepared()
+        summary, body, failed, _ = render(self.obs, event, asyncio.get_running_loop().time())
+        self.assertFalse(failed)
+        self.assertEqual(summary, "Shell completion session_id=7.")
+        self.assertEqual(body, "Session 7:\nstdout:\nxxxx")
+
+    async def test_truncated_terminal_preserves_diagnostic_even_on_zero_exit(self):
+        from pal_shell_native.notification import render
+        event = self.publish(status="exited", event_kind="terminal", returncode=0, truncated=True)
+        await self.prepared()
+        summary, body, _, _ = render(self.obs, event, asyncio.get_running_loop().time())
+        self.assertNotIn("Done", summary)
+        self.assertIn('"truncated":true', body)
 
     async def test_terminal_preempts_window_and_replaces_wait(self):
         from pal_shell_native.notification import observe
@@ -132,7 +151,8 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.obs.claims)
             self.publish(event_sequence=2, status="exited", event_kind="terminal", returncode=0)
             text = await asyncio.wait_for(delivered.get(), .5)
-            self.assertIn("Shell completion", text)
+            self.assertTrue(text.endswith("Shell completion session_id=7. Done"), text)
+            self.assertNotIn("returncode", text)
             self.assertNotIn("wake event", text)
         finally:
             task.cancel()
@@ -239,6 +259,24 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         timed = dict(raw, has_deadline=True, remaining_ms=7000)
         self.assertIn("wait_ms=1200.", guidance(timed, s, 800))
         self.assertNotIn("wait_ms=", guidance(timed, s, 2000))
+
+    async def test_stop_hint_only_consumed_after_accepted_delivery(self):
+        from pal_shell_native.notification import deliver
+        packets = []
+
+        async def offer(text):
+            packets.append(text)
+            return 3 if len(packets) == 1 else 1
+
+        session = self.owner.sessions[7]
+        session["resident_observation"] = offer
+        for sequence in (1, 2, 3):
+            self.publish(event_sequence=sequence)
+            await self.prepared()
+            await deliver(self.obs, [(0, 7)], asyncio.get_running_loop().time())
+            await asyncio.gather(*tuple(self.obs.acking.values()))
+        self.assertEqual(["terminate_shell_session" in p for p in packets], [True, True, False])
+        self.assertTrue(all("Still waiting" in p and "Done" not in p for p in packets))
 
     async def test_resident_wait_expired_offers_session_controls(self):
         from pal_shell_native.native_tools import ResidentShell

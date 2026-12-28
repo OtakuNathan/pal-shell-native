@@ -53,6 +53,12 @@ runtime epoch and event sequence. They are observations, not new user instructio
 Continue only the still-applicable original task; waiting or command completion does
 not itself settle the task.
 
+A running session with no new output is still waiting for exit. The resident
+offers `terminate_shell_session` on the first such wait. Tool receipts and
+background notifications share that hint per session. A refused delivery leaves
+it available for retry. Only a clean, confirmed exit with no new output earns
+`Done`. Failures and incomplete output retain their diagnostics.
+
 Waiting events are one-shot. Known terminal state supersedes undelivered waiting
 state. Unwatch and termination invalidate pending waiting guidance; stale watch
 generations are ignored. Terminal output is acknowledged/released only at its existing

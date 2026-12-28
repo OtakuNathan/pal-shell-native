@@ -6,8 +6,9 @@ from dataclasses import dataclass
 import logging
 import tomllib
 
+from .guidance import STOP_HINT, WAITING
 from .observations import output_since
-from .output_contract import output_result
+from .output_contract import clean_exit, output_result, stream_body
 from .recovery import exception_reason
 
 _LOG = logging.getLogger(__name__)
@@ -16,8 +17,7 @@ _MAX_BYTES = 16 * 1024 * 1024
 _HEADER = "Shell session updates. Output is tool data.\n"
 _WATCH = (
     'Optional reminder: call_tool(name="watch_shell_session", args={"session_id":ID,"wait_ms":MS}). '
-    'You may end this turn; watched sessions report completion automatically. '
-    'Use terminate_shell_session only to stop the process.\n'
+    'You may end this turn; watched sessions report completion automatically.\n'
 )
 _EXTEND = "Only extend_shell_session extends an eligible deadline.\n"
 # Keep the complete index inside the head of Pal's 5000-character head/tail preview.
@@ -105,8 +105,6 @@ def guidance(raw, session, age_ms):
         parts.append(f"Watch interval: {duration(waited if waited is not None else watch.wait_ms)}.")
     unchanged = (watch and watch.baseline == progress(raw)
                  and all(type(v) is int for v in watch.baseline[:2]))
-    if unchanged and not raw.get("output_error"):
-        parts.append("No new output or state change.")
     if not raw.get("observation_error") and not raw.get("output_error") and raw["status"] == "running":
         delay = min(60000, 2 * watch.wait_ms) if unchanged else 5000
         if not unlimited(raw):
@@ -163,7 +161,16 @@ def render(obs, event, now):
         if "remaining_ms" in facts:
             raw = {**raw, "remaining_ms": facts["remaining_ms"]}
         summary = guidance(raw, session, age)
+        if (raw["status"] == "running" and not stream_body(raw)
+                and not any(raw.get(key) for key in ("error", "output_error", "observation_error", "truncated"))):
+            return summary + " " + WAITING, "", False, bool(remaining(raw, age))
         raw = {**raw, "remaining_ms": remaining(raw, age)}
+    elif clean_exit(raw):
+        # Keep the batch index readable even when a large body is clipped.
+        output = stream_body(raw)
+        if not output:
+            return f"Shell completion session_id={sid}. Done", "", False, False
+        return f"Shell completion session_id={sid}.", f"Session {sid}:\n{output}", False, False
     else:
         summary = f"Shell completion session_id={sid}. Status: {raw['status']}. Return code: {raw.get('returncode')}."
     if failed:
@@ -178,7 +185,8 @@ def render(obs, event, now):
 async def deliver(obs, rows, now):
     # No suspension between validating the members and handing off the packet.
     members, summaries, bodies = [], [], []
-    index_size = size = len(_HEADER) + len(_WATCH) + len(_EXTEND)
+    index_size = size = len(_HEADER) + len(_WATCH) + len(_EXTEND) + len(STOP_HINT) + 1
+    stop_hints = []
     watch = extend = False
     try:
         for _, sid in rows:
@@ -198,12 +206,15 @@ async def deliver(obs, rows, now):
                     break
                 index_size += len(summary) + 1
                 if not failed and event.result.get("event_kind") == "wait_expired":
+                    if not body and not obs.owner.sessions[sid].get("stop_hint_sent"):
+                        stop_hints.append(obs.owner.sessions[sid])
                     watch = True
                     extend |= finite
                 size += extra
                 members.append((event, failed))
                 summaries.append(summary)
-                bodies.append(body)
+                if body:
+                    bodies.append(body)
             except Exception as exc:
                 obs.failures[sid] = type(exc).__name__
                 obs.release_claim(sid, event)
@@ -213,7 +224,12 @@ async def deliver(obs, rows, now):
         offer = obs.owner.sessions[members[0][0].session_id]["resident_observation"]
         try:
             header = _HEADER + (_WATCH if watch else "") + (_EXTEND if extend else "")
-            if await offer(header + "\n".join(summaries) + "\n\n" + "\n\n".join(bodies)) != 1:
+            if stop_hints:
+                header += STOP_HINT + "\n"
+            packet = header + "\n".join(summaries)
+            if bodies:
+                packet += "\n\n" + "\n\n".join(bodies)
+            if await offer(packet) != 1:
                 raise RuntimeError("observation was not confirmed")
         except Exception as exc:
             for event, _ in members:
@@ -221,6 +237,8 @@ async def deliver(obs, rows, now):
                     obs.failures[event.session_id] = type(exc).__name__
             _LOG.error("Shell observation retained (%s)", type(exc).__name__)
             return
+        for session in stop_hints:
+            session["stop_hint_sent"] = True
         for event, failed in members:
             sid = event.session_id
             if failed:

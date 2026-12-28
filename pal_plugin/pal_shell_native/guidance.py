@@ -15,6 +15,8 @@ NONZERO_EXIT_GUIDANCE = (
     "differences, and test runners can report failing tests. Earlier command steps may already have "
     "changed state; do not repeat them automatically."
 )
+WAITING = "No new output. Still waiting for the process to finish."
+STOP_HINT = "To stop early, use terminate_shell_session via call_tool with the session_id."
 RUNNING_SESSION_GUIDANCE = (
     "This shell is still running in the background. You may continue calling tools. "
     "Avoid changing its input files or writing to the same output locations with other operations: "

@@ -54,8 +54,12 @@ def test_resident_wakes_once(tmp_path, count, wait_ms):
             if expiry:
                 assert packet.count("Suggested wait_ms=600.") == count
                 assert "Shell completion" not in packet
+                assert packet.count("Still waiting") == count
+                assert "terminate_shell_session" not in packet
+                assert "returncode" not in packet
             else:
                 assert "Shell completion" in packet and "finished" in packet
+                assert "returncode" not in packet and "remaining_ms" not in packet
                 assert "wake event" not in packet
                 assert stamp - seen[0][0] < 3.95
     finally:

@@ -21,12 +21,13 @@ from pal.shared.tool_outcomes import EffectOutcome, RetryDirective
 from pal_shell_remote.plugin import RemoteHubClient
 from .capabilities import RemoteTargetProvider
 from .files import RemoteFiles
+from .guidance import STOP_HINT, WAITING
 from .local_engine import LocalEngine
 from .native_approval import ResidentApprovals, current_request
 from .runtime import NativeExecutionRuntime
 from .resident_state import FileCheckpoint
 from .notification import observe, window_seconds
-from .output_contract import ShellCompleteResult, result_guidance
+from .output_contract import ShellCompleteResult, clean_exit, result_guidance
 
 _LOG = logging.getLogger(__name__)
 
@@ -44,11 +45,10 @@ def _wait_guidance(facts):
     if not facts.get("tty"):
         choices.append("To wait for exit without polling, read_shell_session(wait_ms: integer 1..300000). "
                        "Waiting does not extend the deadline.")
-    choices.append("Use terminate_shell_session only if you intend to stop the process.")
     return " ".join(choices)
 
 
-def _shell_metadata(result, can_notify, *, waited=False):
+def _shell_metadata(result, can_notify, *, waited=False, stop_hint_sent=False):
     if result.kind != "complete":
         hint = result.recovery_hint.strip()
         if not hint and not result.affordances:
@@ -71,15 +71,19 @@ def _shell_metadata(result, can_notify, *, waited=False):
     if not isinstance(result, ShellCompleteResult):
         return {}
     facts = result.shell_metadata
-    if (facts.get("status") == "exited" and facts.get("returncode") == 0
-            and not result.output_error
-            and not any(facts.get(key) for key in ("signal", "error", "truncated", "output_error", "observation_error"))):
+    if clean_exit(facts) and not result.output_error:
         return {}
     metadata = {"details": {"shell": facts}}
     hint = result_guidance(facts)
     if facts.get("status") in ("running", "terminating"):
-        if not result.llm_text:
-            hint += " No new output."
+        waiting = (facts["status"] == "running" and not result.llm_text and not result.output_error
+                   and not any(facts.get(key) for key in ("error", "output_error", "truncated", "observation_error")))
+        if waiting:
+            hint = WAITING
+            if not stop_hint_sent and facts.get("session_id"):
+                hint += " " + STOP_HINT
+        elif facts["status"] == "terminating":
+            hint = "Termination requested. Waiting for the process to exit."
         if facts.get("observation_error"):
             hint += " Automatic notification failed. Check session status before relying on delivery."
         elif can_notify and facts.get("watching"):
@@ -281,6 +285,8 @@ class ResidentShell:
             return True
 
         async def acknowledge():
+            if session and STOP_HINT in metadata.get("recovery", ""):
+                session["stop_hint_sent"] = True
             await runtime.acknowledge_tool_result_async(call.call_id, turn)
             if session and session.get("resident_observation") and self.observer is None:
                 self.observer = asyncio.create_task(self._observe())
@@ -299,6 +305,7 @@ class ResidentShell:
         metadata = _shell_metadata(
             result, bool(session and session.get("resident_observation")),
             waited=type(wait_ms) is int and wait_ms > 0,
+            stop_hint_sent=bool(session and session.get("stop_hint_sent")),
         )
         text = result.llm_text
         if isinstance(result, ShellCompleteResult) and not metadata and not text:

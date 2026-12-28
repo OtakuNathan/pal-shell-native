@@ -58,7 +58,11 @@ class NativeContractTests(unittest.TestCase):
         self.assertNotIn('delivered automatically', failure_hint)
         self.assertIn('notification failed', failure_hint)
         self.assertNotIn('extend_shell_session', first)
-        self.assertNotIn('terminate_shell_session', first)
+        self.assertIn('terminate_shell_session', first)
+        self.assertIn('Still waiting', first)
+        again = _shell_metadata(result, True, waited=True, stop_hint_sent=True)['recovery']
+        self.assertIn('Still waiting', again)
+        self.assertNotIn('terminate_shell_session', again)
         waited = _shell_metadata(result, True, waited=True)['recovery']
         self.assertIn('session_id=7', waited)
         self.assertIn('extend_shell_session(extend_by_ms: integer 1..2147483647)', waited)
