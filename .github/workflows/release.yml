@@ -7,9 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       pal_ref:
-        description: 'Published Pal revision matching the exported file engine (source hashes are checked)'
+        description: 'Override the File Core SOURCE.json revision (source hashes are checked)'
         required: false
-        default: 'b782338a345be431fef143808272f428bcc7c4a0'
 permissions:
   contents: read
 jobs:
@@ -68,10 +67,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - name: Resolve the exported File Core revision
+        id: pal
+        run: python scripts/pal_host_revision.py >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: OtakuNathan/Pal
-          ref: ${{ inputs.pal_ref || 'b782338a345be431fef143808272f428bcc7c4a0' }}
+          ref: ${{ inputs.pal_ref || steps.pal.outputs.ref }}
           path: .pal
       - run: python -m pip install . './.pal[test]'
         env:
@@ -143,11 +145,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - name: Resolve the exported File Core revision
+        id: pal
+        run: python scripts/pal_host_revision.py >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: OtakuNathan/Pal
-          ref: ${{ inputs.pal_ref || 'b782338a345be431fef143808272f428bcc7c4a0' }}
+          ref: ${{ inputs.pal_ref || steps.pal.outputs.ref }}
           path: .pal
+      - name: Verify the Pal pairing before assembling the plugin
+        run: python .pal/scripts/export_file_core.py python/pal_shell_worker/_file_core --check
       - run: python -m pip install ./.pal
       - uses: actions/download-artifact@v4
         with:

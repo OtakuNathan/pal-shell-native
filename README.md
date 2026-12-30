@@ -8,10 +8,12 @@ Flux Foundry and statically linked libuv.
 
 [Native Shell second-stage architecture and migration plan](docs/native-shell-migration-plan.md) — audited 0.9.1 baseline and staged native ownership/contract work.
 
-Install the plugin package through Pal and attach it.
-Attaching replaces Pal's built-in shell through the generic execution extension
-port. Detaching restores the built-in shell after outstanding work is settled.
-Installing the wheel alone does not activate Native shell.
+Install the plugin package through Pal and attach it. The device replaces the
+`execution.v1` group (`run_shell`, `read_file`, `edit_file`, `write_file`) as
+one unit. It delegates local file operations to Pal's existing file owner.
+The plugin selects the worker for other targets. A fault holds the binding
+unavailable until recovery or confirmed detach. Only a completed detach
+restores the basic tools. Installing a wheel alone leaves routing unchanged.
 
 After a sidecar crash, recovery closes settled remote file scopes and preserves
 the operation ledger. Exact edits verify current text at commit. Read the full file again before overwriting it. Pending or unresolved
@@ -87,9 +89,16 @@ Version 0.6.1 clears pending file work when submission is explicitly refused bef
 execution. Lost submission replies and failed queries retain the original operation
 for reconciliation; they never authorize replaying a write.
 
-The private worker file engine is exported from the matching Pal source. Run
-`python ../Pal/scripts/export_file_core.py python/pal_shell_worker/_file_core --check`
-to verify the pairing. Both repositories must be updated together.
+The private worker file engine is exported from the matching Pal source.
+CI reads the exact Pal commit from `python/pal_shell_worker/_file_core/SOURCE.json`
+and checks the exported files against that checkout. To change the pairing,
+export from a clean, published Pal commit and run the check before committing
+the generated files. Set `PAL` to the corresponding checkout.
+
+```sh
+python "$PAL/scripts/export_file_core.py" python/pal_shell_worker/_file_core
+python "$PAL/scripts/export_file_core.py" python/pal_shell_worker/_file_core --check
+```
 
 ## Compatibility
 
@@ -471,6 +480,11 @@ The enhanced Shell sidecar batches ready watch reminders for the same original
 reply route, including sessions from different turns. The first ready reminder
 sets a fixed window. Later arrivals cannot postpone it. Idle sessions need no
 aggregation timer. Missing route information keeps a session separate.
+
+The device offers the batch through the reverse Portal call with the
+`origin.v1` grant. Each member keeps its own output budget, snapshot and
+event identity. The Hub routes the receipt back to the issuing attachment.
+Shell settles the member claims only after receiving their disposition.
 
 Set the optional window in the plugin's private `config/remote.toml` and reload
 the plugin when idle. The default is 1000 ms. Use an integer from 0 to 1000.

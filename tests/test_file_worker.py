@@ -89,6 +89,8 @@ class FileWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unseen['status'], 'ok')
         _, edited = await self.execute('edit', args)
         self.assertEqual(edited['status'], 'ok', edited)
+        self.assertEqual(edited['llm_text'], 'Done')
+        self.assertTrue(edited['context_delivery'])
         self.assertEqual(path.read_bytes(), b'\xef\xbb\xbfgreetings\r\nhidden\r\n')
         self.live.clear()
         self.revision += 1
@@ -103,6 +105,8 @@ class FileWorkerTests(unittest.IsolatedAsyncioTestCase):
         content = '字' * 300000
         oid, written = await self.execute('write', {'file_path': str(path), 'content': content})
         self.assertEqual(written['status'], 'ok', written)
+        self.assertEqual(written['llm_text'], 'Done')
+        self.assertTrue(written['context_delivery'])
         self.assertEqual(path.read_bytes(), content.encode('utf-8'))
         self.assertEqual(await self.query(oid), written)
         ref = await self.upload({'scope': 'test', 'revision': self.revision, 'action': 'write',
