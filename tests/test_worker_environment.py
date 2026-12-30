@@ -1,9 +1,30 @@
 import os
+import subprocess
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from pal_shell_worker import metadata
 from pal_shell_worker.environment import restore_subprocess_environment
+
+
+class PowerShellProbeTests(unittest.TestCase):
+    def test_cold_start_has_a_bounded_probe_and_never_retries_or_assumes_success(self):
+        executable = 'powershell.exe'
+        with patch.object(metadata, 'os', SimpleNamespace(name='nt')), \
+                patch.object(subprocess, 'CREATE_NO_WINDOW', 0, create=True), \
+                patch.object(subprocess, 'run') as run:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout=b'5.1.0\r\n')
+            self.assertTrue(metadata.shell_info(executable)['verified'])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs['timeout'], 20)
+            self.assertIn('-NoProfile', run.call_args.args[0])
+            self.assertFalse(metadata.shell_info('unrecognized.exe')['verified'])
+            run.reset_mock()
+            run.side_effect = subprocess.TimeoutExpired(executable, 20)
+            self.assertFalse(metadata.shell_info(executable)['verified'])
+            run.assert_called_once()
 
 
 class WorkerEnvironmentTests(unittest.TestCase):

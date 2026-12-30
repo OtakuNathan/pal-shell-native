@@ -8,6 +8,12 @@ import platform
 import subprocess
 
 
+# Windows uses this probe only for the configured PowerShell version. The
+# first launch on a fresh host can take over ten seconds. Bound that one
+# attempt separately from the POSIX metadata probes and from user commands.
+_POWERSHELL_PROBE_SECONDS = 20
+
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -16,7 +22,8 @@ def command(argv):
     if os.name == 'nt':
         try:
             result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+                                    stderr=subprocess.DEVNULL, timeout=_POWERSHELL_PROBE_SECONDS,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
             return result.stdout.decode('utf-8', errors='replace').strip() if result.returncode == 0 and len(result.stdout) <= 65536 else None
         except (OSError, subprocess.TimeoutExpired):
             return None
