@@ -15,7 +15,7 @@ from pal.execution.tool_facade import (
 
 from .adapter import ShellRuntime, ShellRejected, TERMINAL, READ_EFFECTS
 from .output_contract import (
-    PendingOutput, SHELL_SNAPSHOT_COVERAGE, ShellCompleteResult, ShellOutput, output_result, with_target_label,
+    PendingOutput, SHELL_SNAPSHOT_COVERAGE, ShellCompleteResult, ShellOutput, output_result, with_target_label, clean_exit, status_text,
 )
 from .tools import session_affordances
 from .capabilities import SESSION_CAPABILITIES
@@ -642,7 +642,8 @@ class NativeExecutionRuntime(ExecutionRuntime):
             return result
         if isinstance(raw, ShellOutput) and isinstance(result, CompleteResult):
             facts = {key: value for key, value in raw.structured.items() if key not in {"stdout", "stderr"}}
-            result = ShellCompleteResult(**{**vars(result), "llm_text": raw.stream_body}, shell_metadata=facts)
+            body = raw.stream_body or ("Done" if clean_exit(facts) else "")
+            result = ShellCompleteResult(**{**vars(result), "llm_text": body}, shell_metadata=facts)
         pending = self.shell_owner.pending.get(call.call_id)
         if pending and isinstance(result, CompleteResult):
             pending.prepared = True
@@ -657,7 +658,8 @@ class NativeExecutionRuntime(ExecutionRuntime):
     def _invocation_metadata_values(result, **kwargs):
         metadata = ExecutionRuntime._invocation_metadata_values(result, **kwargs)
         if isinstance(result, ShellCompleteResult):
-            metadata["shell"] = result.shell_metadata
+            if not clean_exit(result.shell_metadata):
+                metadata["status_text"] = "[Shell status] " + status_text(result.shell_metadata)
         return metadata
 
     @classmethod

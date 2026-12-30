@@ -6,9 +6,12 @@ from dataclasses import dataclass
 import logging
 import tomllib
 
+from pal.execution.io_tool_models import SHELL_OUTPUT_DEFAULT
+from pal.execution.tool_observations import ObservationItem
+
 from .guidance import STOP_HINT, WAITING
 from .observations import output_since
-from .output_contract import clean_exit, output_result, stream_body
+from .output_contract import clean_exit, result_guidance, shell_payload, status_text, stream_body
 from .recovery import exception_reason
 
 _LOG = logging.getLogger(__name__)
@@ -20,8 +23,7 @@ _WATCH = (
     'You may end this turn; watched sessions report completion automatically.\n'
 )
 _EXTEND = "Only extend_shell_session extends an eligible deadline.\n"
-# Keep the complete index inside the head of Pal's 5000-character head/tail preview.
-_INDEX_CHARS = 2400
+_MAX_ITEMS = 64
 
 
 def window_seconds(root):
@@ -166,45 +168,49 @@ def render(obs, event, now):
             return summary + " " + WAITING, "", False, bool(remaining(raw, age))
         raw = {**raw, "remaining_ms": remaining(raw, age)}
     elif clean_exit(raw):
-        # Keep the batch index readable even when a large body is clipped.
         output = stream_body(raw)
         if not output:
             return f"Shell completion session_id={sid}. Done", "", False, False
-        return f"Shell completion session_id={sid}.", f"Session {sid}:\n{output}", False, False
+        return f"Shell completion session_id={sid}.", output, False, False
     else:
-        summary = f"Shell completion session_id={sid}. Status: {raw['status']}. Return code: {raw.get('returncode')}."
+        summary = f"Shell completion session_id={sid}."
     if failed:
         summary += " Output unavailable. Check inspect_shell_status before retrying export."
-    result = output_result(raw)
-    body = f"Session {sid}:\n{result.llm_text}"
-    if result.recovery_hint:
-        body += "\n" + result.recovery_hint
+    # Preserve status and recovery even for a one-character output budget.
+    body = stream_body(raw)
+    detail = status_text(shell_payload(raw), notification=True)
+    if detail:
+        summary += " " + detail
+    hint = result_guidance(raw)
+    if hint:
+        summary += "\n" + hint
     return summary, body, failed, bool(remaining(raw, 0))
 
 
 async def deliver(obs, rows, now):
     # No suspension between validating the members and handing off the packet.
-    members, summaries, bodies = [], [], []
-    index_size = size = len(_HEADER) + len(_WATCH) + len(_EXTEND) + len(STOP_HINT) + 1
+    members, items = [], []
+    size = len((_HEADER + _WATCH + _EXTEND + STOP_HINT + "\n").encode())
     stop_hints = []
     watch = extend = False
     try:
         for _, sid in rows:
+            if len(items) == _MAX_ITEMS:
+                break
             event = obs.claim(sid, "resident")
             if event is None:
                 continue
             try:
                 summary, body, failed, finite = render(obs, event, now)
+                if len(summary.encode()) + (size if not items else 0) + 2 > 16 * 1024:
+                    summary = (f"Shell session_id={sid}. [tool_meta_limit] Status exceeded 16 KiB. "
+                               "Inspect the session before repeating any operation.")
                 extra = len(summary.encode()) + len(body.encode()) + 3
                 if size + extra > _MAX_BYTES:
                     if not members:
                         raise ValueError("individual observation exceeds Portal limit")
                     obs.release_claim(sid, event)
                     break
-                if members and index_size + len(summary) + 1 > _INDEX_CHARS:
-                    obs.release_claim(sid, event)
-                    break
-                index_size += len(summary) + 1
                 if not failed and event.result.get("event_kind") == "wait_expired":
                     if not body and not obs.owner.sessions[sid].get("stop_hint_sent"):
                         stop_hints.append(obs.owner.sessions[sid])
@@ -212,9 +218,8 @@ async def deliver(obs, rows, now):
                     extend |= finite
                 size += extra
                 members.append((event, failed))
-                summaries.append(summary)
-                if body:
-                    bodies.append(body)
+                limit = obs.owner.sessions[sid].get("max_output_chars", SHELL_OUTPUT_DEFAULT)
+                items.append(ObservationItem(body, limit, summary + ("\n\n" if body else "")))
             except Exception as exc:
                 obs.failures[sid] = type(exc).__name__
                 obs.release_claim(sid, event)
@@ -226,10 +231,9 @@ async def deliver(obs, rows, now):
             header = _HEADER + (_WATCH if watch else "") + (_EXTEND if extend else "")
             if stop_hints:
                 header += STOP_HINT + "\n"
-            packet = header + "\n".join(summaries)
-            if bodies:
-                packet += "\n\n" + "\n\n".join(bodies)
-            if await offer(packet) != 1:
+            # One claim and one wake. Never flatten independently budgeted sessions.
+            items[0] = items[0]._replace(prefix=header + items[0].prefix)
+            if await offer(items) != 1:
                 raise RuntimeError("observation was not confirmed")
         except Exception as exc:
             for event, _ in members:

@@ -71,12 +71,11 @@ class ContractReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Check exit status', description.llm_text)
         self.assertNotIn('rg/grep exit 1 means no matches', description.llm_text)
         result = await self.tool('run_shell', {'cmd': 'printf command-output; printf cause >&2; exit 7'})
-        metadata = json.loads(result.llm_text.rsplit('Tool result metadata: ', 1)[1])
         self.assertEqual(result.structured['returncode'], 7)
         self.assertIn('cause', result.llm_text)
-        self.assertEqual(metadata['effect'], 'applied')
-        self.assertIn('rg/grep exit 1 means no matches', metadata['recovery'])
-        self.assertIn('do not repeat them automatically', metadata['recovery'])
+        self.assertEqual(result.invocation_result.effect.value, 'applied')
+        self.assertIn('rg/grep exit 1 means no matches', result.llm_text)
+        self.assertIn('do not repeat them automatically', result.llm_text)
 
     async def test_shell_budget_counts_only_stream_characters(self):
         for count in (0, 680, 700, 701):
@@ -84,8 +83,9 @@ class ContractReviewTests(unittest.IsolatedAsyncioTestCase):
                 command = f"python3 -c 'import sys; sys.stderr.write(chr(30028) * {count})'; exit 7"
                 result = await self.runtime.execute_tool_async(new_tool_call(name='run_shell', args={'cmd': command}),
                     turn_id='test', budget=ToolCallBudget(max_output_chars=700, preview_chars=100))
-                body, suffix = result.llm_text.rsplit('Tool result metadata: ', 1)
-                facts = json.loads(suffix)['shell']
+                body = result.invocation_result.llm_text
+                self.assertIn("Exit code: 7", result.llm_text)
+                facts = result.invocation_result.shell_metadata
                 self.assertEqual((facts['status'], facts['returncode']), ('exited', 7))
                 self.assertNotIn('stderr', facts)
                 self.assertNotIn('returncode', body)
@@ -105,8 +105,8 @@ class ContractReviewTests(unittest.IsolatedAsyncioTestCase):
                     'cmd': "printf 'stdout-head\\n%06000d\\n' 1; printf 'stderr-head\\n%06000d\\nspecific-stderr-tail' 2 >&2; exit 7"}),
                     turn_id='test', budget=ToolCallBudget(max_output_chars=cap, preview_chars=100))
                 self.assertEqual(len(result.snapshot_refs), 1)
-                self.assertEqual(result.llm_text.count('"returncode":7'), 1)
-                self.assertEqual(result.llm_text.count('"status":"exited"'), 1)
+                self.assertEqual(result.llm_text.count('Exit code: 7'), 1)
+                self.assertEqual(result.llm_text.count('Status: exited'), 1)
                 self.assertEqual(result.llm_text.count('Output snapshot:'), 1)
                 self.assertIn('rg/grep exit 1 means no matches', result.llm_text)
                 if cap == 800:
@@ -123,11 +123,10 @@ class ContractReviewTests(unittest.IsolatedAsyncioTestCase):
     async def test_launch_failure_has_no_applied_effect_and_retains_cause(self):
         with tempfile.TemporaryDirectory() as root:
             result = await self.tool('run_shell', {'cmd': 'true', 'cwd': str(Path(root) / 'absent')})
-        metadata = json.loads(result.llm_text.rsplit('Tool result metadata: ', 1)[1])
         self.assertEqual(result.structured['status'], 'failed')
         self.assertIn('shell spawn', result.llm_text)
-        self.assertEqual(metadata['effect'], 'not_started')
-        self.assertIn('command did not start', metadata['recovery'])
+        self.assertEqual(result.invocation_result.effect.value, 'not_started')
+        self.assertIn('command did not start', result.llm_text)
 
     async def test_terminal_failures_explain_status_without_erasing_effects(self):
         for args, status, hint in (

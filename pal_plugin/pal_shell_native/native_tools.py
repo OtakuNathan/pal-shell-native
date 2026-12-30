@@ -6,7 +6,7 @@ import inspect
 import json
 import logging
 import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from pal.core.module_registry import ModuleHandle, MODULE_TIER_CORE_FOUNDATION, MODULE_TIER_DETACHABLE
@@ -27,7 +27,7 @@ from .native_approval import ResidentApprovals, current_request
 from .runtime import NativeExecutionRuntime
 from .resident_state import FileCheckpoint
 from .notification import observe, window_seconds
-from .output_contract import ShellCompleteResult, clean_exit, result_guidance
+from .output_contract import ShellCompleteResult, clean_exit, result_guidance, status_text
 
 _LOG = logging.getLogger(__name__)
 
@@ -48,7 +48,14 @@ def _wait_guidance(facts):
     return " ".join(choices)
 
 
-def _shell_metadata(result, can_notify, *, waited=False, stop_hint_sent=False):
+@dataclass(frozen=True)
+class ShellNotice:
+    metadata: dict
+    includes_stop_hint: bool = False
+    meta: str = ""
+
+
+def _shell_metadata(result, can_notify, *, waited=False, stop_hint_sent=False) -> ShellNotice:
     if result.kind != "complete":
         hint = result.recovery_hint.strip()
         if not hint and not result.affordances:
@@ -67,13 +74,16 @@ def _shell_metadata(result, can_notify, *, waited=False, stop_hint_sent=False):
             metadata["error"] = result.public_error
         if result.public_returncode is not None:
             metadata["returncode"] = result.public_returncode
-        return metadata
+        return ShellNotice(metadata)
     if not isinstance(result, ShellCompleteResult):
-        return {}
+        return ShellNotice({})
     facts = result.shell_metadata
     if clean_exit(facts) and not result.output_error:
-        return {}
-    metadata = {"details": {"shell": facts}}
+        return ShellNotice({})
+    includes_stop_hint = False
+    summary = status_text(facts)
+    if result.output_error and not facts.get("output_error"):
+        summary += f". Output error: {result.output_error}"
     hint = result_guidance(facts)
     if facts.get("status") in ("running", "terminating"):
         waiting = (facts["status"] == "running" and not result.llm_text and not result.output_error
@@ -81,6 +91,7 @@ def _shell_metadata(result, can_notify, *, waited=False, stop_hint_sent=False):
         if waiting:
             hint = WAITING
             if not stop_hint_sent and facts.get("session_id"):
+                includes_stop_hint = True
                 hint += " " + STOP_HINT
         elif facts["status"] == "terminating":
             hint = "Termination requested. Waiting for the process to exit."
@@ -97,8 +108,8 @@ def _shell_metadata(result, can_notify, *, waited=False, stop_hint_sent=False):
         if choices:
             hint += " " + choices
     if hint:
-        metadata["recovery"] = hint
-    return metadata
+        summary += "\n" + hint
+    return ShellNotice({}, includes_stop_hint, "[Shell status] " + summary)
 
 
 class ResidentFiles(RemoteFiles):
@@ -244,6 +255,10 @@ class ResidentShell:
         runtime = self.runtime
         runtime.execution_sessions.begin_turn(runtime_root=self.root, turn_id=turn, scope_key=scope)
         invoke = runtime.invoke_direct_tool_async if context["mode"] == "direct" else runtime.invoke_indirect_tool_async
+        # Capture before awaiting the read, which may retire the session.
+        read_budget = None
+        if context["alias"] == "read_shell_session" and type(args.get("session_id")) is int:
+            read_budget = runtime.shell_owner.sessions.get(args["session_id"], {}).get("max_output_chars")
         token = current_request.set((turn, context["request_approval"]))
         try:
             # Only host-local file operations share the resident's file authority.
@@ -285,7 +300,7 @@ class ResidentShell:
             return True
 
         async def acknowledge():
-            if session and STOP_HINT in metadata.get("recovery", ""):
+            if session and notice.includes_stop_hint:
                 session["stop_hint_sent"] = True
             await runtime.acknowledge_tool_result_async(call.call_id, turn)
             if session and session.get("resident_observation") and self.observer is None:
@@ -302,13 +317,13 @@ class ResidentShell:
 
         custody = FacetDeliveryHandle(commit=commit, abort=abort, acknowledge=acknowledge)
         wait_ms = args.get("wait_ms") if context["alias"] == "read_shell_session" else None
-        metadata = _shell_metadata(
+        notice = _shell_metadata(
             result, bool(session and session.get("resident_observation")),
             waited=type(wait_ms) is int and wait_ms > 0,
             stop_hint_sent=bool(session and session.get("stop_hint_sent")),
         )
         text = result.llm_text
-        if isinstance(result, ShellCompleteResult) and not metadata and not text:
+        if isinstance(result, ShellCompleteResult) and not notice.meta and not notice.metadata and not text:
             text = "Done"
         # Remote workers can still send full diffs. Keep their delivery evidence intact.
         if (ok and context["alias"] in ("write_file", "edit_file") and result.effect == EffectOutcome.APPLIED
@@ -320,12 +335,12 @@ class ResidentShell:
                 text = "Done"
         return FacetToolOutcome(
             ok, text, receipt=receipt, delivery=custody, affordances=tuple(result.affordances),
-            model_metadata=metadata,
+            meta=notice.meta, model_metadata=notice.metadata, session_output_chars=read_budget if ok else None,
             structured=result.output if ok and isinstance(result.output, dict) else None,
         )
 
 
-PAL_TOOL_FACET_API = 2
+PAL_TOOL_FACET_API = 3
 
 
 def register_native_tools(register, runtime_root, set_approval_policy, *, local_files=None):

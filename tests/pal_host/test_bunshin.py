@@ -75,7 +75,7 @@ class BunshinNativeTests(unittest.IsolatedAsyncioTestCase):
         await self.host.before_model(self.memory, 'role', noop)
         await self.ack_ready()
         text = '\n'.join(message.text for message in self.messages())
-        self.assertIn('"returncode":7', text)
+        self.assertIn('Exit code: 7', text)
         self.assertIn('role-cause', text)
         self.assertIn('rg/grep exit 1 means no matches', text)
         self.assertFalse(self.host.has_work)

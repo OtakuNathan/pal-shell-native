@@ -172,7 +172,9 @@ socket_path = "{sock}"
                 action, = metadata["affordances"]
                 self.assertEqual(action["arguments"]["name"], "read_shell_session")
                 self.assertEqual(action["arguments"]["args"]["session_id"], session_id)
-                self.assertNotIn("call_tool(", metadata["recovery"])
+                self.assertNotIn("call_tool(", metadata["status_text"])
+                self.assertIn(f"session_id={session_id}.", metadata["status_text"])
+                self.assertNotIn("details", metadata)
                 self.assertEqual(probe(), 1)
                 result = call("read_shell_session", 20 + target, session_id=session_id, wait_ms=5000)
                 self.assertTrue(result[1], result)

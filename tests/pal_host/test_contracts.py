@@ -37,33 +37,39 @@ class NativeContractTests(unittest.TestCase):
         from pal_shell_native.output_contract import ShellCompleteResult, EffectOutcome
         facts = dict(status="exited", returncode=0, signal=0, truncated=False)
         result = ShellCompleteResult(output=facts, effect=EffectOutcome.APPLIED, llm_text="stdout:\nok", shell_metadata=facts)
-        self.assertEqual(_shell_metadata(result, True), {})
+        self.assertEqual(_shell_metadata(result, True).metadata, {})
         self.assertEqual(result.output, facts)
         for change in (dict(returncode=7), dict(signal=9), dict(truncated=True), dict(status="timed_out"),
                        dict(error="failed"), dict(output_error="lost"), dict(observation_error="offline")):
             with self.subTest(change=change):
                 updated = result.model_copy(update={"shell_metadata": facts | change})
-                self.assertEqual(_shell_metadata(updated, True)["details"]["shell"], facts | change)
+                text = _shell_metadata(updated, True).meta
+                self.assertIn("[Shell status]", text)
+                self.assertIn("Output truncated" if "truncated" in change else str(next(iter(change.values()))), text)
+                self.assertNotIn("null", text)
 
     def test_wait_choices_are_scoped_to_live_waits(self):
         from pal_shell_native.native_tools import _shell_metadata, _wait_guidance
         from pal_shell_native.output_contract import ShellCompleteResult, EffectOutcome
         facts = dict(session_id=7, status='running', remaining_ms=87182, watching=True, tty=False)
         result = ShellCompleteResult(output={}, effect=EffectOutcome.APPLIED, llm_text='', shell_metadata=facts)
-        first = _shell_metadata(result, True)['recovery']
+        notice = _shell_metadata(result, True)
+        self.assertTrue(notice.includes_stop_hint)
+        self.assertFalse(_shell_metadata(result, True, stop_hint_sent=True).includes_stop_hint)
+        first = notice.meta
         self.assertNotIn('call_tool(', first)
         self.assertIn('delivered automatically', first)
         failed = result.model_copy(update={'shell_metadata': dict(facts, observation_error='offline')})
-        failure_hint = _shell_metadata(failed, True)['recovery']
+        failure_hint = _shell_metadata(failed, True).meta
         self.assertNotIn('delivered automatically', failure_hint)
         self.assertIn('notification failed', failure_hint)
         self.assertNotIn('extend_shell_session', first)
         self.assertIn('terminate_shell_session', first)
         self.assertIn('Still waiting', first)
-        again = _shell_metadata(result, True, waited=True, stop_hint_sent=True)['recovery']
+        again = _shell_metadata(result, True, waited=True, stop_hint_sent=True).meta
         self.assertIn('Still waiting', again)
         self.assertNotIn('terminate_shell_session', again)
-        waited = _shell_metadata(result, True, waited=True)['recovery']
+        waited = _shell_metadata(result, True, waited=True).meta
         self.assertIn('session_id=7', waited)
         self.assertIn('extend_shell_session(extend_by_ms: integer 1..2147483647)', waited)
         self.assertIn('read_shell_session(wait_ms: integer 1..300000)', waited)

@@ -7,6 +7,7 @@ from pydantic import ConfigDict, Field, model_validator
 
 from pal.execution.capabilities import ExecutionIntrospectionProvider
 from pal.execution.contracts import CapabilityResult
+from pal.execution.io_tool_models import SHELL_OUTPUT_CAP, SHELL_OUTPUT_DEFAULT
 from pal.execution.targets import ExecutionTarget, TARGET_DESCRIPTION
 from pal.execution.tool_facade import EmptyToolInput, StrictToolModel, StructuredToolOutput, ToolGuidance, ToolRejectedError
 from pal.execution.tool_semantics import DIRECT_CONTROL, INDIRECT_CONTROL, INDIRECT_LOCAL_READ
@@ -178,11 +179,14 @@ class NativeExecutionProvider(ExecutionIntrospectionProvider):
         continuation = owner.core.active_turn_context(turn_id) if owner.core is not None else None
         lease_id = call.meta["tool_call"].call_id
         owner.input_leases[lease_id] = (execution.result_snapshots, execution.result_snapshots.lease_request(turn_id))
-        delivery_context = {"input_lease_id": lease_id, "origin_turn": turn_id, "budget": budget, "binding": getattr(continuation, "delivery_binding", None),
+        # Presentation belongs to the call and its session, never to the worker protocol.
+        request = dict(call.args)
+        limit = min(request.pop("max_output_chars", SHELL_OUTPUT_DEFAULT), SHELL_OUTPUT_CAP)
+        delivery_context = {"max_output_chars": limit, "input_lease_id": lease_id, "origin_turn": turn_id, "budget": budget, "binding": getattr(continuation, "delivery_binding", None),
                             "committed": False, "cmd": call.args["cmd"], "tty": bool(call.args.get("tty")),
                             "transient": bool(call.meta.get("transient_execution"))}
         try:
-            result = await owner.shell.run(**dict(call.args), turn_id=turn_id, delivery_context=delivery_context, retain_output=True, load_output=False)
+            result = await owner.shell.run(**request, turn_id=turn_id, delivery_context=delivery_context, retain_output=True, load_output=False)
         except BaseException as exc:
             from .adapter import ShellRejected
             if (isinstance(exc, ShellRejected) or getattr(exc, "effect", "") == "not_started"

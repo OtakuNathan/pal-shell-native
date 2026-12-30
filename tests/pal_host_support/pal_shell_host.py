@@ -130,7 +130,7 @@ class ShellProvider:
     @capability_action(
         namespace="op", scope="module", family="exec", action_name="run",
         aliases=("prototype_run_shell",), InputModel=RunInput, OutputModel=StructuredToolOutput,
-        execution=DIRECT_CONTROL, async_handler_name="run_async",
+        execution=DIRECT_CONTROL(is_parallel_safe=False), async_handler_name="run_async",
         guidance=RUN_GUIDANCE,
     )
     def run(self, call):
@@ -138,7 +138,9 @@ class ShellProvider:
 
     async def run_async(self, call):
         budget = call.meta.get("budget")
-        result = await self.runtime.run(**dict(call.args), turn_id=call.meta.get("turn_id") or "",
+        request = dict(call.args)
+        request.pop("max_output_chars", None)
+        result = await self.runtime.run(**request, turn_id=call.meta.get("turn_id") or "",
                                         retain_output=True, load_output=False)
         if result["session_id"]:
             self.runtime.completion_budgets[result["session_id"]] = budget
@@ -147,7 +149,7 @@ class ShellProvider:
     @capability_action(
         namespace="op", scope="module", family="exec", action_name="session",
         aliases=("manage_shell_session",), InputModel=SessionInput, OutputModel=StructuredToolOutput,
-        execution=INDIRECT_CONTROL, async_handler_name="session_async", guidance=SESSION_GUIDANCE,
+        execution=INDIRECT_CONTROL(is_parallel_safe=False), async_handler_name="session_async", guidance=SESSION_GUIDANCE,
     )
     def session(self, call):
         raise RuntimeError("prototype requires asynchronous execution")

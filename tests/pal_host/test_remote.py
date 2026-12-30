@@ -106,7 +106,9 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(watch.ok, watch.llm_text)
         task = asyncio.create_task(observe(self.owner, 1))
         try:
-            packet = await asyncio.wait_for(packets.get(), 4)
+            parts = await asyncio.wait_for(packets.get(), 4)
+            self.assertEqual(len(parts), 2)
+            packet = "".join(item.prefix + item.text for item in parts)
             for sid in ids:
                 self.assertIn(f"session_id={sid}.", packet)
             self.assertEqual(packet.count("Suggested wait_ms=200."), 2, packet)
@@ -148,7 +150,13 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path.read_text(), 'changed\nsecond\n')
         hidden = await self.tool('edit_file', target=1, file_path=str(path),
             edits=[{'old_string': 'second', 'new_string': 'hidden'}])
-        self.assertFalse(hidden.ok)
+        # Exact evidence can come from another tool. A read window is no longer a write grant.
+        self.assertTrue(hidden.ok, hidden.llm_text)
+        self.assertEqual(path.read_text(), 'changed\nhidden\n')
+        stale = await self.tool('edit_file', target=1, file_path=str(path),
+            edits=[{'old_string': 'second', 'new_string': 'outdated'}])
+        self.assertFalse(stale.ok)
+        self.assertEqual(path.read_text(), 'changed\nhidden\n')
         shell = await self.tool('run_shell', target='test', cmd='true')
         self.assertTrue(shell.ok, shell.text)
         self.assertIn('test (1)', shell.text)
@@ -436,7 +444,7 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.port.request = malformed
         result = await self.tool('run_shell', target=1, cmd='printf must-not-run')
         self.assertFalse(result.ok)
-        self.assertIn('not_started', result.llm_text)
+        self.assertIn('did not start', result.llm_text)
         self.assertFalse(self.owner.shell.operations)
         self.assertFalse(self.worker.operations)
         self.assertFalse(self.hub.slots[1].execution.status()['blocked'])
@@ -541,17 +549,18 @@ class RemoteRoutingTests(unittest.IsolatedAsyncioTestCase):
         retired = files.scopes[key]
         self.assertEqual(retired['revision'], old['revision'] + 1)
         self.assertIn(old['scope'], files.deferred_closures)
+        # An external change invalidates old evidence even after a restart.
+        path.write_text('external\n')
         edit = await self.tool('edit_file', target=1, file_path=str(path),
                                edits=[{'old_string': 'before', 'new_string': 'after'}])
         self.assertFalse(edit.ok)
-        self.assertEqual(path.read_text(), 'before\n')
+        self.assertEqual(path.read_text(), 'external\n')
         await asyncio.gather(*tuple(files.tasks))
         self.assertFalse(files.deferred_closures)
         self.assertEqual(retired['acked'], retired['revision'])
         self.assertNotEqual(files.scopes[key]['scope'], old['scope'])
-        await read_and_commit()
         edit = await self.tool('edit_file', target=1, file_path=str(path),
-                               edits=[{'old_string': 'before', 'new_string': 'after'}])
+                               edits=[{'old_string': 'external', 'new_string': 'after'}])
         self.assertTrue(edit.ok, edit.llm_text)
         self.assertEqual(path.read_text(), 'after\n')
 

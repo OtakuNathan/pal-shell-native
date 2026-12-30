@@ -95,19 +95,22 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
                 return 1
 
             self.owner.sessions[sid] = dict(self.owner.sessions[7], resident_observation=offer,
-                                            notification_route=route, origin_turn=str(sid))
+                                            notification_route=route, origin_turn=str(sid), max_output_chars=1000 + sid)
             self.shell._completions[sid] = Completion(sid, str(sid), self.raw(
                 session_id=sid, event_sequence=1, event_kind="wait_expired", has_deadline=False,
                 remaining_ms=None, stdout_total=6000 if sid == 7 else 0))
         task = asyncio.create_task(observe(self.owner, .08))
         try:
             results = dict([await asyncio.wait_for(packets.get(), 2) for _ in range(2)])
-            self.assertEqual(results['a'].count("Shell wake event"), 10)
-            self.assertIn('session_id=16.', results['a'][:2400])
-            self.assertNotIn('session_id=17.', results['a'])
-            self.assertEqual(results['b'].count("Shell wake event"), 2)
-            self.assertEqual(results['b'].count("terminate_shell_session"), 1)
-            self.assertNotIn('session_id=7.', results['b'])
+            for key, expected in (('a', range(7, 17)), ('b', range(17, 19))):
+                parts = results[key]
+                self.assertIsInstance(parts, list)
+                self.assertEqual(len(parts), len(expected))
+                self.assertTrue(all(p.prefix.count("Shell wake event") == 1 for p in parts))
+                for sid in expected:
+                    part, = [p for p in parts if f'session_id={sid}.' in p.prefix]
+                    self.assertEqual(part.max_output_chars, 1000 + sid)
+            self.assertEqual("".join(p.prefix for p in results['b']).count("terminate_shell_session"), 1)
             await asyncio.gather(*tuple(self.obs.acking.values()))
             self.assertEqual(self.shell.acks, 12)
             self.assertFalse(self.obs.pending or self.obs.received or self.obs.claims)
@@ -124,7 +127,37 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         summary, body, failed, _ = render(self.obs, event, asyncio.get_running_loop().time())
         self.assertFalse(failed)
         self.assertEqual(summary, "Shell completion session_id=7.")
-        self.assertEqual(body, "Session 7:\nstdout:\nxxxx")
+        self.assertEqual(body, "stdout:\nxxxx")
+
+    async def test_large_diagnostic_does_not_displace_command_output(self):
+        from pal_shell_native.notification import render
+        event = self.publish(status="failed", event_kind="terminal", returncode=1,
+                             error="故障" * 2000, stdout_total=6)
+        await self.prepared()
+        summary, body, _, _ = render(self.obs, event, asyncio.get_running_loop().time())
+        self.assertEqual(body, "stdout:\nxxxxxx")
+        self.assertIn("故障" * 2000, summary)
+        self.assertIn("Error: 故障", summary)
+        self.assertIn("Exit code: 1", summary)
+        self.assertLess(len(summary.encode()), 16384)
+
+    async def test_excessive_control_text_keeps_session_and_stdout(self):
+        from pal_shell_native.notification import deliver
+        packets = []
+        async def offer(items):
+            packets.extend(items)
+            return 1
+        self.owner.sessions[7]["resident_observation"] = offer
+        self.publish(status="failed", event_kind="terminal", returncode=1,
+                     error="大" * 5500, stdout_total=6)
+        await self.prepared()
+        await deliver(self.obs, [(0, 7)], asyncio.get_running_loop().time())
+        item, = packets
+        self.assertIn("session_id=7", item.prefix)
+        self.assertIn("[tool_meta_limit]", item.prefix)
+        self.assertEqual(item.text, "stdout:\nxxxxxx")
+        await asyncio.gather(*self.obs.acking.values())
+        self.assertEqual(self.shell.acks, 1)
 
     async def test_truncated_terminal_preserves_diagnostic_even_on_zero_exit(self):
         from pal_shell_native.notification import render
@@ -132,7 +165,7 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         await self.prepared()
         summary, body, _, _ = render(self.obs, event, asyncio.get_running_loop().time())
         self.assertNotIn("Done", summary)
-        self.assertIn('"truncated":true', body)
+        self.assertIn("Output truncated by worker", summary)
 
     async def test_terminal_preempts_window_and_replaces_wait(self):
         from pal_shell_native.notification import observe
@@ -150,7 +183,8 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(.02)
             self.assertFalse(self.obs.claims)
             self.publish(event_sequence=2, status="exited", event_kind="terminal", returncode=0)
-            text = await asyncio.wait_for(delivered.get(), .5)
+            item, = await asyncio.wait_for(delivered.get(), .5)
+            text = item.prefix + item.text
             self.assertTrue(text.endswith("Shell completion session_id=7. Done"), text)
             self.assertNotIn("returncode", text)
             self.assertNotIn("wake event", text)
@@ -176,7 +210,7 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
             async with asyncio.timeout(2):
                 while len(calls) < 2:
                     await asyncio.sleep(.01)
-            self.assertIn("Shell completion", calls[1])
+            self.assertIn("Shell completion", calls[1][0].prefix)
             self.assertFalse(self.obs.claims or self.obs.covered)
             self.assertEqual(self.shell.acks, 0)
             self.assertEqual(self.obs.pending[7].result["event_sequence"], 2)
@@ -190,6 +224,8 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         confirm = asyncio.Event()
 
         async def offer(text):
+            self.assertEqual(len(text), 2)
+            text = "".join(item.prefix + item.text for item in text)
             self.assertIn("Output unavailable", text)
             self.assertIn("session_id=8", text)
             received.set()
@@ -265,7 +301,7 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         packets = []
 
         async def offer(text):
-            packets.append(text)
+            packets.append(text[0].prefix)
             return 3 if len(packets) == 1 else 1
 
         session = self.owner.sessions[7]
@@ -291,7 +327,8 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         await self.prepared()
         observer = asyncio.create_task(ResidentShell._observe(SimpleNamespace(runtime=self.runtime, notification_window=1.0)))
         try:
-            text = await asyncio.wait_for(delivered, 2)
+            item, = await asyncio.wait_for(delivered, 2)
+            text = item.prefix + item.text
             self.assertIn('Shell wake event', text)
             self.assertIn('extend_shell_session', text)
             self.assertIn('terminate_shell_session', text)
@@ -542,10 +579,10 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
             await self.prepared()
         self.project()
         before = self.memory.active_l1_turn('t')
-        self.assertIn('output_error', before.messages[-1].text)
+        self.assertIn('Output error:', before.messages[-1].text)
         self.assertIn('exited', before.messages[-1].text)
-        self.assertIn('"name":"read_shell_session"', before.messages[-1].text)
-        self.assertIn('"args":{"session_id":7}', before.messages[-1].text)
+        self.assertIn('name="read_shell_session"', before.messages[-1].text)
+        self.assertIn('args={"session_id":7}', before.messages[-1].text)
         self.assertFalse(self.state()['outputs'])
         await asyncio.sleep(0)
         self.assertEqual(self.shell.acks, 0)

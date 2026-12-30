@@ -31,7 +31,7 @@ def test_resident_wakes_once(tmp_path, count, wait_ms):
         if len(seen) == 2:
             for m in messages:
                 if m["role"] == "tool":
-                    ids.append(int(re.search(r'"session_id"\s*:\s*(\d+)', str(m["content"]))[1]))
+                    ids.append(int(re.search(r'session_id=(\d+)', str(m["content"]))[1]))
             return _tool_calls_reply("arm", [
                 (f"watch{i}", "call_tool", {"name": "watch_shell_session",
                                             "args": {"session_id": sid, "wait_ms": wait_ms}})

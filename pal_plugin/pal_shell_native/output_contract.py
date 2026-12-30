@@ -63,6 +63,41 @@ def clean_exit(facts):
             and not any(facts.get(key) for key in ("signal", "error", "truncated", "output_error", "observation_error")))
 
 
+def status_text(facts, *, notification=False):
+    """Render public process facts. Notifications already identify the session and deadline."""
+    parts = []
+    sid = facts.get("session_id")
+    if sid and not notification:
+        parts.append(f"session_id={sid}")
+    status = facts.get("status")
+    if status and (not notification or status != "running"):
+        parts.append(f"Status: {status}")
+    if facts.get("returncode") is not None:
+        parts.append(f"Exit code: {facts['returncode']}")
+    if facts.get("signal"):
+        parts.append(f"Signal: {facts['signal']}")
+    if facts.get("tty") and not notification:
+        parts.append("PTY")
+    if status in ("running", "terminating") and not notification:
+        for label, flag, key in (("Deadline", "has_deadline", "remaining_ms"),
+                                 ("Wake", "has_wake", "wake_remaining_ms")):
+            value = facts.get(key)
+            if facts.get(flag) is False or (flag not in facts and key in facts and value is None):
+                if label == "Deadline":
+                    parts.append("No deadline")
+            elif type(value) is int:
+                parts.append(f"{label} in {value} ms")
+    if facts.get("truncated"):
+        parts.append("Output truncated by worker")
+    target = facts.get("target_name") or facts.get("target")
+    if target:
+        parts.append(f"Target: {target}")
+    for key, label in (("error", "Error"), ("output_error", "Output error"), ("observation_error", "Notification error")):
+        if facts.get(key):
+            parts.append(f"{label}: {facts[key]}")
+    return ". ".join(parts)
+
+
 def shell_receipt_text(payload):
     return with_target_label(render_structured_for_llm(payload), payload)
 

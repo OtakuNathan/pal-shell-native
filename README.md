@@ -494,8 +494,22 @@ state resets the suggestion to five seconds. Suggestions respect the remaining
 decision time. The model may end its turn and receive completion automatically
 while the session remains watched. Waiting never implicitly extends a deadline.
 
-The sidecar lists session summaries before output and splits oversized groups at
-session boundaries to keep summaries in the Resident preview. Each member retains
+`run_shell` accepts an optional positive integer `max_output_chars`.
+The default is 8,192 Unicode characters and requests above 40,000 are
+clamped. The combined stdout/stderr preview, manual session reads and
+later notifications inherit that command's budget. A small preview leaves
+the session identity, controls and snapshot lookup hint visible.
+The worker receives no output-budget option. Shell renders session details,
+exit codes and diagnostics as plain text outside the output preview. Clean
+foreground success needs only the streams or `Done`. Automatic notifications
+keep the session ID and timing in a separate prefix. An explicit status query
+can still return structured data.
+
+The sidecar sends one text part per session in a single observation. Execution
+budgets each part independently and keeps a separate snapshot for each spill.
+Groups split at session boundaries before exceeding 64 parts or 16 MiB.
+Install the Resident with list support before updating the sidecar. Single
+session notifications also carry their own preview budget. Each member retains
 its own event identity, generation, snapshot and output cursor. Only confirmed
 delivery permits the corresponding ACK. A failed output export keeps that
 session's output available for recovery without replaying its command.

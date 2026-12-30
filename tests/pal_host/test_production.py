@@ -95,8 +95,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
         invalid = await self.session(9223372036854775806, action="read")
         self.assertFalse(invalid.ok)
         self.assertIn("do not replay the command", invalid.invocation_result.recovery_hint)
-        metadata = json.loads(invalid.llm_text.rsplit('Tool result metadata: ', 1)[1])
-        self.assertEqual(metadata['error_code'], 'invalid_session')
+        self.assertEqual(invalid.invocation_result.error_code, 'invalid_session')
         self.assertEqual(invalid.llm_text.count(invalid.invocation_result.recovery_hint), 1)
         self.assertIn('invalid_session', invalid.llm_text)
 
@@ -107,15 +106,14 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.ok, result.text)
         self.assertFalse(result.snapshot_refs)
         self.assertEqual(result.invocation_result.llm_text, "")
-        header = json.loads(result.llm_text.split("Tool result metadata: ", 1)[1])["shell"]
-        self.assertEqual(header["status"], "running")
-        self.assertNotIn("request_id", header)
-        self.assertNotIn("runtime_epoch", header)
+        self.assertIn("Status: running", result.llm_text)
+        self.assertNotIn("request_id", result.llm_text)
+        self.assertNotIn("runtime_epoch", result.llm_text)
         hints = result.invocation_result.affordances
         self.assertEqual(len(hints), 1)
         self.assertEqual(hints[0].arguments, {'name': 'read_shell_session', 'args': {
             'session_id': result.structured['session_id'], 'wait_ms': 1000}})
-        self.assertTrue((await self.session(header["session_id"], action="terminate")).ok)
+        self.assertTrue((await self.session(result.structured["session_id"], action="terminate")).ok)
 
     async def test_output_recovery_is_internal_and_never_reexecutes_command(self):
         store = self.runtime.result_snapshots.capture_chunks

@@ -102,8 +102,8 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         stale = await self.session(sid)
         self.assertFalse(stale.ok)
         self.assertIn("invalid_session", stale.text)
-        metadata = json.loads(stale.llm_text.rsplit("Tool result metadata: ", 1)[1])
-        self.assertEqual(metadata["effect"], "not_started")
+        self.assertEqual(stale.invocation_result.effect.value, "not_started")
+        self.assertIn("did not start", stale.llm_text)
         self.assertIn("do not replay the command", stale.llm_text)
         self.assertIn("output snapshot", stale.llm_text)
 
