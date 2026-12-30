@@ -6,6 +6,18 @@ host's direct tool surface fixed. The plugin owns worker selection,
 sessions and operation evidence. Each reload creates a new attachment.
 Inspect the actual package contents and checksum before selecting it.
 
+The current 0.9.3 host requires a Pal build that grants
+`post_events: origin.v1` and the `execution.v1` replacement group. Update
+the host package and Pal together. The worker wire protocol is unchanged.
+One attachment replaces all four direct routes. Failure keeps them unavailable
+until recovery or an explicit detach. Only the enhanced device interprets the
+target. For local file calls it returns a single-use request to execute the
+original, validated invocation on the base file owner. This preserves overwrite
+protection and exact edit comparisons across a switch. The reply cannot select
+a different tool or supply arguments. Shell commands and worker targets never
+use this grant. Session notifications travel in the reverse direction over
+Portal. Only the receipt for the submitted event can settle its members.
+
 Use `execution: true` and `management: true` with the `remote` provider in
 a reviewed `pal.sidecar.v1` host plan. The private Shell root is
 `<runtime-root>/sidecars/remote`. Configuration, local session numbering

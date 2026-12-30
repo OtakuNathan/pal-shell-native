@@ -12,6 +12,14 @@ from pal_shell_native.capabilities import RemoteTargetProvider
 from pal_shell_native.native_tools import describe_tools, register_native_tools
 
 
+class ShellProcess(ToolProcess):
+    def delegate_original(self, alias, arguments):
+        # Keep local read authority and write CAS in the same base owner across
+        # attach/detach. A worker target must never be treated as local.
+        target = arguments.get("target", 0)
+        return alias in {"read_file", "edit_file", "write_file"} and type(target) is int and target == 0
+
+
 def plugin(root, registration):
     def bind(register, state, policy):
         # Only the Portal service publishes skills. The legacy tool facet
@@ -19,8 +27,8 @@ def plugin(root, registration):
         manual = publish_declarations(RemoteTargetProvider().declared_skills())
         return replace(registration(register, state, policy), publication=manual)
 
-    app = ToolProcess("remote", root, bind, destinations=("run_shell",))
-    app.capabilities["execution_surface"] = "pal_shell_native/native_direct.json"
+    app = ShellProcess("remote", root, bind, destinations=("run_shell",))
+    app.capabilities["replaces"] = {"group": "execution.v1", "surface": "pal_shell_native/native_direct.json"}
     return app
 
 
