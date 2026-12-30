@@ -2,8 +2,11 @@
 import json
 from pathlib import Path
 import runpy
+from importlib.util import find_spec
+from unittest import skipUnless
 
 
+@skipUnless(find_spec("_pal_sidecar") is not None, "requires installed Pal Portal SDK")
 def test_delegation_only_for_exact_local_file_operations():
     root = Path(__file__).resolve().parents[2] / "pal_plugin"
     contract = json.loads((root / "sidecar.json").read_bytes())
