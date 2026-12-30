@@ -931,6 +931,9 @@ void Engine::release(id_t request, id_t id) {
     impl_->post(request, [=] {
         auto session = impl_->lookup(id);
         if (!session->finished) throw std::runtime_error("session still running; terminate first");
+        // A closing uv handle may retain the session until a later loop turn.
+        // Release the output owner before publishing the release receipt.
+        session->files.reset();
         impl_->sessions.erase(id);
         auto& done = impl_->completed;
         done.erase(std::remove(done.begin(), done.end(), id), done.end());
@@ -943,6 +946,7 @@ void Engine::release_output(id_t request, id_t id) {
         // Handoff acknowledgement can be retried after the first reply is lost.
         if (found != impl_->sessions.end()) {
             if (!found->second->finished) throw std::runtime_error("output is still being written");
+            found->second->files.reset();
             impl_->sessions.erase(found);
         }
         auto& done = impl_->completed;

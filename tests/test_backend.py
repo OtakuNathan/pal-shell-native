@@ -134,6 +134,16 @@ class BackendTests(unittest.TestCase):
             self.call('release_output', event['output_id'])
             self.assertFalse(path.parent.exists())
 
+    def test_release_receipt_retires_output_before_close_callbacks(self):
+        for _ in range(16):
+            event = self.run_shell('printf ready', budget=0)
+            output = Path(event['stdout_path'])
+            self.assertEqual(output.read_bytes(), b'ready')
+            receipt = self.call('release_output', event['output_id'])
+            self.assertEqual(receipt['status'], 'output_released')
+            self.assertFalse(output.parent.exists())
+            self.assertEqual(self.call('release_output', event['output_id'])['status'], 'output_released')
+
     def test_empty_or_unset_tmpdir_keeps_posix_default(self):
         for value in (None, ''):
             with self.subTest(value=value), patch.dict(os.environ):

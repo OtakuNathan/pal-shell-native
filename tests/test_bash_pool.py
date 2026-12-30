@@ -75,18 +75,39 @@ class Worker:
                 pass
         return children
 
+    def received_child(self, pid):
+        # Bash can already be blocked in read while Template::prepare still
+        # waits for its SCM_PIDFD. Check the worker's receipt, not the template's.
+        for entry in Path(f'/proc/{self.process.pid}/fdinfo').iterdir():
+            try:
+                if f'Pid:\t{pid}' in entry.read_text().splitlines():
+                    return True
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        return False
+
     def ready(self):
         limit = time.monotonic() + 3
+        previous = set()
         while time.monotonic() < limit:
             candidates = self.children()
             if os.environ.get('PAL_TEST_FORK') == '1':
                 candidates = {job for template in candidates for job in self.children(template)}
+            waiting = set()
             for pid in candidates:
                 try:
-                    if 'unix_stream' in Path(f'/proc/{pid}/wchan').read_text():
+                    if 'unix_stream' not in Path(f'/proc/{pid}/wchan').read_text():
+                        continue
+                    if os.environ.get('PAL_TEST_FORK') == '1' and not self.received_child(pid):
+                        continue
+                    # Fill::publish runs asynchronously on the reactor. Require
+                    # the same waiting job across consecutive observations.
+                    if pid in previous:
                         return pid
+                    waiting.add(pid)
                 except (FileNotFoundError, ProcessLookupError):
                     pass
+            previous = waiting
             time.sleep(.005)
         raise AssertionError(f'no warm shell: {self.children()}')
 
