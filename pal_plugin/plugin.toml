@@ -10,3 +10,6 @@ reload_modules = ["pal_shell_native", "pal_shell_remote", "pal_shell_contracts"]
 
 [execution]
 role_entrypoint = "pal_shell_native.plugin:activate_role"
+
+[device]
+interfaces = ["execution.v1"]
